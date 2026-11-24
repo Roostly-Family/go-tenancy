@@ -254,7 +254,11 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("tenancy: verify: %w", err)
+		// The catalog checks prefix their own failures with
+		// "tenancy: verify"; a transaction that could not begin, scope or
+		// commit carries its own "tenancy:" context. Wrapping here would
+		// prefix either a second time.
+		return err
 	}
 
 	// Dynamic probes on tables that have rows.

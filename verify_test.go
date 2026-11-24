@@ -93,14 +93,17 @@ func TestVerifyPropagatesQueryFailures(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("query %d failed: Verify returned %q, want it to name the failure: %q", tc.fail, err, tc.want)
 			}
+			if strings.Contains(err.Error(), "tenancy: verify: tenancy:") {
+				t.Fatalf("query %d failed: Verify prefixed the failure twice: %q", tc.fail, err)
+			}
 		})
 	}
 }
 
-// TestVerifyWrapsTransactionFailures covers the failures outside the
-// queries: a transaction that cannot even begin must still come back
-// wrapped, with its own context intact.
-func TestVerifyWrapsTransactionFailures(t *testing.T) {
+// TestVerifyPropagatesTransactionFailures covers the failures outside
+// the queries: a transaction that cannot even begin must still come back
+// with its cause reachable and its own context intact — once.
+func TestVerifyPropagatesTransactionFailures(t *testing.T) {
 	errBoom := errors.New("boom")
 	db := New(&fakePool{err: errBoom}, Config{})
 
@@ -110,5 +113,8 @@ func TestVerifyWrapsTransactionFailures(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "begin transaction") {
 		t.Fatalf("Verify returned %q, want it to keep the begin failure's context", err)
+	}
+	if strings.Contains(err.Error(), "tenancy: verify: tenancy:") {
+		t.Fatalf("Verify prefixed the begin failure twice: %q", err)
 	}
 }
