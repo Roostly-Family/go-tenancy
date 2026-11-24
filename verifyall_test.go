@@ -32,9 +32,19 @@ func healthyAllRows() []rowResult {
 
 // relationRow is one answer from the catalog enumeration, in column
 // order: oid, qualified name, schema, name, relkind, is a partition,
-// parent's oid.
-func relationRow(oid uint32, schema, name, kind string, partition bool, parent uint32) []any {
-	return []any{oid, schema + "." + name, schema, name, kind, partition, parent}
+// parent's oid, options, readable by the tenant role.
+func relationRow(oid uint32, schema, name, kind string, partition bool, parent uint32, options []string, readable bool) []any {
+	return []any{oid, schema + "." + name, schema, name, kind, partition, parent, options, readable}
+}
+
+// tableRow is relationRow for a table that is not a partition.
+func tableRow(oid uint32, schema, name, kind string) []any {
+	return relationRow(oid, schema, name, kind, false, 0, []string{}, false)
+}
+
+// viewRow is relationRow for a view.
+func viewRow(oid uint32, schema, name string, options []string, readable bool) []any {
+	return relationRow(oid, schema, name, "v", false, 0, options, readable)
 }
 
 // healthyAllQueries scripts the two catalog reads: the schemas that
@@ -43,8 +53,8 @@ func healthyAllQueries() []queryResult {
 	return []queryResult{
 		{rows: [][]any{{"public"}}},
 		{rows: [][]any{
-			relationRow(1, "public", "tenants", "r", false, 0),
-			relationRow(2, "public", "widgets", "r", false, 0),
+			tableRow(1, "public", "tenants", "r"),
+			tableRow(2, "public", "widgets", "r"),
 		}},
 	}
 }
@@ -72,7 +82,8 @@ func TestVerifyAllOnHealthySchema(t *testing.T) {
 	}
 	requireSpent(t, fake)
 
-	// The zero Schemas is the reference schema.
+	// The zero Schemas is the reference schema, and it is the tenant
+	// role whose privileges the catalog is asked about.
 	calls := fake.queryCalls
 	if len(calls) != 2 {
 		t.Fatalf("VerifyAll made %d catalog queries, want 2", len(calls))
@@ -80,7 +91,7 @@ func TestVerifyAllOnHealthySchema(t *testing.T) {
 	if want := []any{[]string{"public"}}; !reflect.DeepEqual(calls[0].args, want) {
 		t.Fatalf("the schema lookup asked for %v, want %v", calls[0].args, want)
 	}
-	if want := []any{[]string{"public"}}; !reflect.DeepEqual(calls[1].args, want) {
+	if want := []any{[]string{"public"}, DefaultTenantRole}; !reflect.DeepEqual(calls[1].args, want) {
 		t.Fatalf("the enumeration asked for %v, want %v", calls[1].args, want)
 	}
 
@@ -113,12 +124,13 @@ func TestVerifyAllHonorsOptions(t *testing.T) {
 	}
 	requireSpent(t, fake)
 
-	// Only the schemas that exist are enumerated, in name order.
+	// Only the schemas that exist are enumerated, in name order, and it
+	// is the configured tenant role whose privileges are asked about.
 	calls := fake.queryCalls
 	if want := []any{[]string{"billing", "public"}}; !reflect.DeepEqual(calls[0].args, want) {
 		t.Fatalf("the schema lookup asked for %v, want %v", calls[0].args, want)
 	}
-	if want := []any{[]string{"public", "billing"}}; !reflect.DeepEqual(calls[1].args, want) {
+	if want := []any{[]string{"public", "billing"}, "r1"}; !reflect.DeepEqual(calls[1].args, want) {
 		t.Fatalf("the enumeration asked for %v, want %v", calls[1].args, want)
 	}
 	if got := scopes(t, pool); len(got) != 1 || got[0].Arguments[0] != "r2" {
@@ -250,9 +262,9 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 	fake := &fakeTx{rows: rows, queries: []queryResult{
 		{rows: [][]any{{"public"}}},
 		{rows: [][]any{
-			relationRow(1, "public", "events", "p", false, 0),
-			relationRow(2, "public", "events_a", "r", true, 1),
-			relationRow(3, "public", "orphan", "r", true, 99),
+			tableRow(1, "public", "events", "p"),
+			relationRow(2, "public", "events_a", "r", true, 1, []string{}, false),
+			relationRow(3, "public", "orphan", "r", true, 99, []string{}, false),
 		}},
 	}}
 	pool := &fakePool{tx: fake}
@@ -264,6 +276,148 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 	requireSpent(t, fake)
 	if got := scopes(t, pool); len(got) != 9 {
 		t.Fatalf("VerifyAll ran %d scoped transactions, want 9: the catalog check and four probes for each table that holds rows", len(got))
+	}
+}
+
+// emptyTableRows scripts the QueryRow answers for a schema whose only
+// tenant table is empty: the login checks, its five catalog answers, and
+// no probes.
+func emptyTableRows() []rowResult {
+	rows := healthyAllRows()[:8]
+	rows[7] = rowResult{values: []any{int64(0)}}
+	return rows
+}
+
+// viewQueries scripts the catalog reads for a schema holding a tenant
+// table, a shared table and four views over them, then the walk through
+// what the views are built on. In name order the views are:
+// country_labels, over the shared table and readable; invoice_names, over
+// the tenant table and readable; invoice_names_safe, the same with
+// security_invoker; secret, over the tenant table and not readable.
+func viewQueries() []queryResult {
+	return []queryResult{
+		{rows: [][]any{{"public"}}},
+		{rows: [][]any{
+			tableRow(1, "public", "countries", "r"),
+			tableRow(2, "public", "invoices", "r"),
+			viewRow(3, "public", "country_labels", []string{}, true),
+			viewRow(4, "public", "invoice_names", []string{}, true),
+			viewRow(5, "public", "invoice_names_safe", []string{"security_invoker=true"}, true),
+			viewRow(6, "public", "secret", []string{}, false),
+		}},
+		// What each view reaches, with the self-edge every view has.
+		{rows: [][]any{
+			{uint32(3), uint32(3)}, {uint32(3), uint32(1)},
+			{uint32(4), uint32(4)}, {uint32(4), uint32(2)},
+			{uint32(5), uint32(5)}, {uint32(5), uint32(2)},
+			{uint32(6), uint32(6)}, {uint32(6), uint32(2)},
+		}},
+	}
+}
+
+// TestSecurityInvoker pins how the option's value is read, against every
+// spelling PostgreSQL stores.
+func TestSecurityInvoker(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options []string
+		want    bool
+	}{
+		{"no options", []string{}, false},
+		{"another option", []string{"security_barrier=true"}, false},
+		{"true", []string{"security_invoker=true"}, true},
+		{"on", []string{"security_invoker=on"}, true},
+		{"1", []string{"security_invoker=1"}, true},
+		{"yes", []string{"security_invoker=yes"}, true},
+		{"false", []string{"security_invoker=false"}, false},
+		{"off", []string{"security_invoker=off"}, false},
+		{"0", []string{"security_invoker=0"}, false},
+		{"no", []string{"security_invoker=no"}, false},
+		{"among others", []string{"security_barrier=true", "security_invoker=true"}, true},
+		{"written in capitals", []string{"SECURITY_INVOKER=TRUE"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := securityInvoker(tc.options); got != tc.want {
+				t.Fatalf("securityInvoker(%v) = %v, want %v", tc.options, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestVerifyAllChecksViews: exactly the views the rule reaches are
+// reported — readable, not an invoker, built on a tenant table — and
+// each with the fix.
+func TestVerifyAllChecksViews(t *testing.T) {
+	fake := &fakeTx{rows: emptyTableRows(), queries: viewQueries()}
+	pool := &fakePool{tx: fake}
+	db := New(pool, Config{})
+
+	err := db.VerifyAll(t.Context(), VerifyOptions{Shared: []string{"countries"}})
+	if err == nil || !strings.Contains(err.Error(), `view "public.invoice_names" is readable by the tenant role but runs under its owner's rights`) {
+		t.Fatalf("VerifyAll must report the view over the tenant table, got %v", err)
+	}
+	if !strings.Contains(err.Error(), `(ALTER VIEW public.invoice_names SET (security_invoker = true))`) {
+		t.Fatalf("VerifyAll must name the view's fix, got %v", err)
+	}
+	for _, untouched := range []string{"country_labels", "invoice_names_safe", "secret"} {
+		if strings.Contains(err.Error(), untouched) {
+			t.Fatalf("VerifyAll reported %s, which the rule does not reach: %v", untouched, err)
+		}
+	}
+	requireSpent(t, fake)
+	if got := scopes(t, pool); len(got) != 1 {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	}
+}
+
+// TestVerifyAllSkipsTheViewWalkWhenNothingSuspectsIt: with every readable
+// view an invoker, nothing needs the walk through what the views are
+// built on, and it is not made.
+func TestVerifyAllSkipsTheViewWalkWhenNothingSuspectsIt(t *testing.T) {
+	queries := viewQueries()[:2]
+	queries[1].rows = [][]any{
+		tableRow(2, "public", "invoices", "r"),
+		viewRow(5, "public", "invoice_names_safe", []string{"security_invoker=true"}, true),
+		viewRow(6, "public", "secret", []string{}, false),
+	}
+	fake := &fakeTx{rows: emptyTableRows(), queries: queries}
+	pool := &fakePool{tx: fake}
+	db := New(pool, Config{})
+
+	if err := db.VerifyAll(t.Context(), VerifyOptions{}); err != nil {
+		t.Fatalf("VerifyAll: %v", err)
+	}
+	requireSpent(t, fake)
+	if got := scopes(t, pool); len(got) != 1 {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	}
+}
+
+// TestVerifyAllPropagatesViewWalkFailures fails the walk through what the
+// views are built on, each way it can fail, and requires the failure to
+// surface: a walk that broke must not read as a view that reaches
+// nothing.
+func TestVerifyAllPropagatesViewWalkFailures(t *testing.T) {
+	errBoom := errors.New("boom")
+	for _, tc := range []struct {
+		name   string
+		breaks func(q *queryResult)
+	}{
+		{"lookup", func(q *queryResult) { q.err = errBoom }},
+		{"row scan", func(q *queryResult) { q.scanErr = errBoom }},
+		{"rows", func(q *queryResult) { q.rowsErr = errBoom }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries := viewQueries()
+			tc.breaks(&queries[2])
+			fake := &fakeTx{rows: emptyTableRows(), queries: queries}
+			db := New(&fakePool{tx: fake}, Config{})
+
+			err := db.VerifyAll(t.Context(), VerifyOptions{Shared: []string{"countries"}})
+			if !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "tenancy: verify: boom") {
+				t.Fatalf("VerifyAll returned %v, want the cause wrapped", err)
+			}
+		})
 	}
 }
 

@@ -76,8 +76,8 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 
 // VerifyOptions configures VerifyAll.
 type VerifyOptions struct {
-	// Schemas lists the schemas to verify: every table in them is
-	// examined. Empty means public, the reference schema.
+	// Schemas lists the schemas to verify: every table and view in them
+	// is examined. Empty means public, the reference schema.
 	Schemas []string
 
 	// Shared lists the tables in those schemas that hold no tenant rows —
@@ -109,9 +109,17 @@ type VerifyOptions struct {
 // it is shared when that table is shared, and a shared entry naming only
 // a partition matches no table.
 //
+// A view runs under its owner's rights unless it is a security invoker
+// view, so a view over tenant tables owned by a superuser — the usual
+// migration role — hands their rows to anyone granted SELECT on it, and
+// the reference grants that to the tenant role. Every view the tenant
+// role can read that is built on a tenant table, directly or through
+// other views, must therefore carry security_invoker = true. A view over
+// shared tables is not affected, whoever owns it.
+//
 // Like Verify, VerifyAll assumes the reference schema's tenant_id column
-// and only reads. It does not examine views, materialized views, foreign
-// tables, or anything outside Schemas.
+// and only reads. It does not examine materialized views, foreign tables,
+// or anything outside Schemas.
 func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 	schemas := opts.Schemas
 	if len(schemas) == 0 {
@@ -337,15 +345,18 @@ func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []e
 	return problems
 }
 
-// relation is one table as the catalog lists it for a verified schema.
+// relation is one table or view as the catalog lists it for a verified
+// schema.
 type relation struct {
 	oid       uint32
 	qualified string // schema and name, quoted only where SQL needs it
 	schema    string
 	name      string
-	kind      string // r or p
+	kind      string // r, p or v
 	partition bool   // attached to a partitioned table
 	parent    uint32 // that table's oid; 0 when this is not a partition
+	options   []string
+	readable  bool // the tenant role holds SELECT on it, if only a column's
 }
 
 // ref is the table as the checks address it.
@@ -375,12 +386,22 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 	for _, r := range rels {
 		byOID[r.oid] = r
 	}
+	// tenant holds every table that belongs to a tenant table: the table
+	// itself and each of its partitions.
+	tenant := make(map[uint32]bool)
 	for _, r := range rels {
+		if r.kind == "v" {
+			continue
+		}
 		root := rootOf(r, byOID)
 		// A shared table's partitions are shared with it, and a tenant
 		// table's partitions belong to that table rather than standing
 		// as tables of their own.
-		if exempt[root.oid] || (r.partition && root.oid != r.oid) {
+		if exempt[root.oid] {
+			continue
+		}
+		tenant[r.oid] = true
+		if r.partition && root.oid != r.oid {
 			continue
 		}
 		total, err := v.checkTable(ctx, r.ref())
@@ -391,7 +412,106 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 			v.held = append(v.held, r.ref())
 		}
 	}
+	return v.checkViews(ctx, schemas, rels, tenant)
+}
+
+// securityInvoker reports whether a view's options turn on
+// security_invoker. PostgreSQL stores the value as written — true, on, 1
+// and yes all mean on — so everything but an explicit false counts: a
+// value the server accepted as on must not be read here as off.
+func securityInvoker(options []string) bool {
+	for _, option := range options {
+		key, value, _ := strings.Cut(option, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "security_invoker") {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "false", "off", "0", "no":
+			return false
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// checkViews requires security_invoker on every view the tenant role can
+// read that reaches a tenant table. Without it a view runs under its
+// owner's rights: an owner above the base tables' policies — a superuser
+// or a role with BYPASSRLS, which is what migrations usually run as —
+// reads every tenant's rows, and the view hands them to anyone it grants
+// SELECT to. Under the reference grants that is the tenant role, on every
+// view in the schema. With security_invoker the view is evaluated as its
+// reader, and the policies apply.
+//
+// A view over shared tables is not affected, whoever owns it, nor is one
+// the tenant role cannot read.
+func (v *verifier) checkViews(ctx context.Context, schemas []string, rels []relation, tenant map[uint32]bool) error {
+	// Only a view that is readable, and not an invoker already, needs
+	// the walk through what it is built on.
+	var suspect []relation
+	for _, r := range rels {
+		if r.kind == "v" && r.readable && !securityInvoker(r.options) {
+			suspect = append(suspect, r)
+		}
+	}
+	if len(suspect) == 0 {
+		return nil
+	}
+
+	reaches, err := v.viewReaches(ctx, schemas)
+	if err != nil {
+		return err
+	}
+	for _, view := range suspect {
+		for _, dep := range reaches[view.oid] {
+			if tenant[dep] {
+				v.problems = append(v.problems, fmt.Errorf("tenancy: verify: view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (ALTER VIEW %s SET (security_invoker = true))", view.qualified, view.qualified))
+				break
+			}
+		}
+	}
 	return nil
+}
+
+// viewReaches returns, for every view in schemas, the relations its
+// definition reaches: the tables it reads, directly or through other
+// views and materialized views, in any schema.
+func (v *verifier) viewReaches(ctx context.Context, schemas []string) (map[uint32][]uint32, error) {
+	type edge struct{ view, dep uint32 }
+	// A view's _RETURN rule depends, through pg_depend, on every relation
+	// its definition reads. Following those edges from view to view —
+	// UNION keeps a cycle from looping — reaches everything a view is
+	// built on.
+	edges, err := queryAll(ctx, v.tx, `
+		WITH RECURSIVE deps AS (
+			SELECT r.ev_class, d.refobjid
+			FROM pg_class v
+			JOIN pg_namespace n ON n.oid = v.relnamespace
+			JOIN pg_rewrite r ON r.ev_class = v.oid AND r.rulename = '_RETURN'
+			JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass
+			WHERE n.nspname = ANY($1::text[]) AND v.relkind = 'v'
+			UNION
+			SELECT deps.ev_class, d.refobjid
+			FROM deps
+			JOIN pg_rewrite r ON r.ev_class = deps.refobjid AND r.rulename = '_RETURN'
+			JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass
+		)
+		SELECT ev_class, refobjid FROM deps`,
+		func(rows pgx.Rows) (edge, error) {
+			var e edge
+			err := rows.Scan(&e.view, &e.dep)
+			return e, err
+		}, schemas)
+	if err != nil {
+		return nil, err
+	}
+
+	reaches := make(map[uint32][]uint32)
+	for _, e := range edges {
+		reaches[e.view] = append(reaches[e.view], e.dep)
+	}
+	return reaches, nil
 }
 
 // existingSchemas returns those of names the catalog has, by name, and
@@ -419,8 +539,9 @@ func (v *verifier) existingSchemas(ctx context.Context, names []string) ([]strin
 	return existing, nil
 }
 
-// relations lists the tables in schemas, by name, each with the table a
-// partition belongs to.
+// relations lists the tables and views in schemas, by name, each with the
+// table a partition belongs to, its options, and whether the tenant role
+// can read it.
 func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation, error) {
 	return queryAll(ctx, v.tx, `
 		SELECT c.oid,
@@ -429,16 +550,18 @@ func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation,
 		       c.relname,
 		       c.relkind,
 		       c.relispartition,
-		       COALESCE((SELECT i.inhparent FROM pg_inherits i WHERE i.inhrelid = c.oid), 0)
+		       COALESCE((SELECT i.inhparent FROM pg_inherits i WHERE i.inhrelid = c.oid), 0),
+		       COALESCE(c.reloptions, '{}'),
+		       has_any_column_privilege($2, c.oid, 'SELECT')
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p')
+		WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'v')
 		ORDER BY n.nspname, c.relname`,
 		func(rows pgx.Rows) (relation, error) {
 			var r relation
-			err := rows.Scan(&r.oid, &r.qualified, &r.schema, &r.name, &r.kind, &r.partition, &r.parent)
+			err := rows.Scan(&r.oid, &r.qualified, &r.schema, &r.name, &r.kind, &r.partition, &r.parent, &r.options, &r.readable)
 			return r, err
-		}, schemas)
+		}, schemas, v.cfg.TenantRole)
 }
 
 // rootOf returns the table a relation belongs to: itself when it is not

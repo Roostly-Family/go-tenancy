@@ -251,6 +251,12 @@ func scanScripted(dest []any, values []any) error {
 				return fmt.Errorf("fakeRow: destination %d is *uint32, scripted %T", i, v)
 			}
 			*d = n
+		case *[]string:
+			s, ok := v.([]string)
+			if !ok {
+				return fmt.Errorf("fakeRow: destination %d is *[]string, scripted %T", i, v)
+			}
+			*d = s
 		default:
 			return fmt.Errorf("fakeRow: unsupported destination %T", dest[i])
 		}

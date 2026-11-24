@@ -15,11 +15,8 @@ import (
 // adds is readable by the tenant role from birth — which is what makes a
 // table nobody names a leak rather than a dead table.
 
-// scratchSchema creates a schema under the reference grants and drops it
-// when the test ends. Objects the superuser creates in it are readable by
-// tenant_app and tenant_admin from birth, exactly as in the reference
-// deployment.
-func scratchSchema(t *testing.T, name string) {
+// newSchema creates an empty schema and drops it when the test ends.
+func newSchema(t *testing.T, name string) {
 	t.Helper()
 	id := pgx.Identifier{name}.Sanitize()
 	execSchema(t,
@@ -27,12 +24,31 @@ func scratchSchema(t *testing.T, name string) {
 		[]string{
 			`DROP SCHEMA IF EXISTS ` + id + ` CASCADE`,
 			`CREATE SCHEMA ` + id,
-			`GRANT USAGE ON SCHEMA ` + id + ` TO tenant_app, tenant_admin`,
-			`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_app`,
-			`GRANT SELECT ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_admin`,
-			`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app`,
-			`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT ON TABLES TO tenant_admin`,
 		})
+}
+
+// referenceGrants gives a schema the README's grants: USAGE, the
+// schema-wide GRANT and the default privileges. From then on every table,
+// view or partition the superuser creates in it is readable by tenant_app
+// and tenant_admin from birth, exactly as in the reference deployment.
+func referenceGrants(t *testing.T, name string) {
+	t.Helper()
+	id := pgx.Identifier{name}.Sanitize()
+	execSchema(t, nil, []string{
+		`GRANT USAGE ON SCHEMA ` + id + ` TO tenant_app, tenant_admin`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_app`,
+		`GRANT SELECT ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_admin`,
+		`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app`,
+		`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT ON TABLES TO tenant_admin`,
+	})
+}
+
+// scratchSchema creates a schema under the reference grants: newSchema,
+// then referenceGrants.
+func scratchSchema(t *testing.T, name string) {
+	t.Helper()
+	newSchema(t, name)
+	referenceGrants(t, name)
 }
 
 // tenantTableDDL protects a table the way the README does: ENABLE, FORCE,
@@ -61,6 +77,21 @@ func createTable(t *testing.T, schema, table string) {
 			name text NOT NULL
 		)`,
 	}, tenantTableDDL(schema, table)...))
+}
+
+// insertRow inserts one row for tenant into schema.table as the tenant
+// itself, through the package: the insert passes the table's policies or
+// fails loudly.
+func insertRow(t *testing.T, schema, table string, tenant tenancy.TenantID, name string) {
+	t.Helper()
+	if err := db.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+		_, err := tx.Exec(t.Context(),
+			`INSERT INTO `+pgx.Identifier{schema, table}.Sanitize()+` (tenant_id, name) VALUES ($1, $2)`,
+			string(tenant), name)
+		return err
+	}); err != nil {
+		t.Fatalf("insert into %s as tenant %q: %v", table, tenant, err)
+	}
 }
 
 // tenantSees counts the rows in relation as the tenant role, scoped to
@@ -228,6 +259,246 @@ func TestVerifyAllDefaultsToPublicSchema(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatalf("VerifyAll on the reference schema: %v", err)
+	}
+}
+
+// createPartitionedTable makes a tenant table partitioned by tenant_id
+// and protects the parent the way the README does. Each name in
+// partitions becomes a partition bound FOR VALUES IN its tenants, or the
+// DEFAULT partition when the list is empty. The primary key leads with
+// tenant_id, as a unique constraint on a partitioned table must.
+func createPartitionedTable(t *testing.T, schema, table string, partitions map[string][]string) {
+	t.Helper()
+	parent := pgx.Identifier{schema, table}.Sanitize()
+	stmts := []string{
+		`CREATE TABLE ` + parent + ` (
+			id bigint GENERATED ALWAYS AS IDENTITY,
+			tenant_id text NOT NULL,
+			name text NOT NULL,
+			PRIMARY KEY (tenant_id, id)
+		) PARTITION BY LIST (tenant_id)`,
+	}
+	for name, tenants := range partitions {
+		bound := `DEFAULT`
+		if len(tenants) > 0 {
+			quoted := make([]string, len(tenants))
+			for i, tenant := range tenants {
+				quoted[i] = `'` + tenant + `'`
+			}
+			bound = `FOR VALUES IN (` + strings.Join(quoted, ", ") + `)`
+		}
+		stmts = append(stmts, `CREATE TABLE `+pgx.Identifier{schema, name}.Sanitize()+` PARTITION OF `+parent+` `+bound)
+	}
+	execSchema(t, nil, append(stmts, tenantTableDDL(schema, table)...))
+}
+
+// TestVerifyAllRequiresSecurityInvokerOnViews is the audit's case. A view
+// over a tenant table, owned by the role that ran the migration — a
+// superuser here, as it usually is — hands the table's rows to anyone
+// granted SELECT on the view: it runs under its owner's rights, above the
+// table's policies. With security_invoker it is evaluated as its reader
+// instead, and the policies apply.
+//
+// It also answers what the roadmap carried as unconfirmed: do the
+// reference grants reach views? Both halves do. A view that existed when
+// GRANT ... ON ALL TABLES IN SCHEMA ran is covered by it, and one created
+// afterwards is covered by the default privileges.
+func TestVerifyAllRequiresSecurityInvokerOnViews(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	const schema = "verify_views"
+	newSchema(t, schema)
+	createTable(t, schema, "invoices")
+	execSchema(t, nil, []string{
+		`CREATE VIEW verify_views.before_grant AS SELECT tenant_id, name FROM verify_views.invoices`,
+	})
+	referenceGrants(t, schema)
+	execSchema(t, nil, []string{
+		`CREATE VIEW verify_views.after_grant AS SELECT tenant_id, name FROM verify_views.invoices`,
+	})
+
+	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	insertRow(t, schema, "invoices", a, "a1")
+	insertRow(t, schema, "invoices", b, "b1")
+
+	// The grants reach both views, and through either the tenant role
+	// reads both tenants' rows.
+	for _, view := range []string{"before_grant", "after_grant"} {
+		if got, err := tenantSees(t, a, schema+"."+view); err != nil || got != 2 {
+			t.Fatalf("tenant a sees %d rows through %s (err %v), want 2: the reference grants do not reach it", got, view, err)
+		}
+	}
+
+	err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+	for _, view := range []string{"before_grant", "after_grant"} {
+		if err == nil || !strings.Contains(err.Error(), `(ALTER VIEW verify_views.`+view+` SET (security_invoker = true))`) {
+			t.Fatalf("VerifyAll must report %s with its fix, got %v", view, err)
+		}
+	}
+
+	// The fix: each view is evaluated as its reader, and the policy applies.
+	execSchema(t, nil, []string{
+		`ALTER VIEW verify_views.before_grant SET (security_invoker = true)`,
+		`ALTER VIEW verify_views.after_grant SET (security_invoker = true)`,
+	})
+	for _, view := range []string{"before_grant", "after_grant"} {
+		if got, err := tenantSees(t, a, schema+"."+view); err != nil || got != 1 {
+			t.Fatalf("through %s tenant a sees %d rows (err %v), want 1 with security_invoker", view, got, err)
+		}
+	}
+	if err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}}); err != nil {
+		t.Fatalf("VerifyAll with security_invoker on every view: %v", err)
+	}
+
+	// PostgreSQL stores the option as written. For every spelling it
+	// accepts, what the server does and what VerifyAll reports must
+	// agree: one that isolates passes, one that leaks is reported.
+	for _, tc := range []struct {
+		value    string
+		isolates bool
+	}{
+		{"on", true}, {"1", true}, {"yes", true},
+		{"false", false}, {"off", false}, {"0", false}, {"no", false},
+	} {
+		execSchema(t, nil, []string{
+			`ALTER VIEW verify_views.after_grant SET (security_invoker = ` + tc.value + `)`,
+		})
+		got, err := tenantSees(t, a, schema+".after_grant")
+		if err != nil {
+			t.Fatalf("security_invoker = %s: reading through the view: %v", tc.value, err)
+		}
+		reported := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+		if tc.isolates && (got != 1 || reported != nil) {
+			t.Fatalf("security_invoker = %s isolates: tenant a sees %d rows and VerifyAll returned %v; want 1 row and a pass", tc.value, got, reported)
+		}
+		if !tc.isolates && (got != 2 || reported == nil || !strings.Contains(reported.Error(), `ALTER VIEW verify_views.after_grant`)) {
+			t.Fatalf("security_invoker = %s leaks: tenant a sees %d rows and VerifyAll returned %v; want 2 rows and the view reported", tc.value, got, reported)
+		}
+	}
+}
+
+// TestVerifyAllLeavesViewsOverSharedTablesAlone: the rule reaches views
+// that depend on a tenant table. A view over shared reference tables is
+// not affected, whoever owns it — here the superuser — nor is one that
+// reads no table at all.
+func TestVerifyAllLeavesViewsOverSharedTablesAlone(t *testing.T) {
+	requireDB(t)
+	const schema = "verify_views_shared"
+	scratchSchema(t, schema)
+	createTable(t, schema, "invoices")
+	execSchema(t, nil, []string{
+		`CREATE TABLE verify_views_shared.countries (code text PRIMARY KEY, name text NOT NULL)`,
+		`INSERT INTO verify_views_shared.countries VALUES ('nl', 'The Netherlands')`,
+		`CREATE VIEW verify_views_shared.country_labels AS SELECT code || ': ' || name AS label FROM verify_views_shared.countries`,
+		`CREATE VIEW verify_views_shared.answer AS SELECT 42 AS answer`,
+	})
+
+	// Readable by the tenant role, owned by the superuser, no
+	// security_invoker — and nothing in them is a tenant's.
+	if got, err := tenantSees(t, uniqueTenant(t, "a"), schema+".country_labels"); err != nil || got != 1 {
+		t.Fatalf("the tenant role reads %d rows through the view over the shared table (err %v), want 1", got, err)
+	}
+	if err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}, Shared: []string{"countries"}}); err != nil {
+		t.Fatalf("VerifyAll reported a view over a shared table: %v", err)
+	}
+}
+
+// TestVerifyAllReportsANonLeakingViewToo pins a deliberate consequence of
+// the rule. A view owned by a plain role that owns the table is held to
+// the table's FORCE and, having no policy, returns nothing to anyone —
+// the audit measured 0 of 2 rows. It is reported all the same: its safety
+// rests on two facts about other objects, the owner and FORCE, and
+// either can change without the view changing. security_invoker rests on
+// nothing.
+func TestVerifyAllReportsANonLeakingViewToo(t *testing.T) {
+	requireDB(t)
+	const schema = "verify_views_owner"
+	const owner = "verify_views_owner_role"
+	// Created before the schema, so its cleanup runs after the schema's
+	// and finds the role owning nothing.
+	execSchema(t,
+		[]string{`DROP ROLE IF EXISTS verify_views_owner_role`},
+		[]string{`DO $do$ BEGIN
+			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'verify_views_owner_role') THEN
+				CREATE ROLE verify_views_owner_role NOLOGIN;
+			END IF;
+		END $do$`})
+	scratchSchema(t, schema)
+	createTable(t, schema, "invoices")
+	execSchema(t, nil, []string{
+		`CREATE VIEW verify_views_owner.owned AS SELECT tenant_id, name FROM verify_views_owner.invoices`,
+		`ALTER TABLE verify_views_owner.invoices OWNER TO verify_views_owner_role`,
+		`ALTER VIEW verify_views_owner.owned OWNER TO verify_views_owner_role`,
+	})
+	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	insertRow(t, schema, "invoices", a, "a1")
+	insertRow(t, schema, "invoices", b, "b1")
+
+	if got, err := tenantSees(t, a, schema+".owned"); err != nil || got != 0 {
+		t.Fatalf("tenant a sees %d rows through the view its owner is held on (err %v), want 0", got, err)
+	}
+	err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
+	if err == nil || !strings.Contains(err.Error(), `(ALTER VIEW verify_views_owner.owned SET (security_invoker = true))`) {
+		t.Fatalf("VerifyAll must hold the view to security_invoker whatever its owner, got %v", err)
+	}
+}
+
+// TestVerifyAllFollowsViewsThroughViews: a view over a view over a tenant
+// table reads the same rows, so the rule follows the dependency however
+// deep it goes — through a view in a schema that is not verified, or the
+// same rows would come back by another door — and it reaches a partition
+// of a tenant table read directly. A view the tenant role cannot read is
+// not reported: nobody reads tenant rows through it. The tenants are
+// fixed here because the partitions are bound to them; the table is this
+// test's own.
+func TestVerifyAllFollowsViewsThroughViews(t *testing.T) {
+	requireDB(t)
+	const schema = "verify_views_nested"
+	const other = "verify_views_elsewhere"
+	scratchSchema(t, schema)
+	newSchema(t, other) // no reference grants: not a verified schema
+	createTable(t, schema, "invoices")
+	createPartitionedTable(t, schema, "events", map[string][]string{
+		"events_a":    {"a"},
+		"events_rest": nil,
+	})
+	a, b := tenancy.TenantID("a"), tenancy.TenantID("b")
+	insertRow(t, schema, "invoices", a, "a1")
+	insertRow(t, schema, "invoices", b, "b1")
+	insertRow(t, schema, "events", a, "a1")
+	insertRow(t, schema, "events", b, "b1")
+	execSchema(t, nil, []string{
+		`CREATE VIEW verify_views_nested.hidden AS SELECT * FROM verify_views_nested.invoices`,
+		`REVOKE SELECT ON verify_views_nested.hidden FROM tenant_app`,
+		`CREATE VIEW verify_views_nested.wrapped AS SELECT * FROM verify_views_nested.hidden`,
+		`CREATE VIEW verify_views_nested.rest AS SELECT * FROM verify_views_nested.events_rest`,
+		// A detour: the verified view reads a view nobody verifies.
+		`CREATE VIEW verify_views_elsewhere.elsewhere AS SELECT * FROM verify_views_nested.invoices`,
+		`CREATE VIEW verify_views_nested.through_elsewhere AS SELECT * FROM verify_views_elsewhere.elsewhere`,
+	})
+
+	// Through the wrapped view, whose hidden view it cannot read itself,
+	// the tenant role still reads both tenants' rows; so through the
+	// detour; and through the view on the partition it reads tenant b's.
+	for _, tc := range []struct {
+		view string
+		want int64
+	}{
+		{"wrapped", 2}, {"through_elsewhere", 2}, {"rest", 1},
+	} {
+		if got, err := tenantSees(t, a, schema+"."+tc.view); err != nil || got != tc.want {
+			t.Fatalf("tenant a sees %d rows through %s (err %v), want %d", got, tc.view, err, tc.want)
+		}
+	}
+
+	err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
+	for _, view := range []string{"wrapped", "through_elsewhere", "rest"} {
+		if err == nil || !strings.Contains(err.Error(), `(ALTER VIEW verify_views_nested.`+view+` SET (security_invoker = true))`) {
+			t.Fatalf("VerifyAll must report %s, got %v", view, err)
+		}
+	}
+	if err != nil && strings.Contains(err.Error(), `"verify_views_nested.hidden"`) {
+		t.Fatalf("VerifyAll reported a view the tenant role cannot read: %v", err)
 	}
 }
 
