@@ -132,7 +132,62 @@ type fakeTx struct {
 	// expect fails loudly instead of passing silently.
 	rows   []rowResult
 	rowSQL []string
+
+	// queries scripts Query in call order, and queryCalls records what
+	// was asked. Exhausted, a query fails with errScriptExhausted for
+	// the same reason as above.
+	queries    []queryResult
+	queryCalls []queryCall
 }
+
+// queryResult is one scripted answer to Query: the rows it returns, or
+// the error. scanErr and rowsErr fail the rows while they are read.
+type queryResult struct {
+	rows    [][]any
+	err     error
+	scanErr error
+	rowsErr error
+}
+
+// queryCall is a Query the package made, with its arguments.
+type queryCall struct {
+	sql  string
+	args []any
+}
+
+// fakeRows implements the pgx.Rows methods the package uses. The
+// embedded nil pgx.Rows panics if any other method is called.
+type fakeRows struct {
+	pgx.Rows
+
+	res  queryResult
+	next int // the row the next Scan reads; -1 once the rows are spent
+}
+
+// Next implements pgx.Rows.
+func (r *fakeRows) Next() bool {
+	r.next++
+	return r.next < len(r.res.rows)
+}
+
+// Scan implements pgx.Rows.
+func (r *fakeRows) Scan(dest ...any) error {
+	if r.next < 0 || r.next >= len(r.res.rows) {
+		return fmt.Errorf("fakeRows: Scan with no row to read")
+	}
+	if r.res.scanErr != nil {
+		return r.res.scanErr
+	}
+	return scanScripted(dest, r.res.rows[r.next])
+}
+
+// Close implements pgx.Rows.
+func (r *fakeRows) Close() {
+	r.next = len(r.res.rows)
+}
+
+// Err implements pgx.Rows.
+func (r *fakeRows) Err() error { return r.res.rowsErr }
 
 // log records op in the shared timeline.
 func (f *fakeTx) log(op string) {
@@ -155,10 +210,16 @@ func (r fakeRow) Scan(dest ...any) error {
 	if r.res.err != nil {
 		return r.res.err
 	}
-	if len(dest) != len(r.res.values) {
-		return fmt.Errorf("fakeRow: Scan into %d destinations, scripted %d values", len(dest), len(r.res.values))
+	return scanScripted(dest, r.res.values)
+}
+
+// scanScripted copies the scripted values into dest for the types the
+// package reads back.
+func scanScripted(dest []any, values []any) error {
+	if len(dest) != len(values) {
+		return fmt.Errorf("fakeRow: Scan into %d destinations, scripted %d values", len(dest), len(values))
 	}
-	for i, v := range r.res.values {
+	for i, v := range values {
 		switch d := dest[i].(type) {
 		case *string:
 			s, ok := v.(string)
@@ -184,6 +245,12 @@ func (r fakeRow) Scan(dest ...any) error {
 				return fmt.Errorf("fakeRow: destination %d is *int64, scripted %T", i, v)
 			}
 			*d = n
+		case *uint32:
+			n, ok := v.(uint32)
+			if !ok {
+				return fmt.Errorf("fakeRow: destination %d is *uint32, scripted %T", i, v)
+			}
+			*d = n
 		default:
 			return fmt.Errorf("fakeRow: unsupported destination %T", dest[i])
 		}
@@ -199,6 +266,19 @@ func (f *fakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	res := f.rows[0]
 	f.rows = f.rows[1:]
 	return fakeRow{res}
+}
+
+func (f *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.queryCalls = append(f.queryCalls, queryCall{sql: sql, args: args})
+	if len(f.queries) == 0 {
+		return nil, errScriptExhausted
+	}
+	res := f.queries[0]
+	f.queries = f.queries[1:]
+	if res.err != nil {
+		return nil, res.err
+	}
+	return &fakeRows{res: res, next: -1}, nil
 }
 
 func (f *fakeTx) Commit(context.Context) error {

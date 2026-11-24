@@ -1,0 +1,529 @@
+package tenancy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// defaultSchema is what an empty VerifyOptions.Schemas means: the
+// reference schema.
+const defaultSchema = "public"
+
+// Verify checks that the database actually enforces tenancy, and reports
+// every problem it finds in a single error. Run it at startup or from a
+// health check: it turns the silent failure modes of row-level security
+// into loud ones — a superuser or BYPASSRLS connection, a table without
+// ENABLE or FORCE ROW LEVEL SECURITY, a policy bound to PUBLIC, roles that
+// were never granted to the login user, or a policy expression that does
+// not read the configured session setting.
+//
+// For each named table (plain or schema-qualified) it checks that the table
+// exists, that row-level security is enabled and forced, that the tenant
+// and central roles each have at least one policy, and that no policy
+// applies to PUBLIC. It also checks that the login role is neither a
+// superuser nor BYPASSRLS and is a member of both configured roles.
+// Finally, for tables that contain rows it proves the wiring end to end:
+// under the tenant role with an existing tenant's identifier set, the
+// visible row count must equal the central count, and with an unknown
+// tenant identifier it must be zero. Empty tables skip the dynamic probe:
+// there is nothing to prove against.
+//
+// Verify assumes the reference schema's tenant_id column, and it only
+// reads: it never writes to your tables.
+//
+// Verify examines only the tables it is named; one that no call names is
+// not examined at all. VerifyAll takes the list from the catalog instead
+// and checks every table in a schema.
+func (db *DB) Verify(ctx context.Context, tables ...string) error {
+	if len(tables) == 0 {
+		return errors.New("tenancy: verify: no tables given")
+	}
+
+	var v verifier
+	err := db.Central(ctx, func(tx pgx.Tx) error {
+		v = verifier{tx: tx, cfg: db.cfg}
+		if err := v.checkLogin(ctx); err != nil {
+			return err
+		}
+		for _, table := range tables {
+			t := parseTable(table)
+			total, err := v.checkTable(ctx, t)
+			if err != nil {
+				return err
+			}
+			if total > 0 {
+				v.held = append(v.held, t)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// The catalog checks prefix their own failures with
+		// "tenancy: verify"; a transaction that could not begin, scope or
+		// commit carries its own "tenancy:" context. Wrapping here would
+		// prefix either a second time.
+		return err
+	}
+	return db.report(ctx, &v)
+}
+
+// VerifyOptions configures VerifyAll.
+type VerifyOptions struct {
+	// Schemas lists the schemas to verify: every table in them is
+	// examined. Empty means public, the reference schema.
+	Schemas []string
+
+	// Shared lists the tables in those schemas that hold no tenant rows —
+	// a tenants directory, a members table, feature flags — and so carry
+	// no tenant policies. They are exempt from the tenant checks;
+	// everything else in Schemas is held to them.
+	//
+	// A name is plain or schema-qualified, as for Verify. A plain name
+	// exempts the table of that name. When more than one verified schema
+	// has a table of that name, the entry exempts neither and is
+	// reported, so it can be qualified. An entry that matches no table is
+	// reported too: a list that exempts nothing has drifted.
+	Shared []string
+}
+
+// VerifyAll checks that the database enforces tenancy on every table in
+// the configured schemas, not only on the ones a call remembers to name.
+//
+// Verify takes a list, and a list drifts. A tenant table that is missing
+// from its migration and from the call is readable by every tenant
+// through the tenant role — under the reference grants, which are
+// schema-wide with default privileges, that is every table a later
+// migration adds — and nothing reports it. VerifyAll reads the list from
+// the catalog instead. Each table in Schemas is either listed in Shared
+// or is checked exactly as Verify checks it, the end-to-end probes
+// included, and every problem is reported in a single error.
+//
+// A partition is part of the table it belongs to, not a table of its own:
+// it is shared when that table is shared, and a shared entry naming only
+// a partition matches no table.
+//
+// Like Verify, VerifyAll assumes the reference schema's tenant_id column
+// and only reads. It does not examine views, materialized views, foreign
+// tables, or anything outside Schemas.
+func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
+	schemas := opts.Schemas
+	if len(schemas) == 0 {
+		schemas = []string{defaultSchema}
+	}
+
+	var v verifier
+	err := db.Central(ctx, func(tx pgx.Tx) error {
+		v = verifier{tx: tx, cfg: db.cfg}
+		if err := v.checkLogin(ctx); err != nil {
+			return err
+		}
+		return v.checkCatalog(ctx, schemas, opts.Shared)
+	})
+	if err != nil {
+		// Not wrapped, for the reason Verify gives.
+		return err
+	}
+	return db.report(ctx, &v)
+}
+
+// verifier carries one verification's state: the central transaction the
+// catalog checks read through, the configured roles, and what has been
+// found so far.
+type verifier struct {
+	tx  pgx.Tx
+	cfg Config
+
+	problems []error
+	// held are the tenant tables that hold rows. The probes that prove
+	// them follow the catalog checks, each in its own transaction.
+	held []tableRef
+}
+
+// report proves the tables that hold rows and joins everything the
+// verification found into the error it returns.
+func (db *DB) report(ctx context.Context, v *verifier) error {
+	sentinel := TenantID(fmt.Sprintf("tenancy-verify-%d", time.Now().UnixNano()))
+	problems := v.problems
+	for _, t := range v.held {
+		problems = append(problems, db.probeTable(ctx, t, sentinel)...)
+	}
+	return errors.Join(problems...)
+}
+
+// checkLogin verifies the connection's login role: neither superuser nor
+// BYPASSRLS, and a member of both configured roles.
+func (v *verifier) checkLogin(ctx context.Context) error {
+	// Catalog checks read session_user, which SET ROLE cannot change:
+	// is_superuser would report the switched-into role instead.
+	var sessionUser string
+	var super, bypass bool
+	if err := v.tx.QueryRow(ctx, `SELECT session_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = session_user`).Scan(&sessionUser, &super, &bypass); err != nil {
+		return fmt.Errorf("tenancy: verify: %w", err)
+	}
+	if super {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is a superuser, which bypasses every row-level security policy; connect as a non-superuser role", sessionUser))
+	}
+	if bypass {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy", sessionUser))
+	}
+
+	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+		var member bool
+		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER')`, role).Scan(&member); err != nil {
+			return fmt.Errorf("tenancy: verify: %w", err)
+		}
+		if !member {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is not granted to %q; SET ROLE will fail at runtime", role, sessionUser))
+		}
+	}
+	return nil
+}
+
+// tableRef is one table as the checks address it. The fields are
+// separate because a name read from the catalog is not a string to parse
+// again: schema and plain locate the table's policies, ident is the SQL
+// identifier its rows are counted through, lookup is what to_regclass
+// resolves, and name is how findings refer to it.
+type tableRef struct {
+	name   string
+	schema string // "" when the lookup decides
+	plain  string
+	ident  string
+	lookup string
+}
+
+// parseTable reads a table argument the way Verify always has: plain or
+// schema-qualified, split at the last dot.
+func parseTable(table string) tableRef {
+	schema, plain := "", table
+	if dot := strings.LastIndex(table, "."); dot >= 0 {
+		schema, plain = table[:dot], table[dot+1:]
+	}
+	return tableRef{
+		name:   table,
+		schema: schema,
+		plain:  plain,
+		ident:  pgx.Identifier(strings.Split(table, ".")).Sanitize(),
+		lookup: table,
+	}
+}
+
+// checkTable runs the catalog checks for one table and returns its row
+// count, 0 when there are none to count. The error is a read that
+// failed: the caller stops there, because a check that could not run must
+// never read as a check that passed.
+func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
+	var kind string
+	var rls, forced bool
+	err := v.tx.QueryRow(ctx,
+		`SELECT relkind, relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = to_regclass($1)`,
+		t.lookup).Scan(&kind, &rls, &forced)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q does not exist", t.name))
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
+
+	if kind != "r" && kind != "p" {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: %q is not a table", t.name))
+		return 0, nil
+	}
+	if !rls {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", t.name, t.name))
+	}
+	if !forced {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", t.name, t.name))
+	}
+
+	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+		var n int
+		q := `SELECT count(*) FROM pg_policies WHERE tablename = $1 AND $2::name = ANY(roles)`
+		args := []any{t.plain, role}
+		if t.schema != "" {
+			q = `SELECT count(*) FROM pg_policies WHERE schemaname = $3 AND tablename = $1 AND $2::name = ANY(roles)`
+			args = append(args, t.schema)
+		}
+		if err := v.tx.QueryRow(ctx, q, args...).Scan(&n); err != nil {
+			return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+		}
+		if n == 0 {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.name, role, role))
+		}
+	}
+
+	var public int
+	q := `SELECT count(*) FROM pg_policies WHERE tablename = $1 AND 'public' = ANY(roles)`
+	args := []any{t.plain}
+	if t.schema != "" {
+		q = `SELECT count(*) FROM pg_policies WHERE schemaname = $2 AND tablename = $1 AND 'public' = ANY(roles)`
+		args = append(args, t.schema)
+	}
+	if err := v.tx.QueryRow(ctx, q, args...).Scan(&public); err != nil {
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
+	if public > 0 {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has a policy bound TO PUBLIC, which applies to every role and defeats tenant isolation", t.name))
+	}
+
+	var total int64
+	if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&total); err != nil {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
+	}
+	return total, nil
+}
+
+// probeTable proves the wiring end to end on a table that holds rows:
+// under the tenant role, an existing tenant sees exactly its own rows and
+// an unknown tenant sees none.
+func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []error {
+	var problems []error
+
+	var probeTenant string
+	err := db.Central(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT tenant_id FROM `+t.ident+` LIMIT 1`).Scan(&probeTenant)
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42703" {
+			problems = append(problems, fmt.Errorf("tenancy: verify: table %q has no tenant_id column; Verify assumes the reference schema", t.name))
+		} else {
+			problems = append(problems, fmt.Errorf("tenancy: verify: table %q: reading a probe tenant: %w", t.name, err))
+		}
+		return problems
+	}
+
+	var centralCount int64
+	if err := db.Central(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident+` WHERE tenant_id = $1`, probeTenant).Scan(&centralCount)
+	}); err != nil {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: counting the probe tenant: %w", t.name, err))
+		return problems
+	}
+
+	// Positive probe: the real tenant must see exactly its own rows.
+	// A policy expression that reads a different session setting
+	// filters everything out and fails here.
+	var seen int64
+	if err := db.begin(ctx, pgx.TxOptions{}, TenantID(probeTenant), db.cfg.TenantRole, func(tx Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&seen)
+	}); err != nil {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: probing as the tenant role: %w", t.name, err))
+		return problems
+	}
+	if seen != centralCount {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: the tenant role sees %d of %d rows for an existing tenant; the policy does not match the configured setting %q", t.name, seen, centralCount, db.cfg.Setting))
+	}
+
+	// Negative probe: an unknown tenant must see nothing.
+	var leaked int64
+	if err := db.begin(ctx, pgx.TxOptions{}, sentinel, db.cfg.TenantRole, func(tx Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&leaked)
+	}); err != nil {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: probing as an unknown tenant: %w", t.name, err))
+		return problems
+	}
+	if leaked != 0 {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: the tenant role sees %d rows for an unknown tenant", t.name, leaked))
+	}
+	return problems
+}
+
+// relation is one table as the catalog lists it for a verified schema.
+type relation struct {
+	oid       uint32
+	qualified string // schema and name, quoted only where SQL needs it
+	schema    string
+	name      string
+	kind      string // r or p
+	partition bool   // attached to a partitioned table
+	parent    uint32 // that table's oid; 0 when this is not a partition
+}
+
+// ref is the table as the checks address it.
+func (r relation) ref() tableRef {
+	return tableRef{name: r.qualified, schema: r.schema, plain: r.name, ident: r.qualified, lookup: r.qualified}
+}
+
+// checkCatalog verifies every table in schemas: each is listed in shared
+// or checked as a tenant table.
+func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) error {
+	existing, err := v.existingSchemas(ctx, schemas)
+	if err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	rels, err := v.relations(ctx, existing)
+	if err != nil {
+		return err
+	}
+
+	exempt, problems := sharedTables(rels, shared)
+	v.problems = append(v.problems, problems...)
+
+	byOID := make(map[uint32]relation, len(rels))
+	for _, r := range rels {
+		byOID[r.oid] = r
+	}
+	for _, r := range rels {
+		root := rootOf(r, byOID)
+		// A shared table's partitions are shared with it, and a tenant
+		// table's partitions belong to that table rather than standing
+		// as tables of their own.
+		if exempt[root.oid] || (r.partition && root.oid != r.oid) {
+			continue
+		}
+		total, err := v.checkTable(ctx, r.ref())
+		if err != nil {
+			return err
+		}
+		if total > 0 {
+			v.held = append(v.held, r.ref())
+		}
+	}
+	return nil
+}
+
+// existingSchemas returns those of names the catalog has, by name, and
+// reports the rest: a schema nobody created must not read as a clean one.
+func (v *verifier) existingSchemas(ctx context.Context, names []string) ([]string, error) {
+	existing, err := queryAll(ctx, v.tx, `SELECT nspname FROM pg_namespace WHERE nspname = ANY($1::text[]) ORDER BY nspname`,
+		func(rows pgx.Rows) (string, error) {
+			var name string
+			err := rows.Scan(&name)
+			return name, err
+		}, names)
+	if err != nil {
+		return nil, err
+	}
+
+	found := make(map[string]bool, len(existing))
+	for _, name := range existing {
+		found[name] = true
+	}
+	for _, name := range names {
+		if !found[name] {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: schema %q does not exist", name))
+		}
+	}
+	return existing, nil
+}
+
+// relations lists the tables in schemas, by name, each with the table a
+// partition belongs to.
+func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation, error) {
+	return queryAll(ctx, v.tx, `
+		SELECT c.oid,
+		       quote_ident(n.nspname) || '.' || quote_ident(c.relname),
+		       n.nspname,
+		       c.relname,
+		       c.relkind,
+		       c.relispartition,
+		       COALESCE((SELECT i.inhparent FROM pg_inherits i WHERE i.inhrelid = c.oid), 0)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p')
+		ORDER BY n.nspname, c.relname`,
+		func(rows pgx.Rows) (relation, error) {
+			var r relation
+			err := rows.Scan(&r.oid, &r.qualified, &r.schema, &r.name, &r.kind, &r.partition, &r.parent)
+			return r, err
+		}, schemas)
+}
+
+// rootOf returns the table a relation belongs to: itself when it is not
+// a partition, and otherwise the relation at the top of its chain of
+// parents. A partition whose parent is not among rels — it lives in a
+// schema that is not verified — stands on its own.
+func rootOf(r relation, rels map[uint32]relation) relation {
+	for r.partition {
+		parent, ok := rels[r.parent]
+		if !ok {
+			break
+		}
+		r = parent
+	}
+	return r
+}
+
+// sharedTables returns the relations that shared exempts from the tenant
+// checks, and the entries that exempt nothing.
+func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
+	exempt := make(map[uint32]bool)
+	var problems []error
+	for _, entry := range shared {
+		schema, plain := "", entry
+		if dot := strings.LastIndex(entry, "."); dot >= 0 {
+			schema, plain = entry[:dot], entry[dot+1:]
+		}
+
+		var matched []uint32
+		schemas := map[string]bool{}
+		for _, r := range rels {
+			// Only a table is classified: a view, or a partition that
+			// belongs to a table, cannot be shared on its own.
+			if (r.kind != "r" && r.kind != "p") || r.partition || r.name != plain || (schema != "" && r.schema != schema) {
+				continue
+			}
+			matched = append(matched, r.oid)
+			schemas[r.schema] = true
+		}
+
+		switch {
+		case len(matched) == 0:
+			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared but matches no table in the verified schemas", entry))
+		case len(schemas) > 1:
+			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared and names a table in %d schemas (%s); qualify it as schema.table", entry, len(schemas), strings.Join(sortedKeys(schemas), ", ")))
+		default:
+			for _, oid := range matched {
+				exempt[oid] = true
+			}
+		}
+	}
+	return exempt, problems
+}
+
+// sortedKeys returns the map's keys in order.
+func sortedKeys(m map[string]bool) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// queryAll collects one value per row of query, scanning each with scan.
+// Any failure — the query's, a row's, or the driver's after the last row —
+// returns with the verify prefix, so it is never mistaken for an empty
+// answer.
+func queryAll[T any](ctx context.Context, tx pgx.Tx, sql string, scan func(pgx.Rows) (T, error), args ...any) ([]T, error) {
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, fmt.Errorf("tenancy: verify: %w", err)
+	}
+	defer rows.Close()
+
+	var out []T
+	for rows.Next() {
+		value, err := scan(rows)
+		if err != nil {
+			return nil, fmt.Errorf("tenancy: verify: %w", err)
+		}
+		out = append(out, value)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("tenancy: verify: %w", err)
+	}
+	return out, nil
+}
