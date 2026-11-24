@@ -1,0 +1,84 @@
+package tenancy
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestHeaderResolver(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Tenant-ID", "acme")
+
+	if id, err := Header("X-Tenant-ID").ResolveTenant(r); err != nil || id != "acme" {
+		t.Fatalf("got (%q, %v), want (acme, nil)", id, err)
+	}
+	if id, err := Header("X-Tenant-ID").ResolveTenant(httptest.NewRequest("GET", "/", nil)); err != nil || id != "" {
+		t.Fatalf("absent header should decline, got (%q, %v)", id, err)
+	}
+}
+
+func TestCookieResolver(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: "tenant", Value: "acme"})
+
+	if id, err := Cookie("tenant").ResolveTenant(r); err != nil || id != "acme" {
+		t.Fatalf("got (%q, %v), want (acme, nil)", id, err)
+	}
+	if id, err := Cookie("tenant").ResolveTenant(httptest.NewRequest("GET", "/", nil)); err != nil || id != "" {
+		t.Fatalf("absent cookie should decline, got (%q, %v)", id, err)
+	}
+}
+
+func TestSubdomainResolver(t *testing.T) {
+	tests := []struct {
+		host   string
+		want   string
+		reason string
+	}{
+		{"acme.example.com", "acme", "one label below the domain"},
+		{"acme.example.com:8443", "acme", "port must be stripped"},
+		{"example.com", "", "the bare domain is not a tenant"},
+		{"a.b.example.com", "", "deeper hosts decline"},
+		{"acme.example.org", "", "a different domain declines"},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Host = tt.host
+		id, err := Subdomain("example.com").ResolveTenant(r)
+		if err != nil {
+			t.Fatalf("%s: unexpected error %v", tt.host, err)
+		}
+		if string(id) != tt.want {
+			t.Fatalf("%s: got %q, want %q (%s)", tt.host, id, tt.want, tt.reason)
+		}
+	}
+}
+
+func TestPathParamResolver(t *testing.T) {
+	// PathValue only populates for requests routed by a ServeMux pattern,
+	// so exercise it through a real mux.
+	got := make(chan TenantID, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /t/{tenant}/widgets", func(w http.ResponseWriter, r *http.Request) {
+		id, err := PathParam("tenant").ResolveTenant(r)
+		if err != nil {
+			t.Errorf("PathParam: %v", err)
+		}
+		got <- id
+	})
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/t/acme/widgets", nil))
+	if id := <-got; id != "acme" {
+		t.Fatalf("got tenant %q, want acme", id)
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("handler status %d, want 200", w.Code)
+	}
+
+	// A request the pattern did not match leaves PathValue empty.
+	if id, err := PathParam("tenant").ResolveTenant(httptest.NewRequest("GET", "/other", nil)); err != nil || id != "" {
+		t.Fatalf("unmatched pattern should decline, got (%q, %v)", id, err)
+	}
+}

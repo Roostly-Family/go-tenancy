@@ -1,0 +1,61 @@
+// Package tenancy provides multi-tenant access to PostgreSQL using row-level
+// security (RLS) for services built on pgx.
+//
+// The package enforces one pool-safe discipline: every tenant-scoped unit of
+// work runs inside a transaction whose first statements switch the connection
+// into the tenant role and set the tenant identifier with
+// set_config(..., true). The setting is transaction-local, so it evaporates at
+// COMMIT or ROLLBACK and a pooled connection can never inherit the previous
+// request's tenant. The same discipline keeps the pattern correct behind
+// external poolers such as PgBouncer in transaction mode.
+//
+// The database schema is not managed by this package. Tables need a NOT NULL
+// tenant_id column, ENABLE and FORCE ROW LEVEL SECURITY, and policies that
+// compare tenant_id against the session setting. The repository README
+// contains the reference SQL, including the tenant_app / tenant_admin roles
+// the package switches between and a restrictive policy that keeps the bare
+// login role from seeing anything.
+//
+// Tenant identity travels in the context.Context of the request:
+// Middleware resolves it, WithTenant and FromContext move it, and Tx turns
+// it into a transaction the database itself scopes. Missing tenants fail
+// loudly with ErrNoTenant instead of silently returning zero rows.
+package tenancy
+
+import (
+	"context"
+	"errors"
+)
+
+// TenantID identifies a tenant. It is an opaque string: the package never
+// parses, generates, or interprets it. Applications choose their own format
+// (ULID, UUID, slug) and their RLS policies cast the session value to the
+// tenant column's type.
+type TenantID string
+
+// ErrNoTenant is returned when a tenant-scoped operation runs in a context
+// that carries no tenant. The package fails loudly rather than letting
+// PostgreSQL silently return zero rows, because a missing tenant is a
+// programming or configuration error, not an empty result.
+var ErrNoTenant = errors.New("tenancy: no tenant in context")
+
+type ctxKey struct{}
+
+// WithTenant returns a copy of ctx that carries id. The zero value is
+// ignored: an empty TenantID is treated as no tenant at all.
+func WithTenant(ctx context.Context, id TenantID) context.Context {
+	return context.WithValue(ctx, ctxKey{}, id)
+}
+
+// FromContext returns the tenant carried by ctx. It returns ErrNoTenant if
+// ctx carries no tenant or an empty one.
+func FromContext(ctx context.Context) (TenantID, error) {
+	if ctx == nil {
+		return "", ErrNoTenant
+	}
+	id, ok := ctx.Value(ctxKey{}).(TenantID)
+	if !ok || id == "" {
+		return "", ErrNoTenant
+	}
+	return id, nil
+}
