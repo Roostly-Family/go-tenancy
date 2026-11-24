@@ -40,8 +40,9 @@ const defaultSchema = "public"
 // reads: it never writes to your tables.
 //
 // Verify examines only the tables it is named; one that no call names is
-// not examined at all. VerifyAll takes the list from the catalog instead
-// and checks every table in a schema.
+// not examined at all, and neither is any view. VerifyAll takes the list
+// from the catalog instead and checks every table, view and materialized
+// view in a schema.
 func (db *DB) Verify(ctx context.Context, tables ...string) error {
 	if len(tables) == 0 {
 		return errors.New("tenancy: verify: no tables given")
@@ -109,11 +110,11 @@ type VerifyOptions struct {
 //
 // A partition is part of the table it belongs to, not a table of its own:
 // it is shared when that table is shared, and a shared entry naming only
-// a partition matches no table. It is not left at that. ENABLE and FORCE
-// ROW LEVEL SECURITY on a partitioned table do not reach its partitions,
-// and a partition queried by name answers with its own flags alone, so
-// every partition must carry them too; what a tenant reads through the
-// table stays the table's policies.
+// a partition matches no table. The checks on the table still reach it.
+// ENABLE and FORCE ROW LEVEL SECURITY on a partitioned table do not reach
+// its partitions, and a partition queried by name answers with its own
+// flags alone, so every partition must carry them too. What a tenant
+// reads through the table stays the table's policies.
 //
 // A view runs under its owner's rights unless it is a security invoker
 // view, so a view over tenant tables owned by a superuser — the usual
