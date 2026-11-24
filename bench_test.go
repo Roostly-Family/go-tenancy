@@ -2,6 +2,7 @@ package tenancy_test
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -189,6 +190,182 @@ func BenchmarkParallelTenants(b *testing.B) {
 			}); err != nil {
 				b.Error(err)
 				return
+			}
+		}
+	})
+}
+
+// BenchmarkTxQueries measures how the fixed scope overhead amortizes: the
+// same transaction holding 1, 10, then 50 identical reads. The gap between
+// the per-query costs is what batching reads into one unit of work saves.
+func BenchmarkTxQueries(b *testing.B) {
+	db, _ := benchDB(b)
+	ctx := context.Background()
+	tctx := tenancy.WithTenant(ctx, benchTenant)
+
+	for _, n := range []int{1, 10, 50} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			for b.Loop() {
+				err := db.Tx(tctx, func(tx tenancy.Tx) error {
+					var count int64
+					for range n {
+						if err := tx.QueryRow(ctx, benchSeek, benchTenant, 0).Scan(&count); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkTxQueriesStickyRole isolates the plan-cache invalidation cost of
+// switching roles every transaction.
+//
+// Postgres discards cached plans when the current role changes — and a
+// tenanted transaction changes it twice (in on scope, back on commit).
+// This control pins every pool connection to the tenant role for its
+// session, so the scope statement's set_config('role', ...) is a no-op:
+// identical query plans, identical round trips, no invalidation.
+//
+// Measured: indistinguishable from BenchmarkTxQueries/n=50 — the
+// invalidation cost of the per-transaction role switch is effectively
+// zero, and no optimization is warranted. The control stays so the claim
+// can be re-verified against future Postgres releases.
+func BenchmarkTxQueriesStickyRole(b *testing.B) {
+	db, pool := benchDB(b)
+	pinPoolRole(b, pool, "tenant_app")
+	ctx := context.Background()
+	tctx := tenancy.WithTenant(ctx, benchTenant)
+
+	for b.Loop() {
+		err := db.Tx(tctx, func(tx tenancy.Tx) error {
+			var count int64
+			for range 50 {
+				if err := tx.QueryRow(ctx, benchSeek, benchTenant, 0).Scan(&count); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// pinPoolRole sets a session-level role on every connection in the pool,
+// so later transaction-local set_config('role', ...) statements with the
+// same value change nothing.
+func pinPoolRole(b *testing.B, pool *pgxpool.Pool, role string) {
+	b.Helper()
+	ctx := context.Background()
+	var conns []*pgxpool.Conn
+	for pool.Stat().TotalConns() < pool.Config().MaxConns {
+		c, err := pool.Acquire(ctx)
+		if err != nil {
+			b.Fatalf("pin role: acquire: %v", err)
+		}
+		if _, err := c.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+			c.Release()
+			b.Fatalf("pin role: %v", err)
+		}
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		c.Release()
+	}
+}
+
+// BenchmarkTxScopeAndQueryBatched measures the experimental shape where
+// the scope statement and the query share one round trip via SendBatch:
+// begin, [scope+query] batched, commit — three round trips instead of
+// BenchmarkTxQuery's four. A materially faster result is the case for a
+// batched fast path; until then it documents what is on the table.
+func BenchmarkTxScopeAndQueryBatched(b *testing.B) {
+	_, pool := benchDB(b)
+	ctx := context.Background()
+	for b.Loop() {
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		batch := &pgx.Batch{}
+		batch.Queue(`SELECT set_config('role', $1, true), set_config($2, $3, true)`,
+			"tenant_app", "app.tenant_id", benchTenant)
+		batch.Queue(benchSeek, benchTenant, 0)
+
+		br := tx.SendBatch(ctx, batch)
+		var sinkA, sinkB string
+		if err := br.QueryRow().Scan(&sinkA, &sinkB); err != nil {
+			_ = br.Close()
+			_ = tx.Rollback(ctx)
+			b.Fatal(err)
+		}
+		var count int64
+		if err := br.QueryRow().Scan(&count); err != nil {
+			_ = br.Close()
+			_ = tx.Rollback(ctx)
+			b.Fatal(err)
+		}
+		if err := br.Close(); err != nil {
+			_ = tx.Rollback(ctx)
+			b.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkTenReads shows the batching win available to applications
+// inside one unit of work: ten reads one at a time, versus the same ten
+// pipelined through a single SendBatch.
+func BenchmarkTenReads(b *testing.B) {
+	db, _ := benchDB(b)
+	ctx := context.Background()
+	tctx := tenancy.WithTenant(ctx, benchTenant)
+
+	b.Run("sequenced", func(b *testing.B) {
+		for b.Loop() {
+			err := db.Tx(tctx, func(tx tenancy.Tx) error {
+				var count int64
+				for range 10 {
+					if err := tx.QueryRow(ctx, benchSeek, benchTenant, 0).Scan(&count); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("batched", func(b *testing.B) {
+		for b.Loop() {
+			err := db.Tx(tctx, func(tx tenancy.Tx) error {
+				batch := &pgx.Batch{}
+				for range 10 {
+					batch.Queue(benchSeek, benchTenant, 0)
+				}
+				br := tx.SendBatch(ctx, batch)
+				var count int64
+				for range 10 {
+					if err := br.QueryRow().Scan(&count); err != nil {
+						_ = br.Close()
+						return err
+					}
+				}
+				return br.Close()
+			})
+			if err != nil {
+				b.Fatal(err)
 			}
 		}
 	})

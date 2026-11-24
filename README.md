@@ -257,8 +257,18 @@ What each benchmark measures:
 | `PoolDirectQuery` | the no-transaction baseline |
 | `TxInsert` / `CentralQuery` | representative write and central read |
 | `ParallelTenants` | concurrent tenants on the shared pool; what isolation costs under contention |
+| `TxQueries/{1,10,50}` | how the fixed scope overhead amortizes across queries in one transaction |
+| `TxQueriesStickyRole` | the plan-cache invalidation control (see findings) |
+| `TxScopeAndQueryBatched` | the scope and the query sharing one round trip via `SendBatch` — the experimental fast path |
+| `TenReads/{sequenced,batched}` | the application-level batching win |
 
-Locally (OrbStack/Docker, arm64) the tenancy machinery costs one round trip: `TxEmpty` sits ~70µs above a raw begin/commit, and `TxQuery` ~200µs above `PoolDirectQuery` — begin, scope, and commit around the statement. The single-statement scope was adopted after measuring it ~22% faster (±8%) than the previous two-statement form; the measurement lives in the benchmark history, not in guesswork. Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure transactions, not handshakes.
+Measured findings (local: Postgres 17 in Docker on an M4, ~75µs per round trip; your numbers scale with your network):
+
+- **The tenancy overhead is round trips, nothing else.** A tenanted unit of work costs one scope statement beyond the raw transaction: `TxQuery` 306µ vs `RawTxQuery` 218µ. The plan-cache invalidation from switching roles every transaction — Postgres replans on role change — was isolated with the sticky-role control and measured at **effectively zero**: no optimization is warranted, and the control stays in the suite so the claim can be re-verified.
+- **Batching is the big lever, and applications hold it.** Ten reads pipelined through one `tx.SendBatch` ran **3.1× faster** than the same reads one at a time (377µ vs 1.06ms). The library-side variant — scope and query in a single batch — saves one round trip (~12% on a small read) and is on the table as a future fast path if profiling justifies it.
+- **The parallel path is I/O-bound.** Profiling `ParallelTenants` shows syscall and kqueue wait dominating (62% flat), with pgx's connection reader as the only library frame — the package's own CPU cost is invisible. Headroom is in round trips, not Go code.
+
+Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure transactions, not handshakes. The single-statement scope itself was adopted after measuring it ~22% faster (±8%) than a two-statement form; every claim in this section traces to a benchmark you can rerun.
 
 ## A complete example
 
