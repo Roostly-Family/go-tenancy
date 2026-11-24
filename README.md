@@ -31,13 +31,14 @@ Middleware(Header("X-Tenant-ID"))        db.Tx(ctx, fn)
         │                                       │
         ▼                                       ▼
 tenant → context.Context            BEGIN
-                                         SELECT set_config('role', $1, true),
-                                                set_config('app.tenant_id', $2, true)
-                                         ... fn runs; RLS filters every statement
-                                         COMMIT  (both settings evaporate)
+                                          SELECT set_config('role', $1, true),
+                                                 set_config('app.tenant_id', $2, true)
+                                     (one batch: BEGIN and the scope share a round trip)
+                                          ... fn runs; RLS filters every statement
+                                          COMMIT  (both settings evaporate)
 ```
 
-PostgreSQL does the isolation. The role switch and tenant identifier are set by one statement with two bind parameters — one round trip, no injection surface — and both are transaction-local (`set_config(..., true)`). There is no session-level `SET` anywhere, so no pooler topology can leak it.
+PostgreSQL does the isolation. The role switch and tenant identifier are set by one statement with two bind parameters — no injection surface — sent in the same batch as the `BEGIN`, so the two share a round trip. Both settings are transaction-local (`set_config(..., true)`). There is no session-level `SET` anywhere, so no pooler topology can leak it.
 
 ## Database setup
 
@@ -252,24 +253,24 @@ What each benchmark measures:
 
 | Benchmark | Meaning |
 |---|---|
-| `TxEmpty` | the floor of tenant work: begin, scope (one statement), commit |
-| `TxEmptyCombinedScope` | the same scope hand-rolled against the pool — the gap to `TxEmpty` is the library's own overhead |
-| `TxQuery` vs `RawTxQuery` | the total price of tenancy for a small read: one scope statement plus any plan-cache effects of the per-transaction role switch |
+| `TxEmpty` | the floor of tenant work: BEGIN and the scope in one batch, then commit — two round trips |
+| `TxEmptyCombinedScope` | the same batched begin hand-rolled against the pool — the gap to `TxEmpty` is the library's own overhead |
+| `TxQuery` vs `RawTxQuery` | the total price of tenancy for a small read: the scope statement — which shares `BEGIN`'s round trip — plus any plan-cache effects of the per-transaction role switch |
 | `PoolDirectQuery` | the no-transaction baseline |
 | `TxInsert` / `CentralQuery` | representative write and central read |
 | `ParallelTenants` | concurrent tenants on the shared pool; what isolation costs under contention |
 | `TxQueries/{1,10,50}` | how the fixed scope overhead amortizes across queries in one transaction |
 | `TxQueriesStickyRole` | the plan-cache invalidation control (see findings) |
-| `TxScopeAndQueryBatched` | the scope and the query sharing one round trip via `SendBatch` — the experimental fast path |
+| `TxQueryFloor` | begin, scope and the query in one batch, then commit — the two-round-trip floor, hand-rolled; what is still on the table |
 | `TenReads/{sequenced,batched}` | the application-level batching win |
 
 Measured findings (local: Postgres 17 in Docker on an M4, ~75µs per round trip; your numbers scale with your network):
 
-- **The tenancy overhead is round trips, nothing else.** A tenanted unit of work costs one scope statement beyond the raw transaction: `TxQuery` 306µ vs `RawTxQuery` 218µ. The plan-cache invalidation from switching roles every transaction — Postgres replans on role change — was isolated with the sticky-role control and measured at **effectively zero**: no optimization is warranted, and the control stays in the suite so the claim can be re-verified.
-- **Batching is the big lever, and applications hold it.** Ten reads pipelined through one `tx.SendBatch` ran **3.1× faster** than the same reads one at a time (377µ vs 1.06ms). The library-side variant — scope and query in a single batch — saves one round trip (~12% on a small read) and is on the table as a future fast path if profiling justifies it.
+- **The tenancy overhead is round trips, nothing else.** A tenanted unit of work costs two round trips beyond a bare pooled statement — the batched `BEGIN` and scope, then the `COMMIT` — and nothing measurable on top: `TxQuery` 245µ vs `RawTxQuery` 227µ. The plan-cache invalidation from switching roles every transaction — Postgres replans on role change — was isolated with the sticky-role control and measured at **effectively zero**: no optimization is warranted, and the control stays in the suite so the claim can be re-verified.
+- **Batching is the big lever.** Ten reads pipelined through one `tx.SendBatch` ran **3.2× faster** than the same reads one at a time (297µ vs 947µ) — that saving belongs to the application. The library's own slice is the batched begin: measured against a `BEGIN` followed by the scope, it made a small read **20% faster** (308µ → 245µ), an empty transaction **33% faster** (228µ → 154µ), and concurrent tenants under load 19% faster. One round trip is left on a single-statement transaction; `TxQueryFloor` hand-rolls it at 180µ, and the design notes say why it is not built.
 - **The parallel path is I/O-bound.** Profiling `ParallelTenants` shows syscall and kqueue wait dominating (62% flat), with pgx's connection reader as the only library frame — the package's own CPU cost is invisible. Headroom is in round trips, not Go code.
 
-Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure transactions, not handshakes. The single-statement scope itself was adopted after measuring it ~22% faster (±8%) than a two-statement form; every claim in this section traces to a benchmark you can rerun.
+Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure transactions, not handshakes. Both shapes were adopted the same way: the single-statement scope after measuring it ~22% faster (±8%) than a two-statement form, and the batched begin after interleaved ten-run comparisons against the shape it replaced. The batch costs about 0.7 KB and 22 more allocations per transaction — pgx's batch bookkeeping, which the hand-rolled control pays too — visible in `-benchmem` and dwarfed by a round trip. Every claim in this section traces to a benchmark you can rerun.
 
 ## A complete example
 
@@ -277,10 +278,11 @@ Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure trans
 
 ## Design notes
 
-- **Why transaction-scoped and not pool hooks?** Session-level settings (`SET`, `set_config(..., false)` with pool acquire/release hooks) were measured to leak under concurrent load and break entirely behind PgBouncer in transaction mode; a transaction whose first statement sets the tenant stays correct in every topology. The cost is a begin/commit around reads — about 0.14ms locally.
+- **Why transaction-scoped and not pool hooks?** Session-level settings (`SET`, `set_config(..., false)` with pool acquire/release hooks) were measured to leak under concurrent load and break entirely behind PgBouncer in transaction mode; a transaction whose first statement sets the tenant stays correct in every topology. The cost is a begin/commit around reads — two round trips, `TxEmpty` at about 0.15ms locally.
 - **Why roles at all?** `current_setting`-only policies cannot distinguish "tenant code" from "anything else on the same connection". Switching into `tenant_app` inside the transaction, combined with the restrictive deny on the bare login role, means even code that bypasses this package gets default-deny.
 - **Why a marker `Tx` type?** Repositories that accept `tenancy.Tx` cannot be handed a tenantless or central transaction — the compiler enforces what would otherwise be a runtime hope.
 - **What's deliberately absent:** ORM adapters, migration runners, per-tenant schemas/databases, session-level `SET`, and bypass flags. Add them only when a real need appears.
+- **Why does `BEGIN` share the scope's round trip?** pgx v5.12.0 can begin a transaction as the first query of a batch (`pgx.Batch.BeginTx`), so the scope statement follows it in the same round trip. Nothing else moved: the scope is still applied and verified before the callback runs, and begin and scope failures still surface before it. One more round trip is available by deferring the begin to the callback's first statement; that would move those failures inside the callback, so it stays measured (`TxQueryFloor`) rather than built.
 
 ## References
 

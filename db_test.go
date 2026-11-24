@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,24 +13,105 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// The package's Pool interface is satisfied by the real thing.
-var _ Pool = (*pgxpool.Pool)(nil)
+// The package's Pool interface is satisfied by the real things.
+var (
+	_ Pool = (*pgxpool.Pool)(nil)
+	_ Pool = (*pgx.Conn)(nil)
+)
 
-// fakePool implements Pool. When err is set, BeginTx fails; tests that
-// expect BeginTx to never be called set err to a marker error. It records
-// the TxOptions of every begin so option passthrough can be asserted.
-type fakePool struct {
-	tx   *fakeTx
-	err  error
-	opts []pgx.TxOptions
+// batchResult is one scripted answer to a queued query: the command tag
+// Exec returns, or the error.
+type batchResult struct {
+	tag pgconn.CommandTag
+	err error
 }
 
-func (p *fakePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
-	p.opts = append(p.opts, opts)
+// healthyBegin is what PostgreSQL answers the batch the package sends:
+// BEGIN, then the scope statement's SELECT.
+func healthyBegin() []batchResult {
+	return []batchResult{{tag: pgconn.NewCommandTag(beginTag)}, {tag: pgconn.NewCommandTag("SELECT 1")}}
+}
+
+// errScriptExhausted answers a read the test did not script.
+var errScriptExhausted = errors.New("fake: script exhausted")
+
+// fakePool implements Pool. It records every batch sent — so tests can
+// assert exactly what would reach the database — and answers each with
+// script (healthyBegin when nil), handing out tx as the transaction. When
+// err is set, the batch fails before it is sent, the way a pool that cannot
+// acquire a connection fails.
+type fakePool struct {
+	tx       *fakeTx
+	script   []batchResult
+	err      error
+	closeErr error
+	batches  []*pgx.Batch
+}
+
+func (p *fakePool) SendBatch(_ context.Context, b *pgx.Batch) pgx.BatchResults {
+	p.batches = append(p.batches, b)
 	if p.err != nil {
-		return nil, p.err
+		return pgx.FailedBatchResults(b, p.err)
 	}
-	return p.tx, nil
+	script := p.script
+	if script == nil {
+		script = healthyBegin()
+	}
+	return &fakeBatchResults{tx: p.tx, script: script, closeErr: p.closeErr}
+}
+
+// fakeBatchResults answers the queued queries in order from script. Once
+// it is exhausted, every read fails with errScriptExhausted, so a query the
+// test did not expect fails loudly instead of passing silently.
+type fakeBatchResults struct {
+	tx       *fakeTx
+	script   []batchResult
+	closeErr error
+	closed   bool
+}
+
+// Exec implements pgx.BatchResults.
+func (br *fakeBatchResults) Exec() (pgconn.CommandTag, error) {
+	if br.closed {
+		return pgconn.CommandTag{}, errors.New("fakeBatchResults: batch already closed")
+	}
+	if len(br.script) == 0 {
+		return pgconn.CommandTag{}, errScriptExhausted
+	}
+	res := br.script[0]
+	br.script = br.script[1:]
+	return res.tag, res.err
+}
+
+// Query implements pgx.BatchResults.
+func (br *fakeBatchResults) Query() (pgx.Rows, error) {
+	return nil, errors.New("fakeBatchResults: Query is not scripted")
+}
+
+// QueryRow implements pgx.BatchResults.
+func (br *fakeBatchResults) QueryRow() pgx.Row {
+	return fakeRow{rowResult{err: errors.New("fakeBatchResults: QueryRow is not scripted")}}
+}
+
+// Close implements pgx.BatchResults.
+func (br *fakeBatchResults) Close() error {
+	if br.closed {
+		return br.closeErr
+	}
+	br.closed = true
+	if br.tx != nil {
+		br.tx.log("close")
+	}
+	return br.closeErr
+}
+
+// Tx implements pgx.BatchResults: the transaction the batch began, or nil
+// when the pool has none.
+func (br *fakeBatchResults) Tx() pgx.Tx {
+	if br.tx == nil {
+		return nil
+	}
+	return br.tx
 }
 
 // fakeTx implements just the pgx.Tx methods the package uses. The embedded
@@ -37,12 +119,13 @@ func (p *fakePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, err
 type fakeTx struct {
 	pgx.Tx
 
-	execSQL    []string
-	execArgs   [][]any
-	fnErr      error
 	commitErr  error
 	committed  bool
 	rolledBack bool
+
+	// ops, when set, records what happened to the transaction and to the
+	// batch that began it, in order, so tests can pin the sequencing.
+	ops *[]string
 
 	// rows scripts QueryRow in call order. Once exhausted, every row
 	// fails to scan with errScriptExhausted, so a query the test did not
@@ -51,8 +134,12 @@ type fakeTx struct {
 	rowSQL []string
 }
 
-// errScriptExhausted answers a QueryRow the test did not script.
-var errScriptExhausted = errors.New("fakeTx: QueryRow script exhausted")
+// log records op in the shared timeline.
+func (f *fakeTx) log(op string) {
+	if f.ops != nil {
+		*f.ops = append(*f.ops, op)
+	}
+}
 
 // rowResult is one scripted answer to QueryRow: the values Scan copies
 // into dest, or the error Scan returns.
@@ -104,12 +191,6 @@ func (r fakeRow) Scan(dest ...any) error {
 	return nil
 }
 
-func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	f.execSQL = append(f.execSQL, sql)
-	f.execArgs = append(f.execArgs, append([]any(nil), args...))
-	return pgconn.CommandTag{}, nil
-}
-
 func (f *fakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	f.rowSQL = append(f.rowSQL, sql)
 	if len(f.rows) == 0 {
@@ -121,67 +202,109 @@ func (f *fakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 }
 
 func (f *fakeTx) Commit(context.Context) error {
+	f.log("commit")
 	f.committed = true
 	return f.commitErr
 }
 
+// Rollback is a no-op after a commit, as it is in pgx: the package defers
+// one to every transaction, including the ones that commit.
 func (f *fakeTx) Rollback(context.Context) error {
+	if f.committed {
+		return pgx.ErrTxClosed
+	}
+	f.log("rollback")
 	f.rolledBack = true
 	return nil
 }
 
-func TestTxSetsScopeBeforeFn(t *testing.T) {
-	tx := &fakeTx{}
-	db := New(&fakePool{tx: tx}, Config{})
+// scopes returns the scope statement of every batch the pool sent. Each
+// batch must be exactly a BEGIN — plain or with transaction options —
+// followed by that one statement.
+func scopes(t *testing.T, pool *fakePool) []*pgx.QueuedQuery {
+	t.Helper()
+	var out []*pgx.QueuedQuery
+	for _, b := range pool.batches {
+		q := b.QueuedQueries
+		if len(q) != 2 || !strings.HasPrefix(strings.ToLower(q[0].SQL), "begin") {
+			var sqls []string
+			for _, qq := range q {
+				sqls = append(sqls, qq.SQL)
+			}
+			t.Fatalf("a batch sent to the pool is %v, want [begin <scope statement>]", sqls)
+		}
+		out = append(out, q[1])
+	}
+	return out
+}
 
-	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error { return nil })
+// scope returns the scope statement of the only batch the pool sent.
+func scope(t *testing.T, pool *fakePool) *pgx.QueuedQuery {
+	t.Helper()
+	got := scopes(t, pool)
+	if len(got) != 1 {
+		t.Fatalf("the pool received %d batches, want 1", len(got))
+	}
+	return got[0]
+}
+
+func TestTxSetsScopeBeforeFn(t *testing.T) {
+	var ops []string
+	pool := &fakePool{tx: &fakeTx{ops: &ops}}
+	db := New(pool, Config{})
+
+	err := db.Tx(WithTenant(context.Background(), "acme"), func(tx Tx) error {
+		tx.Tx.(*fakeTx).log("fn")
+		return nil
+	})
 	if err != nil {
 		t.Fatalf("Tx: %v", err)
 	}
 
 	// One statement: the role switch and the tenant setting share a single
-	// round trip, and both values are bind parameters.
-	if len(tx.execSQL) != 1 {
-		t.Fatalf("expected a single scope statement, got %v", tx.execSQL)
+	// query, every value is a bind parameter, and the query rides in the
+	// same batch as the BEGIN.
+	got := scope(t, pool)
+	if want := "SELECT set_config('role', $1, true), set_config($2, $3, true)"; got.SQL != want {
+		t.Fatalf("scope statement = %q, want %q", got.SQL, want)
 	}
-	if want := "SELECT set_config('role', $1, true), set_config($2, $3, true)"; tx.execSQL[0] != want {
-		t.Fatalf("scope statement = %q, want %q", tx.execSQL[0], want)
+	if want := []any{DefaultTenantRole, DefaultSetting, "acme"}; !reflect.DeepEqual(got.Arguments, want) {
+		t.Fatalf("scope args = %v, want %v", got.Arguments, want)
 	}
-	if got := tx.execArgs[0]; len(got) != 3 || got[0] != DefaultTenantRole || got[1] != DefaultSetting || got[2] != "acme" {
-		t.Fatalf("scope args = %v, want [tenant_app %s acme]", got, DefaultSetting)
-	}
-	if !tx.committed {
-		t.Fatal("transaction was not committed")
+	// The scope is applied, and its batch closed, before fn runs.
+	if got := strings.Join(ops, " "); got != "close fn commit" {
+		t.Fatalf("transaction timeline = %q, want %q", got, "close fn commit")
 	}
 }
 
 func TestTxHonorsConfig(t *testing.T) {
-	tx := &fakeTx{}
-	db := New(&fakePool{tx: tx}, Config{Setting: "my.tenant", TenantRole: "r1", CentralRole: "r2"})
+	pool := &fakePool{tx: &fakeTx{}}
+	db := New(pool, Config{Setting: "my.tenant", TenantRole: "r1", CentralRole: "r2"})
 
 	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error { return nil })
 	if err != nil {
 		t.Fatalf("Tx: %v", err)
 	}
-	if got := tx.execArgs[0]; len(got) != 3 || got[0] != "r1" || got[1] != "my.tenant" || got[2] != "acme" {
+	if got := scope(t, pool).Arguments; !reflect.DeepEqual(got, []any{"r1", "my.tenant", "acme"}) {
 		t.Fatalf("Tx scope args = %v, want [r1 my.tenant acme]", got)
 	}
 
-	central := &fakeTx{}
-	db = New(&fakePool{tx: central}, Config{Setting: "my.tenant", TenantRole: "r1", CentralRole: "r2"})
+	central := &fakePool{tx: &fakeTx{}}
+	db = New(central, Config{Setting: "my.tenant", TenantRole: "r1", CentralRole: "r2"})
 	if err := db.Central(context.Background(), func(pgx.Tx) error { return nil }); err != nil {
 		t.Fatalf("Central: %v", err)
 	}
-	if want := "SELECT set_config('role', $1, true)"; central.execSQL[0] != want {
-		t.Fatalf("Central scope statement = %q, want %q", central.execSQL[0], want)
+	got := scope(t, central)
+	if want := "SELECT set_config('role', $1, true)"; got.SQL != want {
+		t.Fatalf("Central scope statement = %q, want %q", got.SQL, want)
 	}
-	if got := central.execArgs[0]; len(got) != 1 || got[0] != "r2" {
-		t.Fatalf("Central scope args = %v, want [r2]", got)
+	if !reflect.DeepEqual(got.Arguments, []any{"r2"}) {
+		t.Fatalf("Central scope args = %v, want [r2]", got.Arguments)
 	}
 }
 
 func TestTxFnErrorRollsBack(t *testing.T) {
-	tx := &fakeTx{fnErr: errors.New("boom")}
+	tx := &fakeTx{}
 	db := New(&fakePool{tx: tx}, Config{})
 
 	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error { return errors.New("boom") })
@@ -206,48 +329,149 @@ func TestTxCommitErrorPropagates(t *testing.T) {
 	}
 }
 
+// TestTxBeginErrorPropagates covers both ways a begin fails: the pool
+// cannot acquire a connection, so nothing is sent, or the server rejects
+// the BEGIN itself.
 func TestTxBeginErrorPropagates(t *testing.T) {
-	sentinel := errors.New("pool exhausted")
-	db := New(&fakePool{err: sentinel}, Config{})
+	sentinel := errors.New("begin rejected")
+	for _, tc := range []struct {
+		name string
+		pool *fakePool
+	}{
+		{"no connection", &fakePool{tx: &fakeTx{}, err: sentinel}},
+		{"BEGIN rejected", &fakePool{tx: &fakeTx{}, script: []batchResult{{err: sentinel}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := New(tc.pool, Config{})
 
-	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error { return nil })
-	if !errors.Is(err, sentinel) {
+			var ran bool
+			err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error {
+				ran = true
+				return nil
+			})
+			if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "begin transaction") {
+				t.Fatalf("expected wrapped begin error, got %v", err)
+			}
+			if ran {
+				t.Fatal("fn must not run when the transaction could not begin")
+			}
+		})
+	}
+}
+
+// TestTxBatchCloseErrorPropagates: the package closes the batch before it
+// trusts the transaction, so a close that fails is a begin that failed.
+func TestTxBatchCloseErrorPropagates(t *testing.T) {
+	sentinel := errors.New("conn closed")
+	tx := &fakeTx{}
+	db := New(&fakePool{tx: tx, closeErr: sentinel}, Config{})
+
+	var ran bool
+	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error {
+		ran = true
+		return nil
+	})
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "begin transaction") {
 		t.Fatalf("expected wrapped begin error, got %v", err)
+	}
+	if ran || tx.committed || !tx.rolledBack {
+		t.Fatalf("after a failed close: ran=%v committed=%v rolledBack=%v, want fn skipped and a rollback", ran, tx.committed, tx.rolledBack)
+	}
+}
+
+// TestTxScopeErrorRollsBackBeforeFn: a scope statement that fails — a role
+// the login user is not a member of — surfaces with its own context before
+// fn runs, and leaves nothing open behind it.
+func TestTxScopeErrorRollsBackBeforeFn(t *testing.T) {
+	sentinel := errors.New(`permission denied to set role "tenant_app"`)
+	var ops []string
+	tx := &fakeTx{ops: &ops}
+	db := New(&fakePool{tx: tx, script: []batchResult{{tag: pgconn.NewCommandTag(beginTag)}, {err: sentinel}}}, Config{})
+
+	var ran bool
+	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error {
+		ran = true
+		return nil
+	})
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), `set tenant scope (role "tenant_app")`) {
+		t.Fatalf("Tx returned %v, want the scope failure wrapped with its context", err)
+	}
+	if ran {
+		t.Fatal("fn must not run when the scope could not be applied")
+	}
+	// pgx needs the batch closed before the transaction is touched.
+	if got := strings.Join(ops, " "); got != "close rollback" {
+		t.Fatalf("transaction timeline = %q, want the batch closed, then the rollback", got)
+	}
+}
+
+// TestTxRejectsBatchThatDidNotBegin: a Pool whose first result is not
+// BEGIN did not run the batch this package sent, so nothing it hands back
+// can be trusted to be scoped.
+func TestTxRejectsBatchThatDidNotBegin(t *testing.T) {
+	tx := &fakeTx{}
+	db := New(&fakePool{tx: tx, script: []batchResult{{tag: pgconn.NewCommandTag("SELECT 1")}, {tag: pgconn.NewCommandTag("SELECT 1")}}}, Config{})
+
+	var ran bool
+	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error {
+		ran = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), `"SELECT 1", want BEGIN`) {
+		t.Fatalf("Tx returned %v, want the batch rejected for not beginning with BEGIN", err)
+	}
+	if ran || tx.committed || !tx.rolledBack {
+		t.Fatalf("after a rejected batch: ran=%v committed=%v rolledBack=%v, want fn skipped and a rollback", ran, tx.committed, tx.rolledBack)
+	}
+}
+
+// TestTxRejectsPoolWithoutTransaction: BatchResults.Tx is nil when a Pool
+// ran the batch without beginning the transaction it asked for — there
+// would be nothing to commit or roll back.
+func TestTxRejectsPoolWithoutTransaction(t *testing.T) {
+	db := New(&fakePool{}, Config{})
+
+	err := db.Tx(WithTenant(context.Background(), "acme"), func(Tx) error {
+		t.Error("fn must not run without a transaction")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "no transaction") {
+		t.Fatalf("Tx returned %v, want the missing transaction reported", err)
 	}
 }
 
 func TestTxMissingTenantNeverTouchesDatabase(t *testing.T) {
-	// BeginTx is rigged to fail: if the missing-tenant check ever lets a
-	// query through, this test fails with the pool error instead of
+	// The pool is rigged to fail: if the missing-tenant check ever lets a
+	// batch through, this test fails with the pool error instead of
 	// ErrNoTenant.
-	db := New(&fakePool{err: errors.New("database was touched")}, Config{})
+	pool := &fakePool{err: errors.New("database was touched")}
+	db := New(pool, Config{})
 
 	err := db.Tx(context.Background(), func(Tx) error { return nil })
 	if !errors.Is(err, ErrNoTenant) {
 		t.Fatalf("got %v, want ErrNoTenant and no database access", err)
 	}
+	if len(pool.batches) != 0 {
+		t.Fatalf("a missing tenant sent %d batches", len(pool.batches))
+	}
 }
 
 func TestCentralSetsRoleWithoutTenant(t *testing.T) {
 	tx := &fakeTx{}
-	db := New(&fakePool{tx: tx}, Config{})
+	pool := &fakePool{tx: tx}
+	db := New(pool, Config{})
 
-	var got pgx.Tx
-	err := db.Central(context.Background(), func(pgx.Tx) error { got = tx; return nil })
+	err := db.Central(context.Background(), func(pgx.Tx) error { return nil })
 	if err != nil {
 		t.Fatalf("Central: %v", err)
 	}
-	if got == nil {
-		t.Fatal("Central callback did not receive the transaction")
+	// Central must set only the role.
+	got := scope(t, pool)
+	if want := "SELECT set_config('role', $1, true)"; got.SQL != want {
+		t.Fatalf("Central scope statement = %q, want %q", got.SQL, want)
 	}
-	if len(tx.execSQL) != 1 {
-		t.Fatalf("Central must set only the role, got statements %v", tx.execSQL)
-	}
-	if want := "SELECT set_config('role', $1, true)"; tx.execSQL[0] != want {
-		t.Fatalf("Central scope statement = %q, want %q", tx.execSQL[0], want)
-	}
-	if got := tx.execArgs[0]; len(got) != 1 || got[0] != DefaultCentralRole {
-		t.Fatalf("Central scope args = %v, want [tenant_admin]", got)
+	if !reflect.DeepEqual(got.Arguments, []any{DefaultCentralRole}) {
+		t.Fatalf("Central scope args = %v, want [tenant_admin]", got.Arguments)
 	}
 	if !tx.committed {
 		t.Fatal("Central transaction was not committed")
@@ -272,8 +496,7 @@ func TestTxCallbackReceivesTenant(t *testing.T) {
 }
 
 func TestForEachTenantVisitsAllInOrder(t *testing.T) {
-	tx := &fakeTx{}
-	db := New(&fakePool{tx: tx}, Config{})
+	db := New(&fakePool{tx: &fakeTx{}}, Config{})
 
 	var visited []TenantID
 	err := db.ForEachTenant(context.Background(), []TenantID{"a", "b", "c"}, func(ctx context.Context, tx Tx) error {
@@ -296,8 +519,7 @@ func TestForEachTenantVisitsAllInOrder(t *testing.T) {
 }
 
 func TestForEachTenantStopsAtFirstError(t *testing.T) {
-	tx := &fakeTx{}
-	db := New(&fakePool{tx: tx}, Config{})
+	db := New(&fakePool{tx: &fakeTx{}}, Config{})
 
 	var visited []TenantID
 	err := db.ForEachTenant(context.Background(), []TenantID{"a", "b", "c"}, func(ctx context.Context, tx Tx) error {

@@ -54,23 +54,44 @@ func BenchmarkTxEmpty(b *testing.B) {
 	}
 }
 
-// BenchmarkTxEmptyCombinedScope hand-rolls the same single-statement scope
-// DB.applyScope now uses. The gap to BenchmarkTxEmpty is the library's own
-// overhead per transaction — it should hover near zero — and the benchmark
-// stays as the control for any future change to the scope statements.
+// queueScope queues the scope statement DB.beginScoped sends: the role
+// switch and the tenant setting as one query with bind parameters.
+func queueScope(batch *pgx.Batch) {
+	batch.Queue(`SELECT set_config('role', $1, true), set_config($2, $3, true)`,
+		"tenant_app", "app.tenant_id", benchTenant)
+}
+
+// failBatch reports a hand-rolled transaction whose batch failed.
+func failBatch(b *testing.B, ctx context.Context, br pgx.BatchResults, tx pgx.Tx, err error) {
+	b.Helper()
+	_ = br.Close()
+	_ = tx.Rollback(ctx)
+	b.Fatal(err)
+}
+
+// BenchmarkTxEmptyCombinedScope hand-rolls the begin DB.beginScoped uses:
+// BEGIN and the single-statement scope as two queries of one batch, then
+// commit. The gap to BenchmarkTxEmpty is the library's own overhead per
+// transaction — it should hover near zero — and the benchmark stays as the
+// control for any future change to the begin or the scope statements.
 func BenchmarkTxEmptyCombinedScope(b *testing.B) {
 	_, pool := benchDB(b)
 	ctx := context.Background()
 	for b.Loop() {
-		tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
-		if err != nil {
-			b.Fatal(err)
+		batch := &pgx.Batch{}
+		batch.BeginTx(pgx.TxOptions{})
+		queueScope(batch)
+
+		br := pool.SendBatch(ctx, batch)
+		tx := br.Tx()
+		if _, err := br.Exec(); err != nil {
+			failBatch(b, ctx, br, tx, err)
 		}
-		if _, err := tx.Exec(ctx,
-			`SELECT set_config('role', $1, true), set_config($2, $3, true)`,
-			"tenant_app", "app.tenant_id", benchTenant); err != nil {
-			_ = tx.Rollback(ctx)
-			b.Fatal(err)
+		if _, err := br.Exec(); err != nil {
+			failBatch(b, ctx, br, tx, err)
+		}
+		if err := br.Close(); err != nil {
+			failBatch(b, ctx, br, tx, err)
 		}
 		if err := tx.Commit(ctx); err != nil {
 			b.Fatal(err)
@@ -101,10 +122,10 @@ func BenchmarkTxQuery(b *testing.B) {
 	}
 }
 
-// BenchmarkRawTxQuery is BenchmarkTxQuery without the scope statements:
-// the difference is the total cost of the tenancy machinery (one scope
-// round trip plus any plan-cache effects of switching roles every
-// transaction).
+// BenchmarkRawTxQuery is BenchmarkTxQuery without the scope statement:
+// the difference is the total cost of the tenancy machinery (the scope —
+// which shares BEGIN's round trip — plus any plan-cache effects of
+// switching roles every transaction).
 func BenchmarkRawTxQuery(b *testing.B) {
 	_, pool := benchDB(b)
 	ctx := context.Background()
@@ -281,40 +302,36 @@ func pinPoolRole(b *testing.B, pool *pgxpool.Pool, role string) {
 	}
 }
 
-// BenchmarkTxScopeAndQueryBatched measures the experimental shape where
-// the scope statement and the query share one round trip via SendBatch:
-// begin, [scope+query] batched, commit — three round trips instead of
-// BenchmarkTxQuery's four. A materially faster result is the case for a
-// batched fast path; until then it documents what is on the table.
-func BenchmarkTxScopeAndQueryBatched(b *testing.B) {
+// BenchmarkTxQueryFloor is the fewest round trips a single-statement
+// transaction can take with pgx: begin, scope and the query in one batch
+// (pgx.Batch.BeginTx), then commit — two, where BenchmarkTxQuery takes
+// three. It is hand-rolled against the pool: DB cannot offer it without
+// deferring the begin until fn's first statement. The benchmark stays to
+// keep that remaining gap measured.
+func BenchmarkTxQueryFloor(b *testing.B) {
 	_, pool := benchDB(b)
 	ctx := context.Background()
 	for b.Loop() {
-		tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
-		if err != nil {
-			b.Fatal(err)
-		}
 		batch := &pgx.Batch{}
-		batch.Queue(`SELECT set_config('role', $1, true), set_config($2, $3, true)`,
-			"tenant_app", "app.tenant_id", benchTenant)
+		batch.BeginTx(pgx.TxOptions{})
+		queueScope(batch)
 		batch.Queue(benchSeek, benchTenant, 0)
 
-		br := tx.SendBatch(ctx, batch)
+		br := pool.SendBatch(ctx, batch)
+		tx := br.Tx()
+		if _, err := br.Exec(); err != nil {
+			failBatch(b, ctx, br, tx, err)
+		}
 		var sinkA, sinkB string
 		if err := br.QueryRow().Scan(&sinkA, &sinkB); err != nil {
-			_ = br.Close()
-			_ = tx.Rollback(ctx)
-			b.Fatal(err)
+			failBatch(b, ctx, br, tx, err)
 		}
 		var count int64
 		if err := br.QueryRow().Scan(&count); err != nil {
-			_ = br.Close()
-			_ = tx.Rollback(ctx)
-			b.Fatal(err)
+			failBatch(b, ctx, br, tx, err)
 		}
 		if err := br.Close(); err != nil {
-			_ = tx.Rollback(ctx)
-			b.Fatal(err)
+			failBatch(b, ctx, br, tx, err)
 		}
 		if err := tx.Commit(ctx); err != nil {
 			b.Fatal(err)

@@ -82,7 +82,9 @@ func TestTxWithOptionsPassesOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TxWithOptions: %v", err)
 	}
-	if len(pool.opts) != 1 || pool.opts[0].AccessMode != pgx.ReadOnly {
-		t.Fatalf("options reaching the pool = %v, want ReadOnly", pool.opts)
+	// The options reach the pool as the BEGIN statement of the batch.
+	scope(t, pool)
+	if got := pool.batches[0].QueuedQueries[0].SQL; got != "begin read only" {
+		t.Fatalf("BEGIN statement = %q, want %q", got, "begin read only")
 	}
 }

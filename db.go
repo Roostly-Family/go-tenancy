@@ -20,10 +20,16 @@ const (
 )
 
 // Pool is the narrowest interface the package needs from a database: the
-// ability to begin a transaction. *pgxpool.Pool and *pgx.Conn satisfy it,
-// and a simple fake satisfies it in unit tests.
+// ability to send a batch. *pgxpool.Pool and *pgx.Conn satisfy it, and a
+// simple fake satisfies it in unit tests.
+//
+// The package sends one shape of batch — a transaction begun with
+// pgx.Batch.BeginTx, then the scope statement — so that BEGIN and the scope
+// share a round trip. A Pool must answer with the results in queue order
+// and, from BatchResults.Tx, the transaction the batch began. This needs
+// pgx v5.12.0 or newer.
 type Pool interface {
-	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
 
 // Config configures a DB. The zero Config is valid: every empty field falls
@@ -324,24 +330,20 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 // begin starts a transaction, applies the role and tenant setting, then
 // drives fn to commit or rollback.
 func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, role string, fn func(Tx) error) error {
-	tx, err := db.pool.BeginTx(ctx, opts)
+	tx, err := db.beginScoped(ctx, opts, tenant, role)
 	if err != nil {
-		return fmt.Errorf("tenancy: begin transaction: %w", err)
+		return err
 	}
 	defer func() {
-		// A no-op after a successful commit; rolls back when fn or the
-		// scope statements failed before reaching Commit. WithoutCancel
-		// keeps the rollback deliverable when the context died between
-		// statements, so the connection returns to the pool clean. (A
-		// cancellation that lands mid-query is different: pgx closes that
-		// connection because the protocol state can no longer be trusted,
-		// and the pool replaces it.)
+		// A no-op after a successful commit; rolls back when fn failed
+		// before reaching Commit. WithoutCancel keeps the rollback
+		// deliverable when the context died between statements, so the
+		// connection returns to the pool clean. (A cancellation that lands
+		// mid-query is different: pgx closes that connection because the
+		// protocol state can no longer be trusted, and the pool replaces it.)
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 	}()
 
-	if err := db.applyScope(ctx, tx, role, tenant); err != nil {
-		return err
-	}
 	if err := fn(Tx{Tx: tx, tenant: tenant}); err != nil {
 		return err
 	}
@@ -351,9 +353,12 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 	return nil
 }
 
-// applyScope switches the transaction into role and, for a non-empty
-// tenant, sets the tenant identifier — in a single statement, so the
-// whole scope costs one round trip.
+// beginTag is the command tag PostgreSQL answers a BEGIN with.
+const beginTag = "BEGIN"
+
+// beginScoped begins a transaction and switches it into role and, for a
+// non-empty tenant, sets the tenant identifier — in one round trip: BEGIN
+// and the scope statement are two queries of a single batch.
 //
 // Every value is a bind parameter: the role name and setting come from
 // Config and never from request data, and the tenant is whatever the
@@ -361,17 +366,53 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 // transaction-local: set_config with is_local true reverts at COMMIT or
 // ROLLBACK, which is what makes the pattern safe with pooled connections
 // and behind transaction-mode poolers.
-func (db *DB) applyScope(ctx context.Context, tx pgx.Tx, role string, tenant TenantID) error {
-	var err error
+func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, tenant TenantID, role string) (pgx.Tx, error) {
+	batch := &pgx.Batch{}
+	batch.BeginTx(opts)
 	if tenant != "" {
-		_, err = tx.Exec(ctx,
-			"SELECT set_config('role', $1, true), set_config($2, $3, true)",
+		batch.Queue("SELECT set_config('role', $1, true), set_config($2, $3, true)",
 			role, db.cfg.Setting, string(tenant))
 	} else {
-		_, err = tx.Exec(ctx, "SELECT set_config('role', $1, true)", role)
+		batch.Queue("SELECT set_config('role', $1, true)", role)
+	}
+
+	br := db.pool.SendBatch(ctx, batch)
+	tx := br.Tx()
+
+	// The first result is the BEGIN. Anything else means the Pool did not
+	// run the batch this package sent.
+	tag, err := br.Exec()
+	switch {
+	case err == nil && tx == nil:
+		err = errors.New("the pool returned no transaction for a batch that begins one")
+	case err == nil && tag.String() != beginTag:
+		err = fmt.Errorf("the batch's first result is %q, want %s", tag, beginTag)
 	}
 	if err != nil {
-		return fmt.Errorf("tenancy: set tenant scope (role %q): %w", role, err)
+		_ = br.Close()
+		discard(ctx, tx)
+		return nil, fmt.Errorf("tenancy: begin transaction: %w", err)
 	}
-	return nil
+
+	if _, err := br.Exec(); err != nil {
+		_ = br.Close()
+		discard(ctx, tx)
+		return nil, fmt.Errorf("tenancy: set tenant scope (role %q): %w", role, err)
+	}
+
+	// pgx requires the batch to be closed before the transaction is used.
+	if err := br.Close(); err != nil {
+		discard(ctx, tx)
+		return nil, fmt.Errorf("tenancy: begin transaction: %w", err)
+	}
+	return tx, nil
+}
+
+// discard rolls back a transaction whose begin or scope failed, so its
+// connection returns to the pool clean. A nil tx — a batch that never
+// began a transaction — has nothing to roll back.
+func discard(ctx context.Context, tx pgx.Tx) {
+	if tx != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}
 }

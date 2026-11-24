@@ -34,7 +34,8 @@ func healthyRows() []rowResult {
 // it read and to a fresh unknown tenant.
 func TestVerifyOnHealthySchema(t *testing.T) {
 	fake := &fakeTx{rows: healthyRows()}
-	db := New(&fakePool{tx: fake}, Config{})
+	pool := &fakePool{tx: fake}
+	db := New(pool, Config{})
 
 	if err := db.Verify(t.Context(), "widgets"); err != nil {
 		t.Fatalf("Verify on a healthy schema: %v", err)
@@ -45,15 +46,16 @@ func TestVerifyOnHealthySchema(t *testing.T) {
 
 	// Three central transactions (catalog checks, probe read, probe
 	// count) then one per tenant probe.
-	if len(fake.execSQL) != 5 {
-		t.Fatalf("Verify ran %d scoped transactions, want 5", len(fake.execSQL))
+	got := scopes(t, pool)
+	if len(got) != 5 {
+		t.Fatalf("Verify ran %d scoped transactions, want 5", len(got))
 	}
 	tenantScope := []any{DefaultTenantRole, DefaultSetting, "acme"}
-	if got := fake.execArgs[3]; !reflect.DeepEqual(got, tenantScope) {
-		t.Fatalf("the tenant probe scoped to %v, want %v", got, tenantScope)
+	if !reflect.DeepEqual(got[3].Arguments, tenantScope) {
+		t.Fatalf("the tenant probe scoped to %v, want %v", got[3].Arguments, tenantScope)
 	}
-	if got := fake.execArgs[4]; got[2] == "acme" || !strings.HasPrefix(got[2].(string), "tenancy-verify-") {
-		t.Fatalf("the unknown-tenant probe scoped to %v, want a fresh sentinel", got)
+	if args := got[4].Arguments; args[2] == "acme" || !strings.HasPrefix(args[2].(string), "tenancy-verify-") {
+		t.Fatalf("the unknown-tenant probe scoped to %v, want a fresh sentinel", args)
 	}
 }
 

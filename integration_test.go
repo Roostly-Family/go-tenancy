@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -429,12 +430,12 @@ func TestMissingTenantIsLoud(t *testing.T) {
 	}
 }
 
-// bombPool fails every BeginTx, proving that code paths which should not
+// bombPool fails every batch, proving that code paths which should not
 // reach the database never do.
 type bombPool struct{}
 
-func (bombPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
-	return nil, errors.New("bombPool: the database was reached")
+func (bombPool) SendBatch(_ context.Context, b *pgx.Batch) pgx.BatchResults {
+	return pgx.FailedBatchResults(b, errors.New("bombPool: the database was reached"))
 }
 
 func TestBareLoginRoleSeesNothing(t *testing.T) {
@@ -819,6 +820,159 @@ func TestRoleSwitchRequiresMembership(t *testing.T) {
 	err := badDB.Tx(tenancy.WithTenant(t.Context(), uniqueTenant(t, "a")), func(tx tenancy.Tx) error { return nil })
 	if err == nil {
 		t.Fatal("switching into a role the login user is not a member of must fail loudly, not skip")
+	}
+	if !strings.Contains(err.Error(), `set tenant scope (role "verify_ungranted_role")`) {
+		t.Fatalf("Tx returned %v, want the scope failure with its context", err)
+	}
+
+	// The failed scope costs no connection: it is rolled back, where a
+	// transaction left open would have made the pool destroy the
+	// connection. On a pool with a single connection, the next transaction
+	// still runs on that same connection.
+	pool := singleConnPool(t)
+	tenant := uniqueTenant(t, "a")
+	goodDB := tenancy.New(pool, tenancy.Config{})
+	if err := goodDB.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error { return nil }); err != nil {
+		t.Fatalf("warm transaction: %v", err)
+	}
+	badDB = tenancy.New(pool, tenancy.Config{TenantRole: "verify_ungranted_role"})
+	if err := badDB.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error { return nil }); err == nil {
+		t.Fatal("switching into a role the login user is not a member of must fail loudly, not skip")
+	}
+	waitForReleasedConnections(t, pool)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var n int64
+	if err := goodDB.Tx(tenancy.WithTenant(ctx, tenant), func(tx tenancy.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n)
+	}); err != nil {
+		t.Fatalf("transaction after a failed scope: %v", err)
+	}
+	if got := pool.Stat().NewConnsCount(); got != 1 {
+		t.Fatalf("the pool created %d connections, want 1: the failed scope cost a connection", got)
+	}
+}
+
+// singleConnPool returns an application pool with exactly one connection.
+// A failure on it either leaves that connection reusable or forces the
+// pool to replace it, and NewConnsCount tells the two apart.
+func singleConnPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(appDSN)
+	if err != nil {
+		t.Fatalf("parse app DSN: %v", err)
+	}
+	cfg.MinConns, cfg.MaxConns = 1, 1
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("connect pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+// TestBeginCancellationReleasesConnection: a context that dies while the
+// transaction is being begun fails the way a canceled query does — fn
+// never runs and the cause is reachable — and leaves no connection
+// behind.
+func TestBeginCancellationReleasesConnection(t *testing.T) {
+	requireDB(t)
+	tenant := uniqueTenant(t, "a")
+
+	t.Run("before a connection is acquired", func(t *testing.T) {
+		db := tenancy.New(appPool, tenancy.Config{})
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := db.Tx(tenancy.WithTenant(ctx, tenant), func(tx tenancy.Tx) error {
+			t.Error("fn must not run")
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "begin transaction") {
+			t.Fatalf("Tx returned %v, want the canceled begin with its context", err)
+		}
+	})
+
+	t.Run("after a connection is acquired", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		// The tracer cancels the context the moment the batch starts, so
+		// the begin fails on a connection the pool has already handed out.
+		cfg, err := pgxpool.ParseConfig(appDSN)
+		if err != nil {
+			t.Fatalf("parse app DSN: %v", err)
+		}
+		cfg.MinConns, cfg.MaxConns = 1, 1
+		cfg.ConnConfig.Tracer = newCancelOnBatchStart(cancel)
+		pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("connect pool: %v", err)
+		}
+		t.Cleanup(pool.Close)
+		db := tenancy.New(pool, tenancy.Config{})
+
+		err = db.Tx(tenancy.WithTenant(ctx, tenant), func(tx tenancy.Tx) error {
+			t.Error("fn must not run")
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "begin transaction") {
+			t.Fatalf("Tx returned %v, want the canceled begin with its context", err)
+		}
+
+		// No connection stays acquired, and the pool keeps serving.
+		waitForReleasedConnections(t, pool)
+		var n int64
+		if err := db.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+			return tx.QueryRow(t.Context(), `SELECT count(*) FROM widgets`).Scan(&n)
+		}); err != nil {
+			t.Fatalf("transaction after a canceled begin: %v", err)
+		}
+	})
+}
+
+// cancelOnBatchStart cancels the first batch it sees, at the moment the
+// batch starts, and leaves queries alone. pgxpool's configuration takes a
+// pgx.QueryTracer; pgx picks up the batch tracing from the same value.
+type cancelOnBatchStart struct {
+	cancel func()
+	armed  atomic.Bool
+}
+
+func newCancelOnBatchStart(cancel func()) *cancelOnBatchStart {
+	tr := &cancelOnBatchStart{cancel: cancel}
+	tr.armed.Store(true)
+	return tr
+}
+
+func (*cancelOnBatchStart) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (*cancelOnBatchStart) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (tr *cancelOnBatchStart) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	if tr.armed.CompareAndSwap(true, false) {
+		tr.cancel()
+	}
+	return ctx
+}
+
+func (*cancelOnBatchStart) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (*cancelOnBatchStart) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// waitForReleasedConnections gives pgxpool a moment to finalize its
+// asynchronous release, then requires that nothing is still acquired.
+func waitForReleasedConnections(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for pool.Stat().AcquiredConns() > 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("%d connection(s) still acquired after a failed transaction start", acquired)
 	}
 }
 

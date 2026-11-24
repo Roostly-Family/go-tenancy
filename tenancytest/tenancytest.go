@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -188,18 +190,75 @@ func (d *DB) Rollback(tb testing.TB) *tenancy.DB {
 	return tenancy.New(savepointPool{outer: outer}, tenancy.Config{})
 }
 
-// savepointPool adapts the outer transaction to tenancy.Pool: every
-// BeginTx becomes a savepoint, released or rolled back with the
+// savepointPool adapts the outer transaction to tenancy.Pool: every batch
+// tenancy sends becomes a savepoint, released or rolled back with the
 // tenancy.DB's own commit or rollback.
 type savepointPool struct {
 	outer pgx.Tx
 }
 
-// BeginTx implements tenancy.Pool by starting a savepoint on the outer
-// transaction. The options are ignored: savepoints have none.
-func (p savepointPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
-	return p.outer.Begin(ctx)
+// SendBatch implements tenancy.Pool. tenancy sends one shape of batch — a
+// transaction begun with pgx.Batch.BeginTx, then its scope statement — so
+// the begin becomes a savepoint on the outer transaction and the rest of
+// the batch runs inside it. The options are ignored: savepoints have none.
+func (p savepointPool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	sp, err := p.outer.Begin(ctx)
+	if err != nil {
+		return pgx.FailedBatchResults(b, err)
+	}
+	return &savepointBatchResults{
+		BatchResults: sp.SendBatch(ctx, &pgx.Batch{QueuedQueries: b.QueuedQueries[1:]}),
+		tx:           sp,
+		owesBegin:    true,
+	}
 }
+
+// savepointBatchResults presents the savepoint's batch as the results of
+// the BEGIN tenancy asked for: the first read answers BEGIN, which the
+// savepoint replaced, and Tx is the savepoint standing in for the
+// transaction.
+type savepointBatchResults struct {
+	pgx.BatchResults
+	tx        pgx.Tx
+	owesBegin bool // the first read still owes the synthetic BEGIN
+}
+
+// errBeginNotARow rejects reading the synthetic BEGIN as a query: tenancy
+// reads it with Exec.
+var errBeginNotARow = errors.New("tenancytest: rollback mode answers the begin result with Exec")
+
+// Exec implements pgx.BatchResults.
+func (br *savepointBatchResults) Exec() (pgconn.CommandTag, error) {
+	if br.owesBegin {
+		br.owesBegin = false
+		return pgconn.NewCommandTag("BEGIN"), nil
+	}
+	return br.BatchResults.Exec()
+}
+
+// Query implements pgx.BatchResults.
+func (br *savepointBatchResults) Query() (pgx.Rows, error) {
+	if br.owesBegin {
+		return nil, errBeginNotARow
+	}
+	return br.BatchResults.Query()
+}
+
+// QueryRow implements pgx.BatchResults.
+func (br *savepointBatchResults) QueryRow() pgx.Row {
+	if br.owesBegin {
+		return errRow{errBeginNotARow}
+	}
+	return br.BatchResults.QueryRow()
+}
+
+// Tx implements pgx.BatchResults.
+func (br *savepointBatchResults) Tx() pgx.Tx { return br.tx }
+
+// errRow is a pgx.Row that fails to scan.
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
 
 // ensureServer returns the superuser DSN of the test server, resolving it
 // and provisioning the reference roles on first use. Role DDL runs under
