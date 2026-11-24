@@ -262,7 +262,7 @@ Locally (OrbStack/Docker, arm64) the tenancy machinery costs one round trip: `Tx
 
 ## A complete example
 
-[`examples/tasklist`](./examples/tasklist) is a full multi-tenant service in one directory: the reference schema as a migration, the login-and-picker flow, membership-checked middleware, a repository whose methods *require* `tenancy.Tx`, central administration, and a `ForEachTenant` job — all tested end-to-end through `tenancytest` (including the tenant-switch isolation proof and a forged-cookie rejection at the HTTP level). Start a Postgres and `go run` it; the header comment has the curl walkthrough.
+[`examples/tasklist`](./examples/tasklist) is a full multi-tenant service in one directory: the reference schema as a migration, a **fake-SSO login handshake** (OIDC-shaped authorize/token exchange with a signed id token, minting a signed session cookie), the tenant picker for users in multiple tenants, membership-checked middleware, a repository whose methods *require* `tenancy.Tx`, central administration, and a `ForEachTenant` job — all tested end-to-end through `tenancytest`: the SSO handshake, tenant-switch isolation, cross-tenant 404s, forged-session and forged-tenant cookies, live membership changes, and the empty-picker edge. Start a Postgres and `go run` it; the header comment has the curl walkthrough.
 
 ## Design notes
 

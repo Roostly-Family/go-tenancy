@@ -15,7 +15,9 @@
 //
 // Then:
 //
-//	curl -i -c jar -X POST 'localhost:8080/login?user=alice'
+//	curl -i -c jar -L 'localhost:8080/sso/login?hint=alice'
+//	   → follows the whole SSO handshake and lands on /me:
+//	     alice's tenants, acme and globex
 //	curl -b jar -c jar -X POST 'localhost:8080/tenants/select?tenant=acme'
 //	curl -b jar -X POST localhost:8080/tasks -d '{"title":"write the docs"}'
 //	curl -b jar localhost:8080/tasks

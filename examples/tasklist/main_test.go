@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -16,7 +17,7 @@ import (
 	"github.com/Roostly-Family/go-tenancy/tenancytest"
 )
 
-func newTestServer(t *testing.T) *httptest.Server {
+func newTestServer(t *testing.T) (*httptest.Server, *tenancytest.DB) {
 	t.Helper()
 	h := tenancytest.New(t)
 	if err := migrate(t.Context(), h.Super); err != nil {
@@ -27,7 +28,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 	}
 	ts := httptest.NewServer(newServer(h.DB).routes())
 	t.Cleanup(ts.Close)
-	return ts
+	return ts, h
 }
 
 func client(t *testing.T) *http.Client {
@@ -37,6 +38,27 @@ func client(t *testing.T) *http.Client {
 		t.Fatal(err)
 	}
 	return &http.Client{Jar: jar}
+}
+
+// login walks the whole SSO handshake — login redirect, authorize
+// redirect, callback, token exchange — with the cookie jar carrying the
+// state and session cookies, ending on /me. If tenant is non-empty it is
+// selected afterwards.
+func login(t *testing.T, c *http.Client, ts *httptest.Server, user, tenant string) {
+	t.Helper()
+	resp, err := c.Get(ts.URL + "/sso/login?hint=" + user)
+	if err != nil {
+		t.Fatalf("sso login %s: %v", user, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sso login %s: landed with status %d (want /me, 200)", user, resp.StatusCode)
+	}
+	if tenant != "" {
+		resp := post(t, c, ts.URL+"/tenants/select?tenant="+tenant)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("select %s for %s: status %d", tenant, user, resp.StatusCode)
+		}
+	}
 }
 
 func post(t *testing.T, c *http.Client, url string) *http.Response {
@@ -75,36 +97,28 @@ func getJSON(t *testing.T, c *http.Client, url string, into any) *http.Response 
 	return resp
 }
 
-func login(t *testing.T, c *http.Client, ts *httptest.Server, user, tenant string) {
-	t.Helper()
-	if resp := post(t, c, ts.URL+"/login?user="+user); resp.StatusCode != http.StatusOK {
-		t.Fatalf("login %s: status %d", user, resp.StatusCode)
-	}
-	if tenant != "" {
-		resp := post(t, c, ts.URL+"/tenants/select?tenant="+tenant)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("select %s for %s: status %d", tenant, user, resp.StatusCode)
-		}
-	}
-}
-
 func TestPickerFlowAndIsolation(t *testing.T) {
-	ts := newTestServer(t)
+	ts, _ := newTestServer(t)
 
-	// Login: alice sees exactly the two tenants she belongs to.
+	// The SSO handshake ends on /me: alice, signed in through the fake
+	// IdP, sees exactly the two tenants she belongs to.
 	alice := client(t)
-	resp := post(t, alice, ts.URL+"/login?user=alice")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("login: status %d", resp.StatusCode)
+	resp, err := alice.Get(ts.URL + "/sso/login?hint=alice")
+	if err != nil {
+		t.Fatalf("sso login: %v", err)
 	}
-	var loginBody struct {
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sso login: landed with status %d (want /me, 200)", resp.StatusCode)
+	}
+	var me struct {
+		User    string   `json:"user"`
 		Tenants []Tenant `json:"tenants"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&loginBody); err != nil {
-		t.Fatalf("login: decode: %v", err)
+	if err := json.NewDecoder(resp.Body).Decode(&me); err != nil {
+		t.Fatalf("decode /me: %v", err)
 	}
-	if len(loginBody.Tenants) != 2 || loginBody.Tenants[0].ID != "acme" || loginBody.Tenants[1].ID != "globex" {
-		t.Fatalf("alice's tenants = %+v, want acme and globex", loginBody.Tenants)
+	if me.User != "alice" || len(me.Tenants) != 2 || me.Tenants[0].ID != "acme" || me.Tenants[1].ID != "globex" {
+		t.Fatalf("alice's /me = %+v, want acme and globex", me)
 	}
 
 	// Pick acme and create a task.
@@ -154,24 +168,52 @@ func TestPickerFlowAndIsolation(t *testing.T) {
 		t.Fatalf("bob sees %d of acme's tasks, want 1", len(tasks))
 	}
 
-	// A forged tenant cookie does not bypass the membership check: the
-	// middleware validates before the tenant reaches the database.
+	// A valid session with a tenant the user does not belong to: the
+	// membership check answers the uniform 404 before any query runs.
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session string
+	for _, c := range bob.Jar.Cookies(tsURL) {
+		if c.Name == "user" {
+			session = c.Value
+		}
+	}
+	if session == "" {
+		t.Fatal("no session cookie after login")
+	}
 	forged, err := http.NewRequest("GET", ts.URL+"/tasks", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	forged.Header.Set("Cookie", "user=bob; tenant=globex")
+	forged.Header.Set("Cookie", "user="+session+"; tenant=globex")
 	resp, err = http.DefaultClient.Do(forged)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("forged tenant cookie: status %d, want the uniform 404", resp.StatusCode)
+		t.Fatalf("forged tenant cookie with a valid session: status %d, want the uniform 404", resp.StatusCode)
+	}
+
+	// An unsigned session cookie never authenticates at all: the username
+	// is not mintable by the client.
+	forged, err = http.NewRequest("GET", ts.URL+"/tasks", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged.Header.Set("Cookie", "user=bob; tenant=acme")
+	resp, err = http.DefaultClient.Do(forged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unsigned session cookie: status %d, want 401", resp.StatusCode)
 	}
 }
 
 func TestCrossTenantCompleteIsNotFound(t *testing.T) {
-	ts := newTestServer(t)
+	ts, _ := newTestServer(t)
 
 	alice, carol := client(t), client(t)
 	login(t, alice, ts, "alice", "acme")
@@ -205,7 +247,7 @@ func TestCrossTenantCompleteIsNotFound(t *testing.T) {
 }
 
 func TestStatsAndReminders(t *testing.T) {
-	ts := newTestServer(t)
+	ts, _ := newTestServer(t)
 
 	alice, carol := client(t), client(t)
 	login(t, alice, ts, "alice", "acme")
@@ -286,5 +328,70 @@ func TestStoreRollbackBubble(t *testing.T) {
 	})
 	if err != nil || n != 0 {
 		t.Fatalf("%d tasks persisted after the bubble (err %v), want 0", n, err)
+	}
+}
+
+// TestMembershipChangesAreLive proves the control plane drives everything:
+// a user's tenant access comes from the members table, read through
+// Central, so an invite takes effect on the very next request — no cache,
+// no restart.
+func TestMembershipChangesAreLive(t *testing.T) {
+	ts, h := newTestServer(t)
+
+	carol := client(t)
+	login(t, carol, ts, "carol", "")
+
+	var me struct {
+		Tenants []Tenant `json:"tenants"`
+	}
+	getJSON(t, carol, ts.URL+"/me", &me)
+	if len(me.Tenants) != 1 || me.Tenants[0].ID != "globex" {
+		t.Fatalf("carol's tenants = %+v, want only globex", me.Tenants)
+	}
+	if resp := post(t, carol, ts.URL+"/tenants/select?tenant=acme"); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("carol selecting acme before the invite: status %d, want 404", resp.StatusCode)
+	}
+
+	// The invite: one central write by the control plane.
+	if _, err := h.Super.Exec(t.Context(),
+		`INSERT INTO members (tenant_id, user_id) VALUES ('acme', 'carol') ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("invite: %v", err)
+	}
+
+	getJSON(t, carol, ts.URL+"/me", &me)
+	if len(me.Tenants) != 2 {
+		t.Fatalf("carol's tenants after the invite = %+v, want acme and globex", me.Tenants)
+	}
+	if resp := post(t, carol, ts.URL+"/tenants/select?tenant=acme"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("carol selecting acme after the invite: status %d, want 200", resp.StatusCode)
+	}
+	var tasks []Task
+	getJSON(t, carol, ts.URL+"/tasks", &tasks)
+	if len(tasks) != 0 {
+		t.Fatalf("carol sees %d of acme's tasks, want 0 (a new member starts with an empty view)", len(tasks))
+	}
+}
+
+// TestUserWithNoTenants covers the empty-picker edge: sign-in succeeds,
+// the picker lists nothing, and every tenant-scoped route stays closed.
+func TestUserWithNoTenants(t *testing.T) {
+	ts, _ := newTestServer(t)
+
+	dave := client(t)
+	login(t, dave, ts, "dave", "")
+
+	var me struct {
+		Tenants []Tenant `json:"tenants"`
+	}
+	getJSON(t, dave, ts.URL+"/me", &me)
+	if len(me.Tenants) != 0 {
+		t.Fatalf("dave's tenants = %+v, want none", me.Tenants)
+	}
+	if resp := post(t, dave, ts.URL+"/tenants/select?tenant=acme"); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("dave selecting any tenant: status %d, want 404", resp.StatusCode)
+	}
+	resp := getJSON(t, dave, ts.URL+"/tasks", &[]Task{})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("dave on tenant routes without a tenant: status %d, want 404", resp.StatusCode)
 	}
 }
