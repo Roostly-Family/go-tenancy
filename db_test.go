@@ -43,12 +43,81 @@ type fakeTx struct {
 	commitErr  error
 	committed  bool
 	rolledBack bool
+
+	// rows scripts QueryRow in call order. Once exhausted, every row
+	// fails to scan with errScriptExhausted, so a query the test did not
+	// expect fails loudly instead of passing silently.
+	rows   []rowResult
+	rowSQL []string
+}
+
+// errScriptExhausted answers a QueryRow the test did not script.
+var errScriptExhausted = errors.New("fakeTx: QueryRow script exhausted")
+
+// rowResult is one scripted answer to QueryRow: the values Scan copies
+// into dest, or the error Scan returns.
+type rowResult struct {
+	values []any
+	err    error
+}
+
+// fakeRow implements pgx.Row.
+type fakeRow struct{ res rowResult }
+
+func (r fakeRow) Scan(dest ...any) error {
+	if r.res.err != nil {
+		return r.res.err
+	}
+	if len(dest) != len(r.res.values) {
+		return fmt.Errorf("fakeRow: Scan into %d destinations, scripted %d values", len(dest), len(r.res.values))
+	}
+	for i, v := range r.res.values {
+		switch d := dest[i].(type) {
+		case *string:
+			s, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("fakeRow: destination %d is *string, scripted %T", i, v)
+			}
+			*d = s
+		case *bool:
+			b, ok := v.(bool)
+			if !ok {
+				return fmt.Errorf("fakeRow: destination %d is *bool, scripted %T", i, v)
+			}
+			*d = b
+		case *int:
+			n, ok := v.(int)
+			if !ok {
+				return fmt.Errorf("fakeRow: destination %d is *int, scripted %T", i, v)
+			}
+			*d = n
+		case *int64:
+			n, ok := v.(int64)
+			if !ok {
+				return fmt.Errorf("fakeRow: destination %d is *int64, scripted %T", i, v)
+			}
+			*d = n
+		default:
+			return fmt.Errorf("fakeRow: unsupported destination %T", dest[i])
+		}
+	}
+	return nil
 }
 
 func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.execSQL = append(f.execSQL, sql)
 	f.execArgs = append(f.execArgs, append([]any(nil), args...))
 	return pgconn.CommandTag{}, nil
+}
+
+func (f *fakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	f.rowSQL = append(f.rowSQL, sql)
+	if len(f.rows) == 0 {
+		return fakeRow{rowResult{err: errScriptExhausted}}
+	}
+	res := f.rows[0]
+	f.rows = f.rows[1:]
+	return fakeRow{res}
 }
 
 func (f *fakeTx) Commit(context.Context) error {
