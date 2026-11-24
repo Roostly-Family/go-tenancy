@@ -14,8 +14,10 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go mod download
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
+      - run: make lint
+      # `make test` boots the test database from compose.yaml (same path as
+      # local runs) and runs the full suite against it.
+      - run: make test
       # Keep the benchmarks compiling and running; full timing runs stay
       # local (make bench-stat) where the hardware is known.
-      - run: go test -run '^$' -bench . -benchtime=10x ./...
+      - run: make bench BENCHTIME=10x

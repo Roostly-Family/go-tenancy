@@ -5,12 +5,13 @@
 // ForEachTenant background job.
 //
 // Start a database and run it (migrations use the admin DSN once; the
-// service itself connects as the unprivileged application role):
+// service itself connects as the unprivileged application role). Port
+// 55433 sits next to the compose test database's 55432 so both can run:
 //
-//	docker run --rm -d --name tasklist-pg -p 55432:5432 \
+//	docker run --rm -d --name tasklist-pg -p 55433:5432 \
 //	    -e POSTGRES_PASSWORD=postgres postgres:17-alpine
-//	ADMIN_DATABASE_URL=postgres://postgres:postgres@localhost:55432/postgres \
-//	DATABASE_URL=postgres://app_user:app_user@localhost:55432/postgres \
+//	ADMIN_DATABASE_URL=postgres://postgres:postgres@localhost:55433/postgres \
+//	DATABASE_URL=postgres://app_user:app_user@localhost:55433/postgres \
 //	    go run ./examples/tasklist
 //
 // Then:

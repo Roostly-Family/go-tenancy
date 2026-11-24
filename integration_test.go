@@ -110,6 +110,9 @@ func runMain(m *testing.M) int {
 	if err := applySchema(ctx, superPool); err != nil {
 		log.Fatalf("apply test schema: %v", err)
 	}
+	if err := resetTables(ctx, superPool); err != nil {
+		log.Fatalf("reset tables: %v", err)
+	}
 
 	appDSN = withCredentials(superDSN, "app_user", "app_user")
 	appPool, err = pgxpool.New(ctx, appDSN)
@@ -124,8 +127,8 @@ func runMain(m *testing.M) int {
 }
 
 // acquireDatabase returns a superuser DSN, preferring TEST_DATABASE_URL
-// (a persistent local container started with `make testdb`) and falling
-// back to a throwaway testcontainer.
+// (the compose database booted by `make testdb`) and falling back to a
+// throwaway testcontainer when it is unset (a bare `go test`).
 func acquireDatabase(ctx context.Context) (dsn string, terminate func(), err error) {
 	if env := os.Getenv("TEST_DATABASE_URL"); env != "" {
 		return env, func() {}, nil
@@ -153,11 +156,54 @@ func acquireDatabase(ctx context.Context) (dsn string, terminate func(), err err
 	return dsn, func() { _ = ctr.Terminate(context.Background()) }, nil
 }
 
+// applySchema applies the schema's statements on one connection while
+// holding the catalog advisory lock: the schema creates roles and
+// membership grants, and go test runs the packages' test binaries in
+// parallel against the shared test server — concurrent role DDL fails
+// with "tuple concurrently updated". tenancytest and the tasklist
+// example's migrations take the same key; keep them in sync.
+const catalogLockKey int64 = 0x474F54454E
+
 func applySchema(ctx context.Context, super *pgxpool.Pool) error {
+	acq, err := super.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection: %w", err)
+	}
+	defer acq.Release()
+	conn := acq.Conn()
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", catalogLockKey); err != nil {
+		return fmt.Errorf("lock catalog: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
+	}()
+
 	for _, stmt := range schemaStatements {
-		if _, err := super.Exec(ctx, stmt); err != nil {
+		if _, err := conn.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("statement %.60q...: %w", stmt, err)
 		}
+	}
+	return nil
+}
+
+// resetTables empties every public table so the suite's count-based
+// assertions see only this run's rows. The test database is persistent
+// (compose, warm across runs); without the reset, earlier runs' rows
+// would double every count. Schema objects survive: roles, tables,
+// policies, and grants are applied idempotently by applySchema.
+func resetTables(ctx context.Context, super *pgxpool.Pool) error {
+	const stmt = `DO $do$
+DECLARE
+	t text;
+BEGIN
+	FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+		EXECUTE format('TRUNCATE TABLE public.%I RESTART IDENTITY CASCADE', t);
+	END LOOP;
+END
+$do$`
+	if _, err := super.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("truncate public tables: %w", err)
 	}
 	return nil
 }
@@ -305,6 +351,87 @@ func TestCrossTenantInsertIsRejected(t *testing.T) {
 	}
 }
 
+// TestHostileTenantIDIsInert proves that client-controlled tenant IDs are
+// inert data at every layer they cross: the context, the set_config
+// parameter, the RLS equality check, and the raw resolver surface. A
+// tenant ID carrying an injection payload, a near-miss of another
+// tenant's ID, or a pathological shape can only ever see rows stored
+// under exactly that byte sequence — nothing is parsed, nothing executes.
+func TestHostileTenantIDIsInert(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+
+	victim := uniqueTenant(t, "victim")
+	insertWidget(ctx, t, victim, "secret")
+
+	// The classic injection payload as the tenant ID itself.
+	hostile := tenancy.TenantID(`Robert'); DROP TABLE widgets;--'`)
+	insertWidget(ctx, t, hostile, "mine")
+
+	// The hostile tenant sees exactly its own row: the payload is data.
+	if got := tenantCount(ctx, t, hostile); got != 1 {
+		t.Fatalf("injection-payload tenant sees %d widgets, want exactly its own 1", got)
+	}
+	if got := tenantCount(ctx, t, victim); got != 1 {
+		t.Fatalf("victim sees %d widgets, want 1", got)
+	}
+
+	// Near-miss IDs — the victim's name wrapped in quotes or whitespace —
+	// match nothing: the comparison is exact, there is no parsing.
+	for _, near := range []string{
+		`"` + string(victim) + `"`,
+		`'` + string(victim) + `'`,
+		" " + string(victim),
+		string(victim) + " ",
+	} {
+		if got := tenantCount(ctx, t, tenancy.TenantID(near)); got != 0 {
+			t.Fatalf("near-miss tenant %q sees %d widgets, want 0", near, got)
+		}
+	}
+
+	// Pathological shapes: unicode and a 10KB ID.
+	for _, weird := range []tenancy.TenantID{
+		"tenant-租户-🙂",
+		tenancy.TenantID(strings.Repeat("x", 10_000)),
+	} {
+		if got := tenantCount(ctx, t, weird); got != 0 {
+			t.Fatalf("unicode or oversized tenant ID sees %d widgets, want 0", got)
+		}
+	}
+
+	// The payload executed as SQL would have dropped the table: it did not.
+	if centralCount(ctx, t, victim) != 1 || centralCount(ctx, t, hostile) != 1 {
+		t.Fatal("the widgets table did not survive the payload intact")
+	}
+
+	// The same payload through the client-facing surface: a raw header
+	// resolver with no validation. Defense in depth — hostile data stays
+	// inert even when nobody checked it.
+	handler := tenancy.Middleware(tenancy.Header("X-Tenant-ID"))(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			var seen int64
+			err := db.Tx(r.Context(), func(tx tenancy.Tx) error {
+				if tx.Tenant() != hostile {
+					t.Errorf("middleware resolved tenant %q, want the exact payload", tx.Tenant())
+				}
+				return tx.QueryRow(r.Context(), `SELECT count(*) FROM widgets`).Scan(&seen)
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprint(w, seen)
+		}))
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Tenant-ID", string(hostile))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Body.String() != "1" {
+		t.Fatalf("raw-header resolver: status %d body %q, want 200 and 1 (its own row only)", w.Code, w.Body.String())
+	}
+}
+
 func TestMissingTenantIsLoud(t *testing.T) {
 	requireDB(t)
 
@@ -428,8 +555,10 @@ func TestCentralAggregatesAcrossTenants(t *testing.T) {
 	}
 	var rows []row
 	err := db.Central(ctx, func(tx pgx.Tx) error {
+		// ORDER BY makes the positional assertion below deterministic;
+		// GROUP BY output order is otherwise unspecified.
 		rs, err := tx.Query(ctx,
-			`SELECT tenant_id, count(*) FROM widgets WHERE tenant_id IN ($1, $2) GROUP BY tenant_id`,
+			`SELECT tenant_id, count(*) FROM widgets WHERE tenant_id IN ($1, $2) GROUP BY tenant_id ORDER BY tenant_id`,
 			string(a), string(b))
 		if err != nil {
 			return err
@@ -733,6 +862,200 @@ func TestVerifyDetectsMissingTable(t *testing.T) {
 	err := db.Verify(t.Context(), "verify_missing_table")
 	if err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("Verify must detect a missing table, got %v", err)
+	}
+}
+
+func TestVerifyRejectsNoTables(t *testing.T) {
+	requireDB(t)
+
+	err := db.Verify(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "no tables given") {
+		t.Fatalf("Verify with no tables: got %v, want a no-tables error", err)
+	}
+}
+
+// TestVerifyDetectsBypassRLS mirrors the superuser test: a login role with
+// BYPASSRLS passes every privilege check yet silently reads every tenant.
+func TestVerifyDetectsBypassRLS(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+
+	execSchema(t,
+		[]string{`DROP ROLE IF EXISTS verify_bypass`},
+		[]string{
+			`DO $do$ BEGIN
+				IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'verify_bypass') THEN
+					CREATE ROLE verify_bypass LOGIN PASSWORD 'verify_bypass' BYPASSRLS;
+				END IF;
+			END $do$`,
+			`GRANT tenant_app, tenant_admin TO verify_bypass`,
+		})
+
+	pool, err := pgxpool.New(ctx, withCredentials(superDSN, "verify_bypass", "verify_bypass"))
+	if err != nil {
+		t.Fatalf("connect bypass pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	bypassDB := tenancy.New(pool, tenancy.Config{})
+	err = bypassDB.Verify(ctx, "widgets")
+	if err == nil || !strings.Contains(err.Error(), "BYPASSRLS") {
+		t.Fatalf("Verify must reject BYPASSRLS connections, got %v", err)
+	}
+}
+
+// TestVerifyDetectsUnforcedRLS: RLS enabled but not FORCED — the table
+// owner (or anyone the policies were written for) would still see
+// everything.
+func TestVerifyDetectsUnforcedRLS(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_no_force`},
+		[]string{
+			`CREATE TABLE verify_no_force (id bigint, tenant_id text NOT NULL)`,
+			`GRANT SELECT ON verify_no_force TO tenant_app, tenant_admin`,
+			`ALTER TABLE verify_no_force ENABLE ROW LEVEL SECURITY`,
+			`CREATE POLICY tenant_isolation ON verify_no_force TO tenant_app
+				USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
+			`CREATE POLICY central_access ON verify_no_force TO tenant_admin USING (true)`,
+		})
+
+	err := db.Verify(t.Context(), "verify_no_force")
+	if err == nil || !strings.Contains(err.Error(), "is not forced") {
+		t.Fatalf("Verify must detect missing FORCE ROW LEVEL SECURITY, got %v", err)
+	}
+}
+
+// TestVerifyDetectsNonTable: a view (or sequence, or anything else that
+// is not a plain or partitioned table) must not pass as one.
+func TestVerifyDetectsNonTable(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP VIEW IF EXISTS verify_notable`},
+		[]string{`CREATE VIEW verify_notable AS SELECT 1 AS id`},
+	)
+
+	err := db.Verify(t.Context(), "verify_notable")
+	if err == nil || !strings.Contains(err.Error(), "is not a table") {
+		t.Fatalf("Verify must reject non-table relations, got %v", err)
+	}
+}
+
+// TestVerifyDetectsMissingPolicy: RLS enabled and forced, but no policy
+// for the scoped roles — the roles see nothing at all.
+func TestVerifyDetectsMissingPolicy(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_no_policy`},
+		[]string{
+			`CREATE TABLE verify_no_policy (id bigint, tenant_id text NOT NULL)`,
+			`GRANT SELECT ON verify_no_policy TO tenant_app, tenant_admin`,
+			`ALTER TABLE verify_no_policy ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_no_policy FORCE ROW LEVEL SECURITY`,
+		})
+
+	err := db.Verify(t.Context(), "verify_no_policy")
+	if err == nil || !strings.Contains(err.Error(), "no policy for role") {
+		t.Fatalf("Verify must detect a table with no policy for the scoped roles, got %v", err)
+	}
+}
+
+// TestVerifyDetectsMissingTenantColumn: the dynamic probe on a table
+// with rows but no tenant_id must name the assumption, not a raw
+// column-not-found error.
+func TestVerifyDetectsMissingTenantColumn(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_no_col`},
+		[]string{
+			`CREATE TABLE verify_no_col (id bigint)`,
+			`INSERT INTO verify_no_col (id) VALUES (1)`,
+			`GRANT SELECT ON verify_no_col TO tenant_app, tenant_admin`,
+			`ALTER TABLE verify_no_col ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_no_col FORCE ROW LEVEL SECURITY`,
+			`CREATE POLICY open_tenant ON verify_no_col TO tenant_app USING (true)`,
+			`CREATE POLICY open_central ON verify_no_col TO tenant_admin USING (true)`,
+		})
+
+	err := db.Verify(t.Context(), "verify_no_col")
+	if err == nil || !strings.Contains(err.Error(), "no tenant_id column") {
+		t.Fatalf("Verify must detect a table without tenant_id, got %v", err)
+	}
+}
+
+// TestVerifySchemaQualifiedTable drives the schema-qualified name paths:
+// catalog lookups, policy checks, identifier quoting, and the dynamic
+// probes with "schema"."table" identifiers.
+func TestVerifySchemaQualifiedTable(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+
+	// A row, so the dynamic end-to-end probes run through the qualified
+	// identifier too.
+	insertWidget(ctx, t, uniqueTenant(t, "a"), "probe-row")
+
+	if err := db.Verify(ctx, "public.widgets"); err != nil {
+		t.Fatalf("Verify on a schema-qualified reference table failed: %v", err)
+	}
+
+	err := db.Verify(ctx, "public.verify_missing_qualified")
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("Verify must detect a missing schema-qualified table, got %v", err)
+	}
+}
+
+// TestVerifyDetectsWrongSettingPolicy is what the dynamic probe exists
+// for: a policy bound to a setting other than the configured one passes
+// every catalog check, yet the tenant role filters out every row.
+func TestVerifyDetectsWrongSettingPolicy(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_wrong_setting`},
+		[]string{
+			`CREATE TABLE verify_wrong_setting (id bigint, tenant_id text NOT NULL)`,
+			`INSERT INTO verify_wrong_setting (id, tenant_id) VALUES (1, 'someone')`,
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON verify_wrong_setting TO tenant_app`,
+			`GRANT SELECT ON verify_wrong_setting TO tenant_admin`,
+			`ALTER TABLE verify_wrong_setting ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_wrong_setting FORCE ROW LEVEL SECURITY`,
+			`CREATE POLICY tenant_isolation ON verify_wrong_setting TO tenant_app
+				USING (tenant_id = NULLIF(current_setting('app.other_setting', true), ''))
+				WITH CHECK (tenant_id = NULLIF(current_setting('app.other_setting', true), ''))`,
+			`CREATE POLICY central_access ON verify_wrong_setting TO tenant_admin USING (true)`,
+		})
+
+	err := db.Verify(t.Context(), "verify_wrong_setting")
+	if err == nil || !strings.Contains(err.Error(), "sees 0 of 1 rows") {
+		t.Fatalf("Verify must detect a policy reading the wrong session setting, got %v", err)
+	}
+}
+
+// TestVerifyDetectsPermissivePolicyLeak: a policy of USING (true) passes
+// every catalog check; only the dynamic negative probe — an unknown
+// tenant that sees rows — catches it.
+func TestVerifyDetectsPermissivePolicyLeak(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_leaky`},
+		[]string{
+			`CREATE TABLE verify_leaky (id bigint, tenant_id text NOT NULL)`,
+			`INSERT INTO verify_leaky (id, tenant_id) VALUES (1, 'someone')`,
+			`GRANT SELECT ON verify_leaky TO tenant_app, tenant_admin`,
+			`ALTER TABLE verify_leaky ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_leaky FORCE ROW LEVEL SECURITY`,
+			`CREATE POLICY open_tenant ON verify_leaky TO tenant_app USING (true)`,
+			`CREATE POLICY open_central ON verify_leaky TO tenant_admin USING (true)`,
+		})
+
+	err := db.Verify(t.Context(), "verify_leaky")
+	if err == nil || !strings.Contains(err.Error(), "unknown tenant") {
+		t.Fatalf("Verify must detect a policy that leaks rows to an unknown tenant, got %v", err)
 	}
 }
 

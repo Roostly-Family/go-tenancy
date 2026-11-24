@@ -35,6 +35,15 @@ func TestTenantIsolationBehindPgBouncer(t *testing.T) {
 	requireDB(t)
 	ctx := t.Context()
 
+	// This topology needs a locally reachable Docker daemon even when the
+	// database itself is remote (TEST_DATABASE_URL). Probe it explicitly —
+	// testcontainers' own discovery returns an error when no daemon
+	// answers — so the reachability distinction is a checked fact, not an
+	// inference from the shape of a later error.
+	if _, err := testcontainers.NewDockerClient(); err != nil {
+		t.Skipf("Docker daemon unreachable (%v); cannot run the pgbouncer topology", err)
+	}
+
 	u, err := url.Parse(superDSN)
 	if err != nil {
 		t.Fatalf("parse super DSN: %v", err)
@@ -89,9 +98,17 @@ max_prepared_statements = 200
 	}
 	pb, err := testcontainers.GenericContainer(ctx, req)
 	if err != nil {
-		t.Skipf("cannot start pgbouncer container: %v", err)
+		// The daemon was probed reachable above: any boot failure — image
+		// pull, port conflict, bad config — is loud. A silent skip would
+		// report the isolation proof green without running it.
+		t.Fatalf("start pgbouncer container: %v", err)
 	}
-	t.Cleanup(func() { _ = pb.Terminate(context.Background()) })
+	// The edoburu entrypoint ignores SIGTERM, so the default 10s
+	// graceful-stop wait burns in full. A throwaway proxy needs no grace
+	// period: 2 seconds, then SIGKILL.
+	t.Cleanup(func() {
+		_ = pb.Terminate(context.Background(), testcontainers.StopTimeout(2*time.Second))
+	})
 
 	mapped, err := pb.MappedPort(ctx, "6432")
 	if err != nil {

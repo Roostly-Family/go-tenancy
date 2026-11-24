@@ -65,6 +65,38 @@ $do$`,
 	`GRANT USAGE ON SCHEMA public TO tenant_app, tenant_admin`,
 }
 
+// catalogLockKey is the advisory-lock key that serializes role DDL across
+// every process sharing the test server. `go test ./...` runs package
+// binaries in parallel, and their concurrent CREATE ROLE / GRANT on the
+// cluster-global catalogs fails with "tuple concurrently updated". The
+// library's own integration tests and the tasklist example's migrations
+// use the same key — keep them in sync.
+const catalogLockKey int64 = 0x474F54454E
+
+// provisionRoles applies roleStatements once, on a dedicated connection
+// that holds the catalog advisory lock for the duration.
+func provisionRoles(ctx context.Context, serverDSN string) error {
+	conn, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
+	if err != nil {
+		return fmt.Errorf("connect maintenance database: %w", err)
+	}
+	defer conn.Close(ctx)
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", catalogLockKey); err != nil {
+		return fmt.Errorf("lock catalog: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
+	}()
+
+	for _, stmt := range roleStatements {
+		if _, err := conn.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("provision roles %.60q...: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
 var (
 	startOnce sync.Once
 	serverDSN string
@@ -72,7 +104,8 @@ var (
 )
 
 // New starts (or reuses) a PostgreSQL server, provisions the reference
-// roles, creates a fresh database, and returns a DB running against it.
+// roles once per server, creates a fresh database, and returns a DB
+// running against it.
 //
 // The database is dropped when the test finishes, so every New starts from
 // a clean slate: apply your migrations through Super, then exercise the
@@ -91,17 +124,12 @@ func newDB(tb testing.TB, serverDSN string) *DB {
 	tb.Helper()
 	ctx := context.Background()
 
+	// Roles were provisioned once per server by ensureServer; this
+	// connection only creates the fresh database.
 	maintDSN := withDatabase(serverDSN, "postgres")
 	maint, err := pgxpool.New(ctx, maintDSN)
 	if err != nil {
 		tb.Fatalf("tenancytest: connect maintenance database: %v", err)
-	}
-
-	for _, stmt := range roleStatements {
-		if _, err := maint.Exec(ctx, stmt); err != nil {
-			maint.Close()
-			tb.Fatalf("tenancytest: provision roles: %v", err)
-		}
 	}
 
 	dbName := fmt.Sprintf("tenancytest_%s", randomSuffix())
@@ -184,40 +212,45 @@ func (p savepointPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx,
 }
 
 // ensureServer returns the superuser DSN of the test server, starting a
-// container on first use.
+// container and provisioning the reference roles on first use. Role DDL
+// runs under the catalog advisory lock (see catalogLockKey), so processes
+// sharing a server never race on it.
 func ensureServer(tb testing.TB) string {
 	tb.Helper()
 
 	startOnce.Do(func() {
 		if env := os.Getenv("TEST_DATABASE_URL"); env != "" {
 			serverDSN = env
-			return
+		} else {
+			ctr, err := postgres.RunContainer(context.Background(),
+				testcontainers.WithImage("postgres:17-alpine"),
+				postgres.WithDatabase("tenancytest"),
+				postgres.WithUsername("postgres"),
+				postgres.WithPassword("postgres"),
+				testcontainers.WithWaitStrategy(
+					wait.ForLog("database system is ready to accept connections").
+						WithOccurrence(2).
+						WithStartupTimeout(60*time.Second),
+				),
+			)
+			if err != nil {
+				startErr = err
+				return
+			}
+			dsn, err := ctr.ConnectionString(context.Background(), "sslmode=disable")
+			if err != nil {
+				_ = ctr.Terminate(context.Background())
+				startErr = err
+				return
+			}
+			serverDSN = dsn
 		}
-		ctr, err := postgres.RunContainer(context.Background(),
-			testcontainers.WithImage("postgres:17-alpine"),
-			postgres.WithDatabase("tenancytest"),
-			postgres.WithUsername("postgres"),
-			postgres.WithPassword("postgres"),
-			testcontainers.WithWaitStrategy(
-				wait.ForLog("database system is ready to accept connections").
-					WithOccurrence(2).
-					WithStartupTimeout(60*time.Second),
-			),
-		)
-		if err != nil {
-			startErr = err
-			return
+		if startErr == nil {
+			startErr = provisionRoles(context.Background(), serverDSN)
 		}
-		dsn, err := ctr.ConnectionString(context.Background(), "sslmode=disable")
-		if err != nil {
-			_ = ctr.Terminate(context.Background())
-			startErr = err
-			return
-		}
-		serverDSN = dsn
 	})
 	if startErr != nil {
-		tb.Fatalf("tenancytest: no test database available (%v); set TEST_DATABASE_URL or start Docker", startErr)
+		tb.Fatalf("tenancytest: test server not ready (%v); set TEST_DATABASE_URL or start Docker", startErr)
 	}
 	return serverDSN
 }

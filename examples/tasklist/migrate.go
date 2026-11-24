@@ -79,9 +79,32 @@ var seedStatements = []string{
 	ON CONFLICT DO NOTHING`,
 }
 
+// catalogLockKey serializes migration runs: the role statements mutate
+// cluster-global catalogs, and concurrent runners (other test binaries
+// sharing the server, a second deploy) fail with "tuple concurrently
+// updated". The tenancytest harness and the library's own tests use the
+// same key, so none of them ever interleave. "GOTEN" in hex.
+const catalogLockKey int64 = 0x474F54454E
+
+// migrate applies the schema. The whole run executes on one connection
+// holding the catalog advisory lock — the standard way real migration
+// runners serialize against each other.
 func migrate(ctx context.Context, super *pgxpool.Pool) error {
+	acq, err := super.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate acquire: %w", err)
+	}
+	defer acq.Release()
+
+	if _, err := acq.Exec(ctx, "SELECT pg_advisory_lock($1)", catalogLockKey); err != nil {
+		return fmt.Errorf("migrate lock: %w", err)
+	}
+	defer func() {
+		_, _ = acq.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
+	}()
+
 	for _, stmt := range schemaStatements {
-		if _, err := super.Exec(ctx, stmt); err != nil {
+		if _, err := acq.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate %.60q...: %w", stmt, err)
 		}
 	}

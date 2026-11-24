@@ -1,0 +1,26 @@
+# The test database for `make test` and `make bench`: one Postgres, booted
+# by docker compose and warm across runs. Tests derive tenant IDs from
+# their names, so persistent state never interferes; `make testdb-reset`
+# deletes the volume for a clean slate.
+services:
+  testdb:
+    image: postgres:17-alpine
+    container_name: go-tenancy-testdb
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: tenancy
+    ports:
+      # DB_PORT comes from the Makefile so `make testdb DB_PORT=...`
+      # rebinding stays in sync with the DSN the tests connect to.
+      - "${DB_PORT:-55432}:5432"
+    volumes:
+      - testdb-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tenancy"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  testdb-data:
