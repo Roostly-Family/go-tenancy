@@ -25,9 +25,10 @@ const defaultSchema = "public"
 // not read the configured session setting.
 //
 // For each named table (plain or schema-qualified) it checks that the table
-// exists, that row-level security is enabled and forced, that the tenant
-// and central roles each have at least one policy, and that no policy
-// applies to PUBLIC. It also checks that the login role is neither a
+// exists, that row-level security is enabled and forced — on a partitioned
+// table, on every partition of it as well, since the flags on the table do
+// not reach them — that the tenant and central roles each have at least one
+// policy, and that no policy applies to PUBLIC. It also checks that the login role is neither a
 // superuser nor BYPASSRLS and is a member of both configured roles.
 // Finally, for tables that contain rows it proves the wiring end to end:
 // under the tenant role with an existing tenant's identifier set, the
@@ -108,7 +109,11 @@ type VerifyOptions struct {
 //
 // A partition is part of the table it belongs to, not a table of its own:
 // it is shared when that table is shared, and a shared entry naming only
-// a partition matches no table.
+// a partition matches no table. It is not left at that. ENABLE and FORCE
+// ROW LEVEL SECURITY on a partitioned table do not reach its partitions,
+// and a partition queried by name answers with its own flags alone, so
+// every partition must carry them too; what a tenant reads through the
+// table stays the table's policies.
 //
 // A view runs under its owner's rights unless it is a security invoker
 // view, so a view over tenant tables owned by a superuser — the usual
@@ -258,6 +263,11 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	if !forced {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", t.name, t.name))
 	}
+	if kind == "p" {
+		if err := v.checkPartitions(ctx, t); err != nil {
+			return 0, err
+		}
+	}
 
 	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
 		var n int
@@ -294,6 +304,57 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
 	}
 	return total, nil
+}
+
+// checkPartitions requires ENABLE and FORCE ROW LEVEL SECURITY on every
+// partition of a partitioned table, at every level. The flags on the table
+// do not reach its partitions, and a partition has only its own to answer
+// with: queried by name, one without them hands every tenant every row in
+// it. Under the reference grants the tenant role can name it — GRANT ...
+// ON ALL TABLES IN SCHEMA and the default privileges both reach
+// partitions.
+//
+// The partitions are not checked as tables of their own. What a tenant
+// reads through the table is the table's business; the flags are what
+// keep a partition from answering a query that names it.
+func (v *verifier) checkPartitions(ctx context.Context, t tableRef) error {
+	type partition struct {
+		name        string
+		rls, forced bool
+	}
+	// pg_inherits lists each partition under its table, a partition that
+	// is partitioned again included, so a recursive walk reaches every
+	// level. UNION keeps a cycle from looping.
+	partitions, err := queryAll(ctx, v.tx, `
+		WITH RECURSIVE parts AS (
+			SELECT inhrelid FROM pg_inherits WHERE inhparent = to_regclass($1)
+			UNION
+			SELECT i.inhrelid FROM pg_inherits i JOIN parts p ON i.inhparent = p.inhrelid
+		)
+		SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname),
+		       c.relrowsecurity,
+		       c.relforcerowsecurity
+		FROM parts
+		JOIN pg_class c ON c.oid = parts.inhrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		ORDER BY 1`,
+		func(rows pgx.Rows) (partition, error) {
+			var p partition
+			err := rows.Scan(&p.name, &p.rls, &p.forced)
+			return p, err
+		}, t.lookup)
+	if err != nil {
+		return err
+	}
+	for _, p := range partitions {
+		if !p.rls {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on partition %q of table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", p.name, t.name, p.name))
+		}
+		if !p.forced {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on partition %q of table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", p.name, t.name, p.name))
+		}
+	}
+	return nil
 }
 
 // probeTable proves the wiring end to end on a table that holds rows:

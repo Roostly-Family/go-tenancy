@@ -565,6 +565,200 @@ func TestVerifyAllReportsEveryMaterializedViewTheTenantRoleReads(t *testing.T) {
 	}
 }
 
+// partitionHolding returns the name of the partition of schema.table that
+// holds tenant's row.
+func partitionHolding(t *testing.T, schema, table string, tenant tenancy.TenantID) string {
+	t.Helper()
+	var name string
+	err := superPool.QueryRow(t.Context(),
+		`SELECT c.relname FROM `+pgx.Identifier{schema, table}.Sanitize()+` r JOIN pg_class c ON c.oid = r.tableoid WHERE r.tenant_id = $1`,
+		string(tenant)).Scan(&name)
+	if err != nil {
+		t.Fatalf("finding the partition of %s that holds tenant %q's row: %v", table, tenant, err)
+	}
+	return name
+}
+
+// partitionFindings is what an unprotected partition is reported with:
+// both flags, each with the ALTER TABLE that sets it.
+func partitionFindings(schema, table, partition string) []string {
+	name := schema + "." + partition
+	return []string{
+		`row level security is not enabled on partition "` + name + `" of table "` + schema + "." + table + `" (ALTER TABLE ` + name + ` ENABLE ROW LEVEL SECURITY)`,
+		`row level security is not forced on partition "` + name + `" of table "` + schema + "." + table + `" (ALTER TABLE ` + name + ` FORCE ROW LEVEL SECURITY)`,
+	}
+}
+
+// TestVerifyAllRequiresRowSecurityOnEveryPartition is the audit's case.
+// ENABLE and FORCE ROW LEVEL SECURITY on a partitioned table do not reach
+// its partitions, and the reference grants do: created after them, a
+// partition is readable by the tenant role from birth. So tenant a reads
+// tenant b's row from b's partition, by name, while the parent it hangs
+// off is protected.
+//
+// The tenants are fixed because the partitions are bound to them; the
+// table is this test's own.
+func TestVerifyAllRequiresRowSecurityOnEveryPartition(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	const schema = "verify_partitions"
+	scratchSchema(t, schema)
+	createPartitionedTable(t, schema, "events", map[string][]string{
+		"events_a":    {"a"},
+		"events_rest": nil,
+	})
+	a, b := tenancy.TenantID("a"), tenancy.TenantID("b")
+	insertRow(t, schema, "events", a, "a1")
+	insertRow(t, schema, "events", b, "b1")
+
+	if got, err := tenantSees(t, a, schema+".events"); err != nil || got != 1 {
+		t.Fatalf("through the parent tenant a sees %d rows (err %v), want 1", got, err)
+	}
+	if got, err := tenantSees(t, a, schema+".events_rest"); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows from the partition holding tenant b's (err %v), want 1: the exposure this test is about", got, err)
+	}
+
+	// Every partition, both flags, each with its fix.
+	err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+	for _, partition := range []string{"events_a", "events_rest"} {
+		for _, want := range partitionFindings(schema, "events", partition) {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("VerifyAll must report %q, got %v", want, err)
+			}
+		}
+	}
+	if err != nil && strings.Contains(err.Error(), `table "`+schema+`.events_a"`) {
+		t.Fatalf("VerifyAll reported a partition as a table of its own: %v", err)
+	}
+
+	// Verify reaches the same partitions from the parent it is named.
+	err = db.Verify(ctx, schema+".events")
+	for _, partition := range []string{"events_a", "events_rest"} {
+		for _, want := range partitionFindings(schema, "events", partition) {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("Verify must report %q, got %v", want, err)
+			}
+		}
+	}
+
+	// The fix: each partition carries the flags itself. With no policy of
+	// its own a partition then fails closed — named directly it shows a
+	// tenant nothing — while the parent still serves the tenant its rows.
+	for _, stmt := range tenantTableDDL(schema, "events_a")[:2] {
+		execSchema(t, nil, []string{stmt})
+	}
+	execSchema(t, nil, tenantTableDDL(schema, "events_rest")[:2])
+	if got, err := tenantSees(t, a, schema+".events_rest"); err != nil || got != 0 {
+		t.Fatalf("after the fix tenant a sees %d rows from tenant b's partition (err %v), want 0", got, err)
+	}
+	if got, err := tenantSees(t, a, schema+".events"); err != nil || got != 1 {
+		t.Fatalf("through the parent tenant a still sees %d rows (err %v), want 1", got, err)
+	}
+	if err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}}); err != nil {
+		t.Fatalf("VerifyAll after the fix: %v", err)
+	}
+	if err := db.Verify(ctx, schema+".events"); err != nil {
+		t.Fatalf("Verify after the fix: %v", err)
+	}
+}
+
+// TestVerifyAllWalksEveryLevelOfPartitioning: the flags reach neither a
+// leaf nor a partition that is partitioned itself. Each level is
+// reported, and under the reference grants each is readable.
+//
+// The second level partitions on another key, as a real scheme would: a
+// partition bound to one tenant_id has nothing left to split by
+// tenant_id.
+func TestVerifyAllWalksEveryLevelOfPartitioning(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	const schema = "verify_partitions_levels"
+	scratchSchema(t, schema)
+	in := func(name string) string { return pgx.Identifier{schema, name}.Sanitize() }
+	execSchema(t, nil, append([]string{
+		`CREATE TABLE ` + in("audit") + ` (
+			id bigint GENERATED ALWAYS AS IDENTITY,
+			tenant_id text NOT NULL,
+			name text NOT NULL,
+			PRIMARY KEY (tenant_id, id)
+		) PARTITION BY LIST (tenant_id)`,
+		`CREATE TABLE ` + in("audit_mid") + ` PARTITION OF ` + in("audit") + ` FOR VALUES IN ('m')
+			PARTITION BY HASH (id)`,
+		`CREATE TABLE ` + in("audit_leaf_1") + ` PARTITION OF ` + in("audit_mid") + ` FOR VALUES WITH (MODULUS 2, REMAINDER 1)`,
+		`CREATE TABLE ` + in("audit_leaf_0") + ` PARTITION OF ` + in("audit_mid") + ` FOR VALUES WITH (MODULUS 2, REMAINDER 0)`,
+		`CREATE TABLE ` + in("audit_rest") + ` PARTITION OF ` + in("audit") + ` DEFAULT`,
+	}, tenantTableDDL(schema, "audit")...))
+	insertRow(t, schema, "audit", "m", "m-row")
+	insertRow(t, schema, "audit", "r", "r-row")
+
+	// Tenant m's row sits in one of the leaves under the partition that
+	// is partitioned again; which one is the hash's business.
+	leaf := partitionHolding(t, schema, "audit", "m")
+	if leaf != "audit_leaf_0" && leaf != "audit_leaf_1" {
+		t.Fatalf("tenant m's row landed in %s, want a leaf under audit_mid", leaf)
+	}
+	for _, partition := range []string{leaf, "audit_rest"} {
+		if got, err := tenantSees(t, "nobody", schema+"."+partition); err != nil || got != 1 {
+			t.Fatalf("a stranger sees %d rows from %s (err %v), want 1: the reference grants reach it", got, partition, err)
+		}
+	}
+
+	err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+	for _, partition := range []string{"audit_mid", "audit_leaf_0", "audit_leaf_1", "audit_rest"} {
+		for _, want := range partitionFindings(schema, "audit", partition) {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("VerifyAll must report %q, got %v", want, err)
+			}
+		}
+	}
+}
+
+// TestVerifyAllPartitionsWithoutDirectGrants answers what the roadmap
+// carried as untested: does leaving the direct grants off a partition
+// close the exposure? On PostgreSQL 17 it closes the one path. Named
+// directly, the partition answers "permission denied" to the tenant role,
+// and the parent still serves the tenant its rows.
+//
+// The flags stay the requirement all the same, because nothing in the
+// reference setup keeps that privilege off: both the schema-wide GRANT
+// and the default privileges reach partitions. The test hands the
+// privilege back the way the README's setup would, by rerunning the GRANT,
+// and the path is open again.
+func TestVerifyAllPartitionsWithoutDirectGrants(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	const schema = "verify_partitions_revoked"
+	scratchSchema(t, schema)
+	createPartitionedTable(t, schema, "events", map[string][]string{
+		"events_a":    {"a"},
+		"events_rest": nil,
+	})
+	a, b := tenancy.TenantID("a"), tenancy.TenantID("b")
+	insertRow(t, schema, "events", a, "a1")
+	insertRow(t, schema, "events", b, "b1")
+	execSchema(t, nil, []string{`REVOKE ALL ON verify_partitions_revoked.events_rest FROM tenant_app`})
+
+	if _, err := tenantSees(t, a, schema+".events_rest"); err == nil {
+		t.Fatal("tenant a reads tenant b's partition after the REVOKE: omitting the grant does not close the path")
+	}
+	if got, err := tenantSees(t, a, schema+".events"); err != nil || got != 1 {
+		t.Fatalf("through the parent tenant a sees %d rows (err %v), want 1: the parent needs no grant on its partitions", got, err)
+	}
+	// Reported regardless: the flags are what is required.
+	err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+	for _, want := range partitionFindings(schema, "events", "events_rest") {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("VerifyAll must report %q without the direct grant, got %v", want, err)
+		}
+	}
+
+	// The reference setup hands the privilege back.
+	execSchema(t, nil, []string{`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA verify_partitions_revoked TO tenant_app`})
+	if got, err := tenantSees(t, a, schema+".events_rest"); err != nil || got != 1 {
+		t.Fatalf("after the schema-wide GRANT tenant a sees %d rows from tenant b's partition (err %v), want 1", got, err)
+	}
+}
+
 // TestVerifyAllReportsANonLeakingViewToo pins a deliberate consequence of
 // the rule. A view owned by a plain role that owns the table is held to
 // the table's FORCE and, having no policy, returns nothing to anyone —

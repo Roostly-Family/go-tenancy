@@ -271,6 +271,8 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 			relationRow(2, "public", "events_a", "r", true, 1, []string{}, false),
 			relationRow(3, "public", "orphan", "r", true, 99, []string{}, false),
 		}},
+		// The parent's partitions, both flags set.
+		{rows: [][]any{{"public.events_a", true, true}}},
 	}}
 	pool := &fakePool{tx: fake}
 	db := New(pool, Config{})
@@ -464,6 +466,73 @@ func TestVerifyAllPropagatesViewWalkFailures(t *testing.T) {
 			err := db.VerifyAll(t.Context(), VerifyOptions{Shared: []string{"countries"}})
 			if !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "tenancy: verify: boom") {
 				t.Fatalf("VerifyAll returned %v, want the cause wrapped", err)
+			}
+		})
+	}
+}
+
+// TestVerifyChecksPartitions: Verify on a partitioned table walks its
+// partitions and requires both flags on each, with the ALTER TABLE that
+// sets the one missing. The walk is given the table as it was named.
+func TestVerifyChecksPartitions(t *testing.T) {
+	// The login checks, the parent's lookup with both flags set, then
+	// its four remaining answers on an empty table.
+	rows := append(healthyAllRows()[:3:3], rowResult{values: []any{"p", true, true}})
+	rows = append(rows, healthyAllRows()[4:8]...)
+	rows[7] = rowResult{values: []any{int64(0)}}
+	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{
+		{"public.events_a", false, true},
+		{"public.events_b", true, false},
+	}}}}
+	db := New(&fakePool{tx: fake}, Config{})
+
+	err := db.Verify(t.Context(), "events")
+	for _, want := range []string{
+		`row level security is not enabled on partition "public.events_a" of table "events" (ALTER TABLE public.events_a ENABLE ROW LEVEL SECURITY)`,
+		`row level security is not forced on partition "public.events_b" of table "events" (ALTER TABLE public.events_b FORCE ROW LEVEL SECURITY)`,
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Verify must report %q, got %v", want, err)
+		}
+	}
+	if len(fake.rows) != 0 || len(fake.queries) != 0 {
+		t.Fatalf("Verify left answers unused: %d rows, %d queries", len(fake.rows), len(fake.queries))
+	}
+	if calls := fake.queryCalls; len(calls) != 1 || !reflect.DeepEqual(calls[0].args, []any{"events"}) {
+		t.Fatalf("the partition walk asked for %v, want the table as it was named", calls)
+	}
+}
+
+// TestVerifyPropagatesPartitionWalkFailures fails the walk through a
+// table's partitions, each way it can fail. A walk that broke must not
+// read as a table with no partitions.
+func TestVerifyPropagatesPartitionWalkFailures(t *testing.T) {
+	errBoom := errors.New("boom")
+	for _, tc := range []struct {
+		name   string
+		breaks func(q *queryResult)
+	}{
+		{"lookup", func(q *queryResult) { q.err = errBoom }},
+		{"row scan", func(q *queryResult) { q.scanErr = errBoom }},
+		{"rows", func(q *queryResult) { q.rowsErr = errBoom }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The login checks and the lookup, then the four answers a run
+			// that wrongly carried on would consume.
+			rows := append(healthyAllRows()[:3:3], rowResult{values: []any{"p", true, true}})
+			rows = append(rows, healthyAllRows()[4:8]...)
+			walk := queryResult{rows: [][]any{{"public.events_a", true, true}}}
+			tc.breaks(&walk)
+			fake := &fakeTx{rows: rows, queries: []queryResult{walk}}
+			db := New(&fakePool{tx: fake}, Config{})
+
+			err := db.Verify(t.Context(), "events")
+			if !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "tenancy: verify: boom") {
+				t.Fatalf("Verify returned %v, want the cause wrapped", err)
+			}
+			// Nothing after the walk ran: the policies were not read.
+			if got := len(fake.rows); got != 4 {
+				t.Fatalf("%d answers left after the walk failed, want 4: Verify kept checking", got)
 			}
 		})
 	}
