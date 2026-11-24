@@ -327,9 +327,11 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 	defer func() {
 		// A no-op after a successful commit; rolls back when fn or the
 		// scope statements failed before reaching Commit. WithoutCancel
-		// keeps the rollback deliverable even when the request context
-		// died mid-transaction, so the connection returns to the pool
-		// clean instead of being destroyed.
+		// keeps the rollback deliverable when the context died between
+		// statements, so the connection returns to the pool clean. (A
+		// cancellation that lands mid-query is different: pgx closes that
+		// connection because the protocol state can no longer be trusted,
+		// and the pool replaces it.)
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 	}()
 

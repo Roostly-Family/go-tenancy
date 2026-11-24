@@ -1,0 +1,222 @@
+package tenancy_test
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moby/moby/api/types/container"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/Roostly-Family/go-tenancy"
+)
+
+// pgbouncerImage is pinned to a build of PgBouncer 1.26: 1.21 introduced
+// max_prepared_statements, which transaction-mode pooling needs to track
+// pgx's prepared statements.
+const pgbouncerImage = "edoburu/pgbouncer:v1.26.1-p0"
+
+// TestTenantIsolationBehindPgBouncer runs the isolation suite through
+// PgBouncer in transaction pooling mode — the topology where session-level
+// state is impossible and only transaction-scoped settings survive. This is
+// the deployment the package's discipline exists for, proven rather than
+// asserted: basic scoping, the default-deny of bare queries, and the
+// concurrent leak detector.
+func TestTenantIsolationBehindPgBouncer(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+
+	u, err := url.Parse(superDSN)
+	if err != nil {
+		t.Fatalf("parse super DSN: %v", err)
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+
+	// PgBouncer gets its own generated config: the edoburu entrypoint
+	// leaves an existing pgbouncer.ini alone, and the databases line
+	// carries the server credentials as plaintext (the only form PgBouncer
+	// can use for SCRAM authentication to PostgreSQL). The userlist is a
+	// stub for auth_type=trust, which ignores passwords on the client side.
+	iniPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
+	ini := fmt.Sprintf(`[databases]
+%[1]s = host=host.docker.internal port=%[2]s user=app_user password=app_user
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = trust
+auth_file = /etc/pgbouncer/userlist.txt
+pool_mode = transaction
+max_client_conn = 100
+default_pool_size = 10
+; PgBouncer 1.21+ tracks prepared statements in transaction mode; pgx's
+; extended protocol needs it.
+max_prepared_statements = 200
+`, dbName, u.Port())
+	if err := os.WriteFile(iniPath, []byte(ini), 0o644); err != nil {
+		t.Fatalf("write pgbouncer.ini: %v", err)
+	}
+	userlistPath := filepath.Join(t.TempDir(), "userlist.txt")
+	if err := os.WriteFile(userlistPath, []byte(`"app_user" "app_user"`+"\n"), 0o644); err != nil {
+		t.Fatalf("write userlist.txt: %v", err)
+	}
+
+	req := testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        pgbouncerImage,
+			ExposedPorts: []string{"6432/tcp"},
+			Files: []testcontainers.ContainerFile{
+				{HostFilePath: iniPath, ContainerFilePath: "/etc/pgbouncer/pgbouncer.ini", FileMode: 0o644},
+				{HostFilePath: userlistPath, ContainerFilePath: "/etc/pgbouncer/userlist.txt", FileMode: 0o644},
+			},
+			// host.docker.internal must resolve from inside the container,
+			// including on Linux CI runners.
+			HostConfigModifier: func(hc *container.HostConfig) {
+				hc.ExtraHosts = append(hc.ExtraHosts, "host.docker.internal:host-gateway")
+			},
+			WaitingFor: wait.ForListeningPort("6432/tcp").WithStartupTimeout(30 * time.Second),
+		},
+		Started: true,
+	}
+	pb, err := testcontainers.GenericContainer(ctx, req)
+	if err != nil {
+		t.Skipf("cannot start pgbouncer container: %v", err)
+	}
+	t.Cleanup(func() { _ = pb.Terminate(context.Background()) })
+
+	mapped, err := pb.MappedPort(ctx, "6432")
+	if err != nil {
+		t.Fatalf("mapped port: %v", err)
+	}
+	pbDSN := fmt.Sprintf("postgres://app_user:app_user@localhost:%s/%s?sslmode=disable", mapped.Port(), dbName)
+
+	pool := connectWithRetry(t, pbDSN, 15*time.Second)
+	bdb := tenancy.New(pool, tenancy.Config{})
+
+	// Basic isolation through the pooler.
+	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	insertVia := func(ten tenancy.TenantID) {
+		t.Helper()
+		gctx := context.Background()
+		if err := bdb.Tx(tenancy.WithTenant(gctx, ten), func(tx tenancy.Tx) error {
+			_, err := tx.Exec(gctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'pb')`, string(ten))
+			return err
+		}); err != nil {
+			t.Fatalf("insert for %q through pgbouncer: %v", ten, err)
+		}
+	}
+	insertVia(a)
+	insertVia(a)
+	insertVia(b)
+
+	for _, tt := range []struct {
+		ten   tenancy.TenantID
+		count int64
+	}{{a, 2}, {b, 1}} {
+		var n int64
+		gctx := context.Background()
+		if err := bdb.Tx(tenancy.WithTenant(gctx, tt.ten), func(tx tenancy.Tx) error {
+			return tx.QueryRow(gctx, `SELECT count(*) FROM widgets`).Scan(&n)
+		}); err != nil {
+			t.Fatalf("count for %q through pgbouncer: %v", tt.ten, err)
+		}
+		if n != tt.count {
+			t.Fatalf("tenant %q sees %d widgets through pgbouncer, want %d", tt.ten, n, tt.count)
+		}
+	}
+
+	// Bare queries through the pooler stay default-deny.
+	var bare int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM widgets`).Scan(&bare); err != nil {
+		t.Fatalf("bare pool query through pgbouncer: %v", err)
+	}
+	if bare != 0 {
+		t.Fatalf("bare query through pgbouncer saw %d rows, want 0", bare)
+	}
+
+	// The leak detector under concurrent load on shared connections.
+	const goroutinesPerTenant = 6
+	other := map[tenancy.TenantID]tenancy.TenantID{a: b, b: a}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2*goroutinesPerTenant)
+	for i := 0; i < goroutinesPerTenant; i++ {
+		for _, ten := range []tenancy.TenantID{a, b} {
+			ten := ten
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				gctx := context.Background()
+				err := bdb.Tx(tenancy.WithTenant(gctx, ten), func(tx tenancy.Tx) error {
+					var otherRows int
+					if err := tx.QueryRow(gctx, `SELECT count(*) FROM widgets WHERE tenant_id = $1`, string(other[ten])).Scan(&otherRows); err != nil {
+						return err
+					}
+					if otherRows != 0 {
+						return fmt.Errorf("LEAK behind pgbouncer: tenant %q saw %d rows of tenant %q", ten, otherRows, other[ten])
+					}
+					_, err := tx.Exec(gctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'pb-load')`, string(ten))
+					return err
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("tenant %q: %w", ten, err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	for _, tt := range []struct {
+		ten  tenancy.TenantID
+		want int64
+	}{{a, 2 + goroutinesPerTenant}, {b, 1 + goroutinesPerTenant}} {
+		var got int64
+		if err := bdb.Central(context.Background(), func(tx pgx.Tx) error {
+			return tx.QueryRow(context.Background(), `SELECT count(*) FROM widgets WHERE tenant_id = $1`, string(tt.ten)).Scan(&got)
+		}); err != nil {
+			t.Fatalf("central count for %q: %v", tt.ten, err)
+		}
+		if got != tt.want {
+			t.Fatalf("tenant %q ended with %d rows, want %d", tt.ten, got, tt.want)
+		}
+	}
+}
+
+// connectWithRetry retries until the pooler accepts queries: the listening
+// port can be up a moment before PgBouncer finishes its own startup.
+func connectWithRetry(t *testing.T, dsn string, timeout time.Duration) *pgxpool.Pool {
+	t.Helper()
+	var lastErr error
+	deadline := time.Now().Add(timeout)
+	for {
+		pool, err := pgxpool.New(context.Background(), dsn)
+		if err != nil {
+			lastErr = err
+		} else {
+			var one int
+			if qerr := pool.QueryRow(context.Background(), `SELECT 1`).Scan(&one); qerr == nil {
+				return pool
+			} else {
+				lastErr = qerr
+			}
+			pool.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connect to %s: %v", dsn, lastErr)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}

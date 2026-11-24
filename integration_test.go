@@ -78,6 +78,8 @@ var (
 	db          *tenancy.DB
 	appPool     *pgxpool.Pool
 	superPool   *pgxpool.Pool
+	superDSN    string
+	appDSN      string
 	dbAvailable bool
 )
 
@@ -88,7 +90,11 @@ func TestMain(m *testing.M) {
 func runMain(m *testing.M) int {
 	ctx := context.Background()
 
-	superDSN, terminate, err := acquireDatabase(ctx)
+	// Assign the package-level superDSN: the pgbouncer test reads it to
+	// find the database's host, port, and name.
+	var terminate func()
+	var err error
+	superDSN, terminate, err = acquireDatabase(ctx)
 	if err != nil {
 		log.Printf("skipping integration tests: no test database available (%v); set TEST_DATABASE_URL or start Docker", err)
 		return m.Run()
@@ -105,7 +111,8 @@ func runMain(m *testing.M) int {
 		log.Fatalf("apply test schema: %v", err)
 	}
 
-	appPool, err = pgxpool.New(ctx, withCredentials(superDSN, "app_user", "app_user"))
+	appDSN = withCredentials(superDSN, "app_user", "app_user")
+	appPool, err = pgxpool.New(ctx, appDSN)
 	if err != nil {
 		log.Fatalf("connect app pool: %v", err)
 	}
