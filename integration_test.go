@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ $do$`,
 
 	`GRANT USAGE ON SCHEMA public TO tenant_app, tenant_admin`,
 	`GRANT SELECT, INSERT, UPDATE, DELETE ON widgets TO tenant_app`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON widgets TO tenant_admin`,
+	`GRANT SELECT ON widgets TO tenant_admin`,
 
 	`ALTER TABLE widgets ENABLE ROW LEVEL SECURITY`,
 	`ALTER TABLE widgets FORCE ROW LEVEL SECURITY`,
@@ -76,6 +77,7 @@ $do$`,
 var (
 	db          *tenancy.DB
 	appPool     *pgxpool.Pool
+	superPool   *pgxpool.Pool
 	dbAvailable bool
 )
 
@@ -93,13 +95,13 @@ func runMain(m *testing.M) int {
 	}
 	defer terminate()
 
-	super, err := pgxpool.New(ctx, superDSN)
+	superPool, err = pgxpool.New(ctx, superDSN)
 	if err != nil {
 		log.Fatalf("connect superuser pool: %v", err)
 	}
-	defer super.Close()
+	defer superPool.Close()
 
-	if err := applySchema(ctx, super); err != nil {
+	if err := applySchema(ctx, superPool); err != nil {
 		log.Fatalf("apply test schema: %v", err)
 	}
 
@@ -596,5 +598,139 @@ func TestMiddlewareEndToEnd(t *testing.T) {
 	}
 	if got := centralCount(t.Context(), t, tenant); got != 1 {
 		t.Fatalf("request without tenant changed the widget count to %d, want 1", got)
+	}
+}
+
+// execSchema runs fixture statements as the superuser and registers a
+// cleanup that reverses them.
+func execSchema(t *testing.T, cleanupStmts, setupStmts []string) {
+	t.Helper()
+	for _, stmt := range setupStmts {
+		if _, err := superPool.Exec(t.Context(), stmt); err != nil {
+			t.Fatalf("fixture statement %.60q...: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, stmt := range cleanupStmts {
+			_, _ = superPool.Exec(context.Background(), stmt)
+		}
+	})
+}
+
+func TestVerifyPassesOnReferenceSchema(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+
+	// At least one row, so the dynamic end-to-end probes run too.
+	insertWidget(ctx, t, uniqueTenant(t, "a"), "probe-row")
+
+	if err := db.Verify(ctx, "widgets"); err != nil {
+		t.Fatalf("Verify on a correct schema failed: %v", err)
+	}
+}
+
+func TestVerifyDetectsSuperuserConnection(t *testing.T) {
+	requireDB(t)
+
+	superDB := tenancy.New(superPool, tenancy.Config{})
+	err := superDB.Verify(t.Context(), "widgets")
+	if err == nil || !strings.Contains(err.Error(), "superuser") {
+		t.Fatalf("Verify must reject superuser connections, got %v", err)
+	}
+}
+
+func TestVerifyDetectsMissingRLS(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_no_rls`},
+		[]string{
+			`CREATE TABLE verify_no_rls (id bigint, tenant_id text NOT NULL)`,
+			`GRANT SELECT ON verify_no_rls TO tenant_app, tenant_admin`,
+			`INSERT INTO verify_no_rls (id, tenant_id) VALUES (1, 'someone')`,
+		})
+
+	err := db.Verify(t.Context(), "verify_no_rls")
+	if err == nil || !strings.Contains(err.Error(), "row level security is not enabled") {
+		t.Fatalf("Verify must detect missing RLS, got %v", err)
+	}
+}
+
+func TestVerifyDetectsPublicPolicy(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP TABLE IF EXISTS verify_public`},
+		[]string{
+			`CREATE TABLE verify_public (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant_id text NOT NULL)`,
+			`GRANT SELECT ON verify_public TO tenant_app, tenant_admin`,
+			`ALTER TABLE verify_public ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_public FORCE ROW LEVEL SECURITY`,
+			`CREATE POLICY bad_public ON verify_public TO PUBLIC
+				USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
+			`INSERT INTO verify_public (tenant_id) VALUES ('someone')`,
+		})
+
+	err := db.Verify(t.Context(), "verify_public")
+	if err == nil || !strings.Contains(err.Error(), "TO PUBLIC") {
+		t.Fatalf("Verify must detect a PUBLIC policy, got %v", err)
+	}
+}
+
+func TestVerifyDetectsUngrantedRole(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP ROLE IF EXISTS verify_ungranted`},
+		[]string{
+			`DO $do$ BEGIN
+				IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'verify_ungranted') THEN
+					CREATE ROLE verify_ungranted NOLOGIN;
+				END IF;
+			END $do$`,
+		})
+
+	badDB := tenancy.New(appPool, tenancy.Config{TenantRole: "verify_ungranted"})
+	err := badDB.Verify(t.Context(), "widgets")
+	if err == nil || !strings.Contains(err.Error(), "not granted") {
+		t.Fatalf("Verify must detect a role the login user cannot switch to, got %v", err)
+	}
+}
+
+func TestVerifyDetectsMissingTable(t *testing.T) {
+	requireDB(t)
+
+	err := db.Verify(t.Context(), "verify_missing_table")
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("Verify must detect a missing table, got %v", err)
+	}
+}
+
+func TestTxReadOnly(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	tenant := uniqueTenant(t, "a")
+	ro := pgx.TxOptions{AccessMode: pgx.ReadOnly}
+
+	// Reads work in a read-only transaction.
+	var n int64
+	err := db.TxWithOptions(tenancy.WithTenant(ctx, tenant), ro, func(tx tenancy.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n)
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("read-only select: count=%d err=%v, want 0 and nil", n, err)
+	}
+
+	// The database rejects writes outright (SQLSTATE 25006).
+	err = db.TxWithOptions(tenancy.WithTenant(ctx, tenant), ro, func(tx tenancy.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'x')`, string(tenant))
+		return err
+	})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "25006" {
+		t.Fatalf("read-only insert: got %v, want SQLSTATE 25006", err)
+	}
+	if centralCount(ctx, t, tenant) != 0 {
+		t.Fatal("a rejected write must leave no rows behind")
 	}
 }

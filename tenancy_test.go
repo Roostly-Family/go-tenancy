@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestWithTenantFromContext(t *testing.T) {
@@ -56,8 +58,31 @@ func TestConfigWithDefaults(t *testing.T) {
 }
 
 func TestNewAppliesDefaults(t *testing.T) {
-	db := New(nil, Config{})
+	db := New(&fakePool{}, Config{})
 	if db.cfg != (Config{Setting: DefaultSetting, TenantRole: DefaultTenantRole, CentralRole: DefaultCentralRole}) {
 		t.Fatalf("New did not apply defaults: %+v", db.cfg)
+	}
+}
+
+func TestNewNilPoolPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New(nil) must panic: every later call would nil-deref")
+		}
+	}()
+	New(nil, Config{})
+}
+
+func TestTxWithOptionsPassesOptions(t *testing.T) {
+	pool := &fakePool{tx: &fakeTx{}}
+	db := New(pool, Config{})
+
+	ro := pgx.TxOptions{AccessMode: pgx.ReadOnly}
+	err := db.TxWithOptions(WithTenant(context.Background(), "acme"), ro, func(Tx) error { return nil })
+	if err != nil {
+		t.Fatalf("TxWithOptions: %v", err)
+	}
+	if len(pool.opts) != 1 || pool.opts[0].AccessMode != pgx.ReadOnly {
+		t.Fatalf("options reaching the pool = %v, want ReadOnly", pool.opts)
 	}
 }

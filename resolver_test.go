@@ -1,6 +1,8 @@
 package tenancy
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -38,6 +40,9 @@ func TestSubdomainResolver(t *testing.T) {
 	}{
 		{"acme.example.com", "acme", "one label below the domain"},
 		{"acme.example.com:8443", "acme", "port must be stripped"},
+		{"ACME.example.com", "acme", "hostnames are case-insensitive"},
+		{"acme.EXAMPLE.com", "acme", "the domain must match case-insensitively"},
+		{"acme.example.com.", "acme", "a trailing FQDN dot must be tolerated"},
 		{"example.com", "", "the bare domain is not a tenant"},
 		{"a.b.example.com", "", "deeper hosts decline"},
 		{"acme.example.org", "", "a different domain declines"},
@@ -80,5 +85,39 @@ func TestPathParamResolver(t *testing.T) {
 	// A request the pattern did not match leaves PathValue empty.
 	if id, err := PathParam("tenant").ResolveTenant(httptest.NewRequest("GET", "/other", nil)); err != nil || id != "" {
 		t.Fatalf("unmatched pattern should decline, got (%q, %v)", id, err)
+	}
+}
+
+func TestValidating(t *testing.T) {
+	var checked []TenantID
+	res := Validating(Header("X-Tenant-ID"), func(_ context.Context, id TenantID) error {
+		checked = append(checked, id)
+		if id == "evil" {
+			return errors.New("not a member")
+		}
+		return nil
+	})
+
+	// Accepted candidate.
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Tenant-ID", "acme")
+	if id, err := res.ResolveTenant(r); err != nil || id != "acme" {
+		t.Fatalf("got (%q, %v), want (acme, nil)", id, err)
+	}
+
+	// Rejected candidate: the check's error propagates.
+	r = httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Tenant-ID", "evil")
+	if _, err := res.ResolveTenant(r); err == nil {
+		t.Fatal("a failed membership check must reject the tenant")
+	}
+
+	// Declined inner resolver: fn must not run.
+	if id, err := res.ResolveTenant(httptest.NewRequest("GET", "/", nil)); err != nil || id != "" {
+		t.Fatalf("absent header should decline, got (%q, %v)", id, err)
+	}
+
+	if len(checked) != 2 {
+		t.Fatalf("membership checks ran %d times (%v), want exactly 2 for non-empty candidates", len(checked), checked)
 	}
 }

@@ -2,6 +2,7 @@ package tenancy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -95,6 +96,43 @@ func TestMiddleware404WhenNoResolverResolves(t *testing.T) {
 	}
 	if handlerCalled {
 		t.Fatal("handler must not run without a tenant")
+	}
+}
+
+func TestMiddlewareWithValidating(t *testing.T) {
+	handlerCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handlerCalled = true })
+
+	res := Validating(Header("X-Tenant-ID"), func(_ context.Context, id TenantID) error {
+		if id != "acme" {
+			return errors.New("not a member")
+		}
+		return nil
+	})
+	handler := Middleware(res)(next)
+
+	// The membership check rejects the tenant: uniform 404, no handler.
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Tenant-ID", "globex")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("rejected tenant: status %d, want 404", w.Code)
+	}
+	if handlerCalled {
+		t.Fatal("handler must not run for a rejected tenant")
+	}
+
+	// The membership check passes: the handler sees the tenant.
+	r = httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Tenant-ID", "acme")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("accepted tenant: status %d, want 200", w.Code)
+	}
+	if !handlerCalled {
+		t.Fatal("handler must run for an accepted tenant")
 	}
 }
 

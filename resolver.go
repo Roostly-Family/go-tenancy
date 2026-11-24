@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -14,9 +15,8 @@ import (
 // to decline and let the next resolver try.
 //
 // Resolve from a source the client cannot freely choose, or validate the
-// choice inside the resolver: a resolver that returns a raw header value
-// should be paired with a membership check before the value reaches the
-// database. This package makes no assumptions about your authentication.
+// choice with Validating before it reaches the database. This package
+// makes no assumptions about your authentication.
 type Resolver interface {
 	ResolveTenant(r *http.Request) (TenantID, error)
 }
@@ -27,8 +27,46 @@ type ResolverFunc func(r *http.Request) (TenantID, error)
 // ResolveTenant implements Resolver.
 func (f ResolverFunc) ResolveTenant(r *http.Request) (TenantID, error) { return f(r) }
 
+// Validating wraps inner so its result is checked by fn before the tenant
+// is accepted.
+//
+// fn receives the request's context — where authentication middleware has
+// already stored the caller's identity — and the candidate tenant. Any
+// error from fn rejects the request, which Middleware answers with the
+// same 404 as any other resolution failure.
+//
+// This is the recommended shape for resolving tenants from client-
+// controlled sources (headers, cookies): resolve, then prove membership,
+// usually with one Central query:
+//
+//	tenancy.Validating(
+//	    tenancy.Header("X-Tenant-ID"),
+//	    func(ctx context.Context, id tenancy.TenantID) error {
+//	        return assertMembership(ctx, db, auth.FromContext(ctx), id)
+//	    },
+//	)
+func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error) Resolver {
+	return ResolverFunc(func(r *http.Request) (TenantID, error) {
+		id, err := inner.ResolveTenant(r)
+		if err != nil || id == "" {
+			// Decline or propagate: either way the next resolver (or the
+			// uniform 404) takes over, and fn has nothing to check.
+			return "", err
+		}
+		if err := fn(r.Context(), id); err != nil {
+			return "", err
+		}
+		return id, nil
+	})
+}
+
 // Header resolves the tenant from an HTTP header, declining with ("", nil)
 // when the header is absent.
+//
+// Warning: the value is client-controlled. Never use Header as the only
+// resolver — wrap it in Validating so a membership check runs before the
+// tenant reaches the database. Without that, any client can read any
+// tenant's data by sending its identifier.
 func Header(name string) Resolver {
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		return TenantID(r.Header.Get(name)), nil
@@ -36,8 +74,11 @@ func Header(name string) Resolver {
 }
 
 // Cookie resolves the tenant from a cookie, declining with ("", nil) when
-// the cookie is absent. A cookie set by your application after a tenant
-// picker is a common source.
+// the cookie is absent. A cookie written by your application right after
+// a tenant picker is the usual source.
+//
+// Cookies are client-readable and client-settable: unless your application
+// signs the value, wrap Cookie in Validating like Header.
 func Cookie(name string) Resolver {
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		c, err := r.Cookie(name)
@@ -52,13 +93,20 @@ func Cookie(name string) Resolver {
 
 // Subdomain resolves the tenant from the first label of the request host
 // below domain: host "acme.example.com" with domain "example.com" resolves
-// to "acme". The bare domain and deeper hosts decline with ("", nil).
+// to "acme". Hostnames are case-insensitive, so the result is lowercased.
+// The bare domain and deeper hosts decline with ("", nil).
+//
+// Because the tenant is bound to DNS, a Subdomain resolver needs no
+// membership validation of its own — the host already proves which tenant
+// the client is addressing.
 func Subdomain(domain string) Resolver {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(r.Host); err == nil {
 			host = h
 		}
+		host = strings.ToLower(strings.TrimSuffix(host, ".")) // trailing dot of an FQDN
 		sub := strings.TrimSuffix(host, "."+domain)
 		if sub == "" || sub == domain || strings.Contains(sub, ".") {
 			return "", nil

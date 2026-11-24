@@ -6,6 +6,7 @@ One database, one schema, a `tenant_id` column on every tenant table. The packag
 
 - **Transaction-scoped by construction.** Every tenant-scoped unit of work runs inside a transaction whose first statements switch into the tenant role and set the tenant identifier with `set_config(..., true)`. The setting dies at `COMMIT`/`ROLLBACK`, so a pooled connection can never inherit the previous request's tenant, and the pattern stays correct behind PgBouncer in transaction mode.
 - **Loud failures.** A missing tenant is `tenancy.ErrNoTenant` before the database is touched — never a silent zero-row result.
+- **Verifiable.** `db.Verify` turns the silent failure modes of RLS — a superuser connection, a table without `FORCE`, a policy bound to `PUBLIC`, a role never granted — into startup errors.
 - **Compile-time tenancy.** Callbacks receive a `tenancy.Tx` that satisfies `pgx.Tx` (and sqlc's `DBTX`), so repositories can *require* a tenanted transaction in their signatures.
 - **Central access, explicit.** Cross-tenant queries run under a separate role via `DB.Central`, and the bare login role is denied by a restrictive policy, so code that bypasses the package sees nothing.
 
@@ -51,9 +52,11 @@ GRANT tenant_app, tenant_admin TO app_user;
 
 GRANT USAGE ON SCHEMA public TO tenant_app, tenant_admin;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tenant_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tenant_admin;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO tenant_admin;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app, tenant_admin;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT SELECT ON TABLES TO tenant_admin;
 
 -- 2. Per tenant table (repeat for every table that holds tenant data):
 ALTER TABLE widgets ENABLE ROW LEVEL SECURITY;
@@ -76,6 +79,7 @@ CREATE INDEX widgets_tenant_idx ON widgets (tenant_id, id);
 
 Notes:
 
+- Central gets read access only: list tenants, aggregate, administer. Add write grants to `tenant_admin` only if admin tooling needs them — least privilege keeps a central-context bug from becoming a cross-tenant write.
 - Cast `current_setting(...)` to your column type if `tenant_id` is not `text` (for example `::uuid`).
 - `NULLIF(..., '')` makes a missing or empty tenant mean *zero rows*, never an error-free free-for-all.
 - Never connect the service as a superuser or a role with `BYPASSRLS`; both bypass every policy.
@@ -103,31 +107,23 @@ db := tenancy.New(pool, tenancy.Config{})
 
 ### HTTP: resolve the tenant, once, in middleware
 
-```go
-mux := http.NewServeMux()
+The recommended shape resolves from a client-controlled source and proves membership in the same breath — `Validating` exists so the safe composition is the easy one:
 
+```go
 tenantScoped := tenancy.Middleware(
-    tenancy.Cookie("tenant"),          // set by your tenant picker
-    tenancy.Subdomain("example.com"),  // or acme.example.com
+    tenancy.Validating(
+        tenancy.Cookie("tenant"), // set by your tenant picker
+        func(ctx context.Context, id tenancy.TenantID) error {
+            return assertMembership(ctx, db, auth.FromContext(ctx), id) // one Central query
+        },
+    ),
+    tenancy.Subdomain("example.com"), // DNS-bound: acme.example.com, no check needed
 )(authenticatedRoutes(db))
 
 mux.Handle("/api/", tenantScoped)
 ```
 
-Middleware tries resolvers in order and answers every failure with the same `404`, so tenants cannot be probed. Mount auth middleware first — resolvers commonly read identity from the request context it sets. Built-in resolvers: `Header`, `Cookie`, `Subdomain`, `PathParam`. For anything else, implement `tenancy.Resolver` or wrap a function with `tenancy.ResolverFunc`:
-
-```go
-// A resolver that validates membership before the tenant reaches the DB.
-tenancy.ResolverFunc(func(r *http.Request) (tenancy.TenantID, error) {
-    user := auth.FromContext(r.Context())
-    want := tenancy.TenantID(r.Header.Get("X-Tenant-ID"))
-    ok, err := memberOf(r.Context(), db, user, want)
-    if err != nil || !ok {
-        return "", err // any error becomes the same 404
-    }
-    return want, nil
-})
-```
+Middleware tries resolvers in order and answers every failure with the same `404`, so tenants cannot be probed. Mount auth middleware first — `Validating`'s check reads the identity your auth middleware stored in the request context. Built-in resolvers: `Header`, `Cookie`, `Subdomain`, `PathParam`. For anything else, implement `tenancy.Resolver` or wrap a function with `tenancy.ResolverFunc`. **Never use `Header` or `Cookie` alone**: their values are client-controlled, and an unvalidated tenant identifier reads another tenant's data.
 
 ### Queries: everything runs in `db.Tx`
 
@@ -139,6 +135,14 @@ func (r *InvoiceRepo) List(ctx context.Context, tx tenancy.Tx) ([]Invoice, error
 ```
 
 `db.Tx` reads the tenant from `ctx`, begins the transaction, applies the role and tenant setting, and commits when your callback returns nil. Reads run inside it too — a tenanted read outside a transaction has no scope, by design. `tx` satisfies `pgx.Tx`, so sqlc-generated queries drop straight in.
+
+For read-only paths, pass explicit transaction options: the database then rejects any write structurally (SQLSTATE 25006), on top of the RLS checks:
+
+```go
+err := db.TxWithOptions(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx tenancy.Tx) error {
+    return repo.List(ctx, tx)
+})
+```
 
 Background work sets the tenant explicitly:
 
@@ -170,6 +174,16 @@ err := db.ForEachTenant(ctx, tenantIDs, func(ctx context.Context, tx tenancy.Tx)
 
 Each tenant gets its own transaction; the first error stops the run, wrapped with the tenant it failed on.
 
+### Verify at startup
+
+RLS failure is silence: a superuser connection, a table someone forgot to `FORCE`, a policy bound to `PUBLIC` — every query still succeeds, isolation just quietly does not exist. One call at startup (or in a health check) turns all of it into errors, including an end-to-end probe that an existing tenant sees exactly its own rows and an unknown tenant sees none:
+
+```go
+if err := db.Verify(ctx, "invoices", "customers"); err != nil {
+    log.Fatalf("tenancy is not enforced: %v", err)
+}
+```
+
 ### The SSO + tenant picker flow
 
 1. User authenticates through your central IdP (your auth library — this package does no OIDC).
@@ -185,6 +199,15 @@ make test-fast   # reuses a persistent local container (no cold boot)
 ```
 
 `make test-fast` starts (or reuses) a local `postgres:17-alpine` on port 55432 and points the suite at it through `TEST_DATABASE_URL`. CI runs `make test` with its own Docker. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly.
+
+## Security notes
+
+- **Client-controlled tenant sources.** `Header` and `Cookie` values come from the client. Always wrap them in `Validating` with a membership check; `Subdomain` is DNS-bound and needs none. `tenancy.WithTenant` itself performs no authorization — the tenant in the context is whatever your code put there.
+- **Membership is checked once, at resolution.** If a user is removed from a tenant mid-request, the change is not re-checked before `Tx` runs. Window is request-lifetime; re-check inside the transaction if your threat model needs it.
+- **Large objects bypass RLS.** `pg_largeobject` is a shared catalog with no tenant policies. Anything routed through `tx.LargeObjects()` is not tenant-isolated.
+- **HTTP caching.** When the tenant resolves from a cookie or header, responses must not be served from a shared cache without a matching `Vary` header — otherwise tenant A's cached response can reach tenant B. Subdomain-based tenants are in the host, which caches already key on.
+- **Never connect as a superuser or `BYPASSRLS` role**, and keep migrations on a separate role from the service login. `Verify` checks all of this at startup.
+- **RLS fails silently by design.** Cross-tenant reads and updates return zero rows without error; cross-tenant *inserts* raise `42501`. Return the same response for every tenant lookup failure so identifiers cannot be probed.
 
 ## Design notes
 

@@ -17,7 +17,7 @@ func Middleware(resolvers ...Resolver) func(http.Handler) http.Handler {
 			for _, res := range resolvers {
 				id, err := res.ResolveTenant(r)
 				if err != nil {
-					http.Error(w, "not found", http.StatusNotFound)
+					notFound(w)
 					return
 				}
 				if id != "" {
@@ -25,7 +25,14 @@ func Middleware(resolvers ...Resolver) func(http.Handler) http.Handler {
 					return
 				}
 			}
-			http.Error(w, "not found", http.StatusNotFound)
+			notFound(w)
 		})
 	}
+}
+
+// notFound answers with the uniform 404 every resolution failure produces.
+// The body is constant so a client cannot distinguish "tenant does not
+// exist" from "you are not a member".
+func notFound(w http.ResponseWriter) {
+	http.Error(w, "not found", http.StatusNotFound)
 }

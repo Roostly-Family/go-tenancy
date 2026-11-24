@@ -16,13 +16,16 @@ import (
 var _ Pool = (*pgxpool.Pool)(nil)
 
 // fakePool implements Pool. When err is set, BeginTx fails; tests that
-// expect BeginTx to never be called set err to a marker error.
+// expect BeginTx to never be called set err to a marker error. It records
+// the TxOptions of every begin so option passthrough can be asserted.
 type fakePool struct {
-	tx  *fakeTx
-	err error
+	tx   *fakeTx
+	err  error
+	opts []pgx.TxOptions
 }
 
 func (p *fakePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	p.opts = append(p.opts, opts)
 	if p.err != nil {
 		return nil, p.err
 	}
