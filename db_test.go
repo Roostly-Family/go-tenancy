@@ -70,17 +70,16 @@ func TestTxSetsScopeBeforeFn(t *testing.T) {
 		t.Fatalf("Tx: %v", err)
 	}
 
-	if len(tx.execSQL) != 2 {
-		t.Fatalf("expected exactly the role and tenant statements, got %v", tx.execSQL)
+	// One statement: the role switch and the tenant setting share a single
+	// round trip, and both values are bind parameters.
+	if len(tx.execSQL) != 1 {
+		t.Fatalf("expected a single scope statement, got %v", tx.execSQL)
 	}
-	if want := `SET LOCAL ROLE "tenant_app"`; tx.execSQL[0] != want {
-		t.Fatalf("first statement = %q, want %q", tx.execSQL[0], want)
+	if want := "SELECT set_config('role', $1, true), set_config($2, $3, true)"; tx.execSQL[0] != want {
+		t.Fatalf("scope statement = %q, want %q", tx.execSQL[0], want)
 	}
-	if want := "SELECT set_config($1, $2, true)"; tx.execSQL[1] != want {
-		t.Fatalf("second statement = %q, want %q", tx.execSQL[1], want)
-	}
-	if got := tx.execArgs[1]; len(got) != 2 || got[0] != DefaultSetting || got[1] != "acme" {
-		t.Fatalf("set_config args = %v, want [%s acme]", got, DefaultSetting)
+	if got := tx.execArgs[0]; len(got) != 3 || got[0] != DefaultTenantRole || got[1] != DefaultSetting || got[2] != "acme" {
+		t.Fatalf("scope args = %v, want [tenant_app %s acme]", got, DefaultSetting)
 	}
 	if !tx.committed {
 		t.Fatal("transaction was not committed")
@@ -95,11 +94,8 @@ func TestTxHonorsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tx: %v", err)
 	}
-	if want := `SET LOCAL ROLE "r1"`; tx.execSQL[0] != want {
-		t.Fatalf("Tx role statement = %q, want %q", tx.execSQL[0], want)
-	}
-	if got := tx.execArgs[1][0]; got != "my.tenant" {
-		t.Fatalf("Tx setting = %v, want my.tenant", got)
+	if got := tx.execArgs[0]; len(got) != 3 || got[0] != "r1" || got[1] != "my.tenant" || got[2] != "acme" {
+		t.Fatalf("Tx scope args = %v, want [r1 my.tenant acme]", got)
 	}
 
 	central := &fakeTx{}
@@ -107,8 +103,11 @@ func TestTxHonorsConfig(t *testing.T) {
 	if err := db.Central(context.Background(), func(pgx.Tx) error { return nil }); err != nil {
 		t.Fatalf("Central: %v", err)
 	}
-	if want := `SET LOCAL ROLE "r2"`; central.execSQL[0] != want {
-		t.Fatalf("Central role statement = %q, want %q", central.execSQL[0], want)
+	if want := "SELECT set_config('role', $1, true)"; central.execSQL[0] != want {
+		t.Fatalf("Central scope statement = %q, want %q", central.execSQL[0], want)
+	}
+	if got := central.execArgs[0]; len(got) != 1 || got[0] != "r2" {
+		t.Fatalf("Central scope args = %v, want [r2]", got)
 	}
 }
 
@@ -175,8 +174,11 @@ func TestCentralSetsRoleWithoutTenant(t *testing.T) {
 	if len(tx.execSQL) != 1 {
 		t.Fatalf("Central must set only the role, got statements %v", tx.execSQL)
 	}
-	if want := `SET LOCAL ROLE "tenant_admin"`; tx.execSQL[0] != want {
-		t.Fatalf("Central role statement = %q, want %q", tx.execSQL[0], want)
+	if want := "SELECT set_config('role', $1, true)"; tx.execSQL[0] != want {
+		t.Fatalf("Central scope statement = %q, want %q", tx.execSQL[0], want)
+	}
+	if got := tx.execArgs[0]; len(got) != 1 || got[0] != DefaultCentralRole {
+		t.Fatalf("Central scope args = %v, want [tenant_admin]", got)
 	}
 	if !tx.committed {
 		t.Fatal("Central transaction was not committed")

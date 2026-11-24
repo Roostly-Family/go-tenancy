@@ -684,6 +684,29 @@ func TestVerifyDetectsPublicPolicy(t *testing.T) {
 	}
 }
 
+func TestRoleSwitchRequiresMembership(t *testing.T) {
+	requireDB(t)
+
+	execSchema(t,
+		[]string{`DROP ROLE IF EXISTS verify_ungranted_role`},
+		[]string{
+			`DO $do$ BEGIN
+				IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'verify_ungranted_role') THEN
+					CREATE ROLE verify_ungranted_role NOLOGIN;
+				END IF;
+			END $do$`,
+		})
+
+	// set_config('role', ...) goes through the same membership rules as
+	// SET ROLE: a role the login user was never granted is a loud error,
+	// not a silent skip past the policies.
+	badDB := tenancy.New(appPool, tenancy.Config{TenantRole: "verify_ungranted_role"})
+	err := badDB.Tx(tenancy.WithTenant(t.Context(), uniqueTenant(t, "a")), func(tx tenancy.Tx) error { return nil })
+	if err == nil {
+		t.Fatal("switching into a role the login user is not a member of must fail loudly, not skip")
+	}
+}
+
 func TestVerifyDetectsUngrantedRole(t *testing.T) {
 	requireDB(t)
 

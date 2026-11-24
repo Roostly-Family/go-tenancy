@@ -2,9 +2,9 @@
 // security (RLS) for services built on pgx.
 //
 // The package enforces one pool-safe discipline: every tenant-scoped unit of
-// work runs inside a transaction whose first statements switch the connection
-// into the tenant role and set the tenant identifier with
-// set_config(..., true). The setting is transaction-local, so it evaporates at
+// work runs inside a transaction whose first statement switches the connection
+// into the tenant role and sets the tenant identifier with
+// set_config(..., true) — both transaction-local, so they evaporate at
 // COMMIT or ROLLBACK and a pooled connection can never inherit the previous
 // request's tenant. The same discipline keeps the pattern correct behind
 // external poolers such as PgBouncer in transaction mode.

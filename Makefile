@@ -2,10 +2,10 @@ DB_CONTAINER ?= go-tenancy-testdb
 DB_PORT ?= 55432
 DB_URL ?= postgres://postgres:postgres@localhost:$(DB_PORT)/tenancy?sslmode=disable
 
-.PHONY: test test-fast testdb lint fmt tidy
+.PHONY: test test-fast testdb bench bench-stat lint fmt tidy
 
 test: ## Run the full suite (throwaway Postgres via testcontainers-go; needs Docker)
-	go test -race ./...
+	go test -race -count=1 ./...
 
 testdb: ## Start (or reuse) a persistent local Postgres for fast test runs
 	docker start $(DB_CONTAINER) 2>/dev/null || \
@@ -13,7 +13,13 @@ testdb: ## Start (or reuse) a persistent local Postgres for fast test runs
 		-e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=tenancy postgres:17-alpine
 
 test-fast: testdb ## Run the suite against the persistent container (no cold boot)
-	TEST_DATABASE_URL=$(DB_URL) go test -race ./...
+	TEST_DATABASE_URL=$(DB_URL) go test -race -count=1 ./...
+
+bench: ## Run the performance suite once
+	go test -run '^$$' -bench . -benchmem ./...
+
+bench-stat: ## Run the performance suite 10x for benchstat comparison
+	go test -run '^$$' -bench . -benchmem -count=10 ./...
 
 lint: ## go vet plus a gofmt drift check
 	go vet ./...

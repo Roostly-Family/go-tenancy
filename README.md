@@ -31,13 +31,13 @@ Middleware(Header("X-Tenant-ID"))        db.Tx(ctx, fn)
         │                                       │
         ▼                                       ▼
 tenant → context.Context            BEGIN
-                                         SET LOCAL ROLE tenant_app
-                                         SELECT set_config('app.tenant_id', $1, true)
+                                         SELECT set_config('role', $1, true),
+                                                set_config('app.tenant_id', $2, true)
                                          ... fn runs; RLS filters every statement
-                                         COMMIT  (tenant evaporates)
+                                         COMMIT  (both settings evaporate)
 ```
 
-PostgreSQL does the isolation. `set_config(..., true)` is transaction-local, `SET LOCAL ROLE` is transaction-local, and the tenant value is always a bind parameter. There is no session-level `SET` anywhere, so no pooler topology can leak it.
+PostgreSQL does the isolation. The role switch and tenant identifier are set by one statement with two bind parameters — one round trip, no injection surface — and both are transaction-local (`set_config(..., true)`). There is no session-level `SET` anywhere, so no pooler topology can leak it.
 
 ## Database setup
 
@@ -235,6 +235,30 @@ Rollback mode runs on a single connection (sequential tests only) and ignores tr
 - **HTTP caching.** When the tenant resolves from a cookie or header, responses must not be served from a shared cache without a matching `Vary` header — otherwise tenant A's cached response can reach tenant B. Subdomain-based tenants are in the host, which caches already key on.
 - **Never connect as a superuser or `BYPASSRLS` role**, and keep migrations on a separate role from the service login. `Verify` checks all of this at startup.
 - **RLS fails silently by design.** Cross-tenant reads and updates return zero rows without error; cross-tenant *inserts* raise `42501`. Return the same response for every tenant lookup failure so identifiers cannot be probed.
+
+## Performance
+
+`make bench` runs the suite once; `make bench-stat` runs it ten times and pairs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) for statistically sound comparisons:
+
+```
+go install golang.org/x/perf/cmd/benchstat@latest
+make bench-stat > new.txt
+git stash && make bench-stat > old.txt && git stash pop
+benchstat old.txt new.txt
+```
+
+What each benchmark measures:
+
+| Benchmark | Meaning |
+|---|---|
+| `TxEmpty` | the floor of tenant work: begin, scope (one statement), commit |
+| `TxEmptyCombinedScope` | the same scope hand-rolled against the pool — the gap to `TxEmpty` is the library's own overhead |
+| `TxQuery` vs `RawTxQuery` | the total price of tenancy for a small read: one scope statement plus any plan-cache effects of the per-transaction role switch |
+| `PoolDirectQuery` | the no-transaction baseline |
+| `TxInsert` / `CentralQuery` | representative write and central read |
+| `ParallelTenants` | concurrent tenants on the shared pool; what isolation costs under contention |
+
+Locally (OrbStack/Docker, arm64) the tenancy machinery costs one round trip: `TxEmpty` sits ~70µs above a raw begin/commit, and `TxQuery` ~200µs above `PoolDirectQuery` — begin, scope, and commit around the statement. The single-statement scope was adopted after measuring it ~22% faster (±8%) than the previous two-statement form; the measurement lives in the benchmark history, not in guesswork. Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure transactions, not handshakes.
 
 ## Design notes
 

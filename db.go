@@ -34,8 +34,8 @@ type Config struct {
 	Setting string
 
 	// TenantRole is the PostgreSQL role tenant transactions switch into
-	// with SET LOCAL ROLE. Its RLS policies restrict rows to the current
-	// tenant. Default: DefaultTenantRole ("tenant_app").
+	// with set_config('role', ..., true). Its RLS policies restrict rows
+	// to the current tenant. Default: DefaultTenantRole ("tenant_app").
 	TenantRole string
 
 	// CentralRole is the role central transactions switch into. Its RLS
@@ -78,10 +78,10 @@ func New(p Pool, cfg Config) *DB {
 // Tx runs fn in a transaction scoped to the tenant in ctx.
 //
 // The transaction begins by switching into the tenant role and setting the
-// tenant identifier with set_config(..., true), so every statement fn runs
-// is filtered by the database's row-level security policies. The setting is
-// transaction-local: it is gone when the transaction commits or rolls back,
-// which is what makes the pattern safe with pooled connections.
+// tenant identifier — one statement, both transaction-local — so every
+// statement fn runs is filtered by the database's row-level security
+// policies. The settings evaporate when the transaction commits or rolls
+// back, which is what makes the pattern safe with pooled connections.
 //
 // Tx returns ErrNoTenant, without touching the database, when ctx carries
 // no tenant. Reads as well as writes must run inside Tx: a tenanted read
@@ -348,21 +348,26 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 }
 
 // applyScope switches the transaction into role and, for a non-empty
-// tenant, sets the tenant identifier.
+// tenant, sets the tenant identifier — in a single statement, so the
+// whole scope costs one round trip.
 //
-// Role names come from Config and never from request data, and the tenant
-// value is passed as a bind parameter: there is no injection surface. Both
-// settings are transaction-local.
+// Every value is a bind parameter: the role name and setting come from
+// Config and never from request data, and the tenant is whatever the
+// context carried. There is no injection surface. Both settings are
+// transaction-local: set_config with is_local true reverts at COMMIT or
+// ROLLBACK, which is what makes the pattern safe with pooled connections
+// and behind transaction-mode poolers.
 func (db *DB) applyScope(ctx context.Context, tx pgx.Tx, role string, tenant TenantID) error {
-	// SET ROLE cannot take a bind parameter, so quote the configured name.
-	ident := pgx.Identifier{role}.Sanitize()
-	if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+ident); err != nil {
-		return fmt.Errorf("tenancy: set role %q: %w", role, err)
-	}
+	var err error
 	if tenant != "" {
-		if _, err := tx.Exec(ctx, "SELECT set_config($1, $2, true)", db.cfg.Setting, string(tenant)); err != nil {
-			return fmt.Errorf("tenancy: set tenant: %w", err)
-		}
+		_, err = tx.Exec(ctx,
+			"SELECT set_config('role', $1, true), set_config($2, $3, true)",
+			role, db.cfg.Setting, string(tenant))
+	} else {
+		_, err = tx.Exec(ctx, "SELECT set_config('role', $1, true)", role)
+	}
+	if err != nil {
+		return fmt.Errorf("tenancy: set tenant scope (role %q): %w", role, err)
 	}
 	return nil
 }
