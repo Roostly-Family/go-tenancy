@@ -201,40 +201,16 @@ func (p savepointPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx,
 	return p.outer.Begin(ctx)
 }
 
-// ensureServer returns the superuser DSN of the test server, starting a
-// container and provisioning the reference roles on first use. Role DDL
-// runs under the server-wide catalog lock (cataloglock.Lock), so
-// processes sharing a server never race on it.
+// ensureServer returns the superuser DSN of the test server, resolving it
+// and provisioning the reference roles on first use. Role DDL runs under
+// the server-wide catalog lock (cataloglock.Lock), so processes sharing a
+// server never race on it.
 func ensureServer(tb testing.TB) string {
 	tb.Helper()
 
 	startOnce.Do(func() {
-		if env := os.Getenv("TEST_DATABASE_URL"); env != "" {
-			serverDSN = env
-		} else {
-			ctr, err := postgres.RunContainer(context.Background(),
-				testcontainers.WithImage("postgres:17-alpine"),
-				postgres.WithDatabase("tenancytest"),
-				postgres.WithUsername("postgres"),
-				postgres.WithPassword("postgres"),
-				testcontainers.WithWaitStrategy(
-					wait.ForLog("database system is ready to accept connections").
-						WithOccurrence(2).
-						WithStartupTimeout(60*time.Second),
-				),
-			)
-			if err != nil {
-				startErr = err
-				return
-			}
-			dsn, err := ctr.ConnectionString(context.Background(), "sslmode=disable")
-			if err != nil {
-				_ = ctr.Terminate(context.Background())
-				startErr = err
-				return
-			}
-			serverDSN = dsn
-		}
+		// A throwaway container is reaped when the process exits.
+		serverDSN, _, startErr = resolveServer(context.Background(), os.Getenv("TEST_DATABASE_URL"))
 		if startErr == nil {
 			startErr = provisionRoles(context.Background(), serverDSN)
 		}
@@ -243,6 +219,41 @@ func ensureServer(tb testing.TB) string {
 		tb.Fatalf("tenancytest: test server not ready (%v); set TEST_DATABASE_URL or start Docker", startErr)
 	}
 	return serverDSN
+}
+
+// resolveServer picks the server a process uses: dsn when it is given,
+// otherwise a throwaway container. The returned terminate function stops
+// the container; for a given DSN it does nothing.
+func resolveServer(ctx context.Context, dsn string) (server string, terminate func(), err error) {
+	if dsn != "" {
+		return dsn, func() {}, nil
+	}
+	return startContainer(ctx)
+}
+
+// startContainer boots the throwaway server: a PostgreSQL that lives only
+// for the process that started it.
+func startContainer(ctx context.Context) (dsn string, terminate func(), err error) {
+	ctr, err := postgres.RunContainer(ctx,
+		testcontainers.WithImage("postgres:17-alpine"),
+		postgres.WithDatabase("tenancytest"),
+		postgres.WithUsername("postgres"),
+		postgres.WithPassword("postgres"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).
+				WithStartupTimeout(60*time.Second),
+		),
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	dsn, err = ctr.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		_ = ctr.Terminate(context.Background())
+		return "", nil, err
+	}
+	return dsn, func() { _ = ctr.Terminate(context.Background()) }, nil
 }
 
 func randomSuffix() string {
