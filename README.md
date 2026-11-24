@@ -260,6 +260,10 @@ What each benchmark measures:
 
 Locally (OrbStack/Docker, arm64) the tenancy machinery costs one round trip: `TxEmpty` sits ~70µs above a raw begin/commit, and `TxQuery` ~200µs above `PoolDirectQuery` — begin, scope, and commit around the statement. The single-statement scope was adopted after measuring it ~22% faster (±8%) than the previous two-statement form; the measurement lives in the benchmark history, not in guesswork. Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure transactions, not handshakes.
 
+## A complete example
+
+[`examples/tasklist`](./examples/tasklist) is a full multi-tenant service in one directory: the reference schema as a migration, the login-and-picker flow, membership-checked middleware, a repository whose methods *require* `tenancy.Tx`, central administration, and a `ForEachTenant` job — all tested end-to-end through `tenancytest` (including the tenant-switch isolation proof and a forged-cookie rejection at the HTTP level). Start a Postgres and `go run` it; the header comment has the curl walkthrough.
+
 ## Design notes
 
 - **Why transaction-scoped and not pool hooks?** Session-level settings (`SET`, `set_config(..., false)` with pool acquire/release hooks) were measured to leak under concurrent load and break entirely behind PgBouncer in transaction mode; a transaction whose first statement sets the tenant stays correct in every topology. The cost is a begin/commit around reads — about 0.14ms locally.
