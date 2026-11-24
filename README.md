@@ -198,9 +198,10 @@ if err := db.Verify(ctx, "invoices", "customers"); err != nil {
 ```
 make test          # full suite; boots the test database from compose.yaml
 make testdb-reset  # stop the database and wipe its data
+make fuzz          # search 30s for a tenant ID that escapes its scope
 ```
 
-`make test` boots (or reuses) a local `postgres:17-alpine` from `compose.yaml` on port 55432 — health-checked and warm across runs — and points the suite at it through `TEST_DATABASE_URL`. Tenant IDs derive from test names, so persistent state never interferes; CI runs `make lint && make test` on the same path. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it.
+`make test` boots (or reuses) a local `postgres:17-alpine` from `compose.yaml` on port 55432 — health-checked and warm across runs — and points the suite at it through `TEST_DATABASE_URL`. Tenant IDs derive from test names, so persistent state never interferes; CI runs `make lint && make test` on the same path. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it. Tenant IDs are client-controlled data, so the suite also proves they are inert: injection payloads, near-misses of another tenant's ID, unicode, and 10KB values each see exactly their own rows — and `make fuzz` turns that proof into a search, with Go's fuzzer generating IDs and every one held to the same property.
 
 ### Your application
 

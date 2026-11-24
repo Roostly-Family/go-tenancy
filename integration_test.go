@@ -219,10 +219,10 @@ func withCredentials(dsn, user, password string) string {
 	return u.String()
 }
 
-func requireDB(t *testing.T) {
-	t.Helper()
+func requireDB(tb testing.TB) {
+	tb.Helper()
 	if !dbAvailable {
-		t.Skip("no test database available: set TEST_DATABASE_URL or start Docker")
+		tb.Skip("no test database available: set TEST_DATABASE_URL or start Docker")
 	}
 }
 

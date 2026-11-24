@@ -21,3 +21,6 @@ jobs:
       # Keep the benchmarks compiling and running; full timing runs stay
       # local (make bench-stat) where the hardware is known.
       - run: make bench BENCHTIME=10x
+      # A short fuzz session keeps the tenant-ID property under continuous
+      # search; its seed corpus already runs in `make test`.
+      - run: make fuzz FUZZTIME=15s FUZZMINIMIZETIME=3s
