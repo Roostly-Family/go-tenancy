@@ -98,8 +98,10 @@ func runMain(m *testing.M) int {
 	var err error
 	superDSN, terminate, err = acquireDatabase(ctx)
 	if err != nil {
-		log.Printf("skipping integration tests: no test database available (%v); set TEST_DATABASE_URL or start Docker", err)
-		return m.Run()
+		// The isolation proof is the core of this suite, and a skipped
+		// proof reads as a passed one. An unusable test database is a
+		// failure, never a skip.
+		log.Fatalf("test database unavailable: %v (start Docker, or set TEST_DATABASE_URL to a server the suite may create roles and databases on)", err)
 	}
 	defer terminate()
 
@@ -128,9 +130,10 @@ func runMain(m *testing.M) int {
 	return m.Run()
 }
 
-// acquireDatabase returns a superuser DSN, preferring TEST_DATABASE_URL
-// (the compose database booted by `make testdb`) and falling back to a
-// throwaway testcontainer when it is unset (a bare `go test`).
+// acquireDatabase returns a superuser DSN. With TEST_DATABASE_URL set it
+// names a server that outlives the run, such as a shared CI server or a
+// local PostgreSQL the suite may administer; otherwise it starts a
+// throwaway testcontainer, the default and what a bare `go test` gets.
 func acquireDatabase(ctx context.Context) (dsn string, terminate func(), err error) {
 	if env := os.Getenv("TEST_DATABASE_URL"); env != "" {
 		return env, func() {}, nil
@@ -175,10 +178,11 @@ func applySchema(ctx context.Context, super *pgxpool.Pool) error {
 }
 
 // resetTables empties every public table so the suite's count-based
-// assertions see only this run's rows. The test database is persistent
-// (compose, warm across runs); without the reset, earlier runs' rows
-// would double every count. Schema objects survive: roles, tables,
-// policies, and grants are applied idempotently by applySchema.
+// assertions see only this run's rows. A throwaway container is always
+// fresh; TEST_DATABASE_URL may name a server that outlives the run, and
+// against it earlier runs' rows would double every count. Schema objects
+// survive: roles, tables, policies, and grants are applied idempotently
+// by applySchema.
 func resetTables(ctx context.Context, super *pgxpool.Pool) error {
 	const stmt = `DO $do$
 DECLARE
@@ -206,6 +210,10 @@ func withCredentials(dsn, user, password string) string {
 	return u.String()
 }
 
+// requireDB skips a test when no test database was prepared.
+// acquireDatabase fails loudly instead of leaving that state, so the
+// guard is dormant; it stays so that a skip stays a visible skip if the
+// startup ever stops failing.
 func requireDB(tb testing.TB) {
 	tb.Helper()
 	if !dbAvailable {

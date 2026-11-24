@@ -197,12 +197,11 @@ if err := db.Verify(ctx, "invoices", "customers"); err != nil {
 ### This package
 
 ```
-make test          # full suite; boots the test database from compose.yaml
-make testdb-reset  # stop the database and wipe its data
+make test          # full suite; each test binary starts a throwaway PostgreSQL
 make fuzz          # search 30s for a tenant ID that escapes its scope
 ```
 
-`make test` boots (or reuses) a local `postgres:17-alpine` from `compose.yaml` on port 55432 — health-checked and warm across runs — and points the suite at it through `TEST_DATABASE_URL`. Tenant IDs derive from test names, so persistent state never interferes; CI runs `make lint && make test` on the same path. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it. Tenant IDs are client-controlled data, so the suite also proves they are inert: injection payloads, near-misses of another tenant's ID, unicode, and 10KB values each see exactly their own rows — and `make fuzz` turns that proof into a search, with Go's fuzzer generating IDs and every one held to the same property.
+`make test` needs Docker. Each test binary starts its own `postgres:17-alpine` through [testcontainers-go](https://golang.testcontainers.org/) and removes it when it exits, so nothing persists between runs and CI takes the same path as a local one. Without a reachable Docker daemon the suite fails rather than skipping: a skipped isolation proof reads as a passed one. To run against a server instead, set `TEST_DATABASE_URL` to a DSN the suite may create roles and databases on. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it. Tenant IDs are client-controlled data, so the suite also proves they are inert: injection payloads, near-misses of another tenant's ID, unicode, and 10KB values each see exactly their own rows — and `make fuzz` turns that proof into a search, with Go's fuzzer generating IDs and every one held to the same property.
 
 ### Your application
 
@@ -227,7 +226,7 @@ func TestInvoices_List(t *testing.T) {
 }
 ```
 
-Rollback mode runs on a single connection (sequential tests only) and ignores transaction options; concurrency and pool-behavior tests use the harness's real pool. Importing `tenancytest` pulls in testcontainers-go, so keep it in test files. Set `TEST_DATABASE_URL` to reuse a persistent local server instead of starting a container (the DSN needs privileges to create roles and databases; the compose service booted by `make testdb` provides one).
+Rollback mode runs on a single connection (sequential tests only) and ignores transaction options; concurrency and pool-behavior tests use the harness's real pool. Importing `tenancytest` pulls in testcontainers-go, so keep it in test files. Set `TEST_DATABASE_URL` to reuse an existing server instead of starting a container (the DSN needs privileges to create roles and databases).
 
 ## Security notes
 

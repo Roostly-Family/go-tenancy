@@ -9,9 +9,9 @@ import (
 )
 
 // TestResolveServerBootsContainer covers the path every caller gets by
-// default: no TEST_DATABASE_URL, so a throwaway container. `make test`
-// and CI always set the variable, which leaves that path unrun unless a
-// test asks for it directly.
+// default: no TEST_DATABASE_URL, so a throwaway container. It takes that
+// path directly, so it still runs when the variable is set (a developer
+// or CI pointing the suite at a shared server).
 func TestResolveServerBootsContainer(t *testing.T) {
 	ctx := t.Context()
 
@@ -25,9 +25,10 @@ func TestResolveServerBootsContainer(t *testing.T) {
 	})
 
 	t.Run("no DSN boots a throwaway server", func(t *testing.T) {
-		// This path needs a locally reachable Docker daemon.
+		// This is the default path: without a reachable Docker daemon
+		// there is no test database, which is a failure, not a skip.
 		if _, err := testcontainers.NewDockerClient(); err != nil {
-			t.Skipf("Docker daemon unreachable (%v); cannot boot the throwaway server", err)
+			t.Fatalf("Docker daemon unreachable (%v); cannot boot the throwaway server", err)
 		}
 		ctx := t.Context()
 

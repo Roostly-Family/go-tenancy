@@ -15,8 +15,8 @@ jobs:
           go-version-file: go.mod
       - run: go mod download
       - run: make lint
-      # `make test` boots the test database from compose.yaml (same path as
-      # local runs) and runs the full suite against it.
+      # `make test` starts a throwaway PostgreSQL per test binary
+      # (testcontainers-go), the same path as a local run.
       - run: make test
       # Keep the benchmarks compiling and running; full timing runs stay
       # local (make bench-stat) where the hardware is known.
