@@ -193,12 +193,39 @@ if err := db.Verify(ctx, "invoices", "customers"); err != nil {
 
 ## Testing
 
+### This package
+
 ```
 make test        # full suite; spins up a throwaway Postgres via testcontainers-go
 make test-fast   # reuses a persistent local container (no cold boot)
 ```
 
-`make test-fast` starts (or reuses) a local `postgres:17-alpine` on port 55432 and points the suite at it through `TEST_DATABASE_URL`. CI runs `make test` with its own Docker. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly.
+`make test-fast` starts (or reuses) a local `postgres:17-alpine` on port 55432 and points the suite at it through `TEST_DATABASE_URL`. CI runs `make test` with its own Docker. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it.
+
+### Your application
+
+`tenancytest` gives your app's tests the same foundation in three lines:
+
+```go
+import "github.com/Roostly-Family/go-tenancy/tenancytest"
+
+func TestInvoices(t *testing.T) {
+    h := tenancytest.New(t)          // real Postgres, reference roles, fresh database
+    migrate(t, h.Super)              // your tables + policies, once
+    // h is a *tenancy.DB: h.Tx, h.Central, h.Verify work as in production
+}
+```
+
+For per-test transaction isolation, wrap the work in a rollback bubble — every `Tx` becomes a savepoint in one outer transaction that is rolled back at the end, with real row-level security throughout:
+
+```go
+func TestInvoices_List(t *testing.T) {
+    db := h.Rollback(t)              // nothing this test writes persists
+    db.Tx(tenancy.WithTenant(ctx, "acme"), func(tx tenancy.Tx) error { ... })
+}
+```
+
+Rollback mode runs on a single connection (sequential tests only) and ignores transaction options; concurrency and pool-behavior tests use the harness's real pool. Importing `tenancytest` pulls in testcontainers-go, so keep it in test files. Set `TEST_DATABASE_URL` to reuse a persistent local server instead of starting a container (the DSN needs privileges to create roles and databases; `make testdb` provides one).
 
 ## Security notes
 
