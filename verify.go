@@ -76,8 +76,9 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 
 // VerifyOptions configures VerifyAll.
 type VerifyOptions struct {
-	// Schemas lists the schemas to verify: every table and view in them
-	// is examined. Empty means public, the reference schema.
+	// Schemas lists the schemas to verify: every table, view and
+	// materialized view in them is examined. Empty means public, the
+	// reference schema.
 	Schemas []string
 
 	// Shared lists the tables in those schemas that hold no tenant rows —
@@ -117,9 +118,15 @@ type VerifyOptions struct {
 // other views, must therefore carry security_invoker = true. A view over
 // shared tables is not affected, whoever owns it.
 //
+// A materialized view is a snapshot taken under its owner's rights, and
+// no policy filters it afterwards: on PostgreSQL 17 it cannot even be
+// given row-level security of its own. The tenant role must therefore
+// hold no SELECT on any materialized view in Schemas, whatever it is
+// built on. The finding names the REVOKE.
+//
 // Like Verify, VerifyAll assumes the reference schema's tenant_id column
-// and only reads. It does not examine materialized views, foreign tables,
-// or anything outside Schemas.
+// and only reads. It does not examine foreign tables, or anything outside
+// Schemas.
 func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 	schemas := opts.Schemas
 	if len(schemas) == 0 {
@@ -345,27 +352,32 @@ func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []e
 	return problems
 }
 
-// relation is one table or view as the catalog lists it for a verified
-// schema.
+// relation is one table, view or materialized view as the catalog lists
+// it for a verified schema.
 type relation struct {
 	oid       uint32
 	qualified string // schema and name, quoted only where SQL needs it
 	schema    string
 	name      string
-	kind      string // r, p or v
+	kind      string // r, p, v or m
 	partition bool   // attached to a partitioned table
 	parent    uint32 // that table's oid; 0 when this is not a partition
 	options   []string
 	readable  bool // the tenant role holds SELECT on it, if only a column's
 }
 
+// isTable reports whether the relation is a table: plain or partitioned,
+// a partition included. Views and materialized views are not.
+func (r relation) isTable() bool { return r.kind == "r" || r.kind == "p" }
+
 // ref is the table as the checks address it.
 func (r relation) ref() tableRef {
 	return tableRef{name: r.qualified, schema: r.schema, plain: r.name, ident: r.qualified, lookup: r.qualified}
 }
 
-// checkCatalog verifies every table in schemas: each is listed in shared
-// or checked as a tenant table.
+// checkCatalog verifies every table in schemas — each is listed in shared
+// or checked as a tenant table — and every view and materialized view in
+// them.
 func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) error {
 	existing, err := v.existingSchemas(ctx, schemas)
 	if err != nil {
@@ -390,7 +402,7 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 	// itself and each of its partitions.
 	tenant := make(map[uint32]bool)
 	for _, r := range rels {
-		if r.kind == "v" {
+		if !r.isTable() {
 			continue
 		}
 		root := rootOf(r, byOID)
@@ -412,7 +424,31 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 			v.held = append(v.held, r.ref())
 		}
 	}
-	return v.checkViews(ctx, schemas, rels, tenant)
+	if err := v.checkViews(ctx, schemas, rels, tenant); err != nil {
+		return err
+	}
+	v.checkMaterializedViews(rels)
+	return nil
+}
+
+// checkMaterializedViews requires that the tenant role hold no SELECT on
+// any materialized view in the verified schemas. A materialized view
+// stores the rows its owner's query returned when it was refreshed —
+// above the policies, when the owner is the migration role — and nothing
+// filters them afterwards. Unlike a view it cannot be made to run as its
+// reader, and on PostgreSQL 17 the server refuses to give it row-level
+// security of its own: one that keeps a tenant_id column still returns
+// every tenant's rows to every tenant. There is no protected form to look
+// for, so the only safe reading is none.
+func (v *verifier) checkMaterializedViews(rels []relation) {
+	for _, r := range rels {
+		if r.kind != "m" || !r.readable {
+			continue
+		}
+		v.problems = append(v.problems, fmt.Errorf(
+			"tenancy: verify: materialized view %q is readable by the tenant role; it stores a snapshot taken under its owner's rights, which no policy filters (REVOKE SELECT ON %s FROM %s)",
+			r.qualified, r.qualified, v.cfg.TenantRole))
+	}
 }
 
 // securityInvoker reports whether a view's options turn on
@@ -539,9 +575,9 @@ func (v *verifier) existingSchemas(ctx context.Context, names []string) ([]strin
 	return existing, nil
 }
 
-// relations lists the tables and views in schemas, by name, each with the
-// table a partition belongs to, its options, and whether the tenant role
-// can read it.
+// relations lists the tables, views and materialized views in schemas, by
+// name, each with the table a partition belongs to, its options, and
+// whether the tenant role can read it.
 func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation, error) {
 	return queryAll(ctx, v.tx, `
 		SELECT c.oid,
@@ -555,7 +591,7 @@ func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation,
 		       has_any_column_privilege($2, c.oid, 'SELECT')
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'v')
+		WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'v', 'm')
 		ORDER BY n.nspname, c.relname`,
 		func(rows pgx.Rows) (relation, error) {
 			var r relation
@@ -593,9 +629,10 @@ func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
 		var matched []uint32
 		schemas := map[string]bool{}
 		for _, r := range rels {
-			// Only a table is classified: a view, or a partition that
-			// belongs to a table, cannot be shared on its own.
-			if (r.kind != "r" && r.kind != "p") || r.partition || r.name != plain || (schema != "" && r.schema != schema) {
+			// Only a table is classified: a view, a materialized view,
+			// or a partition that belongs to a table cannot be shared on
+			// its own.
+			if !r.isTable() || r.partition || r.name != plain || (schema != "" && r.schema != schema) {
 				continue
 			}
 			matched = append(matched, r.oid)

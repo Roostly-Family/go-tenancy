@@ -1,10 +1,12 @@
 package tenancy_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Roostly-Family/go-tenancy"
 )
@@ -400,6 +402,166 @@ func TestVerifyAllLeavesViewsOverSharedTablesAlone(t *testing.T) {
 	}
 	if err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}, Shared: []string{"countries"}}); err != nil {
 		t.Fatalf("VerifyAll reported a view over a shared table: %v", err)
+	}
+}
+
+// TestVerifyAllRejectsMaterializedViewsTheTenantRoleReads is the audit's
+// case. A materialized view stores the rows its owner's query returned
+// when it was refreshed, and nothing filters them afterwards: through one
+// over a tenant table, owned by the superuser, tenant a reads both
+// tenants' rows.
+func TestVerifyAllRejectsMaterializedViewsTheTenantRoleReads(t *testing.T) {
+	requireDB(t)
+	const schema = "verify_matviews"
+	scratchSchema(t, schema)
+	createTable(t, schema, "invoices")
+	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	insertRow(t, schema, "invoices", a, "a1")
+	insertRow(t, schema, "invoices", b, "b1")
+	// The reference grants reach materialized views as they do views.
+	execSchema(t, nil, []string{
+		`CREATE MATERIALIZED VIEW verify_matviews.invoice_snapshot AS
+			SELECT tenant_id, name FROM verify_matviews.invoices`,
+		// A plain view over it, which runs as its owner.
+		`CREATE VIEW verify_matviews.invoice_snapshot_now AS SELECT * FROM verify_matviews.invoice_snapshot`,
+	})
+
+	if got, err := tenantSees(t, a, schema+".invoice_snapshot"); err != nil || got != 2 {
+		t.Fatalf("tenant a sees %d rows through the materialized view (err %v), want 2: the reference grants do not reach it", got, err)
+	}
+
+	err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
+	for _, want := range []string{
+		`(REVOKE SELECT ON verify_matviews.invoice_snapshot FROM tenant_app)`,
+		`(ALTER VIEW verify_matviews.invoice_snapshot_now SET (security_invoker = true))`,
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("VerifyAll must report %s with its fix, got %v", want, err)
+		}
+	}
+
+	// The fix for the materialized view. The tenant role no longer reads
+	// it — but still reads it through the view, which runs as its owner.
+	execSchema(t, nil, []string{`REVOKE SELECT ON verify_matviews.invoice_snapshot FROM tenant_app`})
+	if got, err := tenantSees(t, a, schema+".invoice_snapshot"); err == nil {
+		t.Fatalf("the tenant role still reads %d rows through the materialized view after the REVOKE", got)
+	}
+	if got, err := tenantSees(t, a, schema+".invoice_snapshot_now"); err != nil || got != 2 {
+		t.Fatalf("after the REVOKE tenant a sees %d rows through the view over the materialized view (err %v), want 2: a view is its owner's", got, err)
+	}
+	// So the view is still reported, and it alone.
+	err = db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
+	if err == nil || !strings.Contains(err.Error(), `view "verify_matviews.invoice_snapshot_now"`) {
+		t.Fatalf("VerifyAll must keep reporting the view over the materialized view, got %v", err)
+	}
+	if strings.Contains(err.Error(), `materialized view "verify_matviews.invoice_snapshot"`) {
+		t.Fatalf("VerifyAll reported the materialized view after the REVOKE: %v", err)
+	}
+
+	// The fix for the view: evaluated as its reader, it now needs what
+	// the reader lacks, so nothing is left to report and nothing leaks.
+	execSchema(t, nil, []string{`ALTER VIEW verify_matviews.invoice_snapshot_now SET (security_invoker = true)`})
+	if _, err := tenantSees(t, a, schema+".invoice_snapshot_now"); err == nil {
+		t.Fatal("tenant a reads the view over the materialized view as an invoker, with no SELECT on what it reads")
+	}
+	if err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}}); err != nil {
+		t.Fatalf("VerifyAll after both fixes: %v", err)
+	}
+}
+
+// TestVerifyAllHasNoProtectedMaterializedView is the case the roadmap
+// carried as untested: a materialized view that carries its own tenant_id
+// and policies. On PostgreSQL 17 there is no such thing. The server
+// refuses both ENABLE ROW LEVEL SECURITY and CREATE POLICY on a
+// materialized view (SQLSTATE 42809), so one that keeps a tenant_id
+// column still returns every tenant's rows to every tenant. That is why
+// the rule admits no protected form: none exists to exempt.
+//
+// The refusals are pinned so that a server which grows the feature
+// becomes a deliberate decision rather than a silent assumption.
+func TestVerifyAllHasNoProtectedMaterializedView(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	const schema = "verify_matviews_policy"
+	scratchSchema(t, schema)
+	createTable(t, schema, "invoices")
+	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	insertRow(t, schema, "invoices", a, "a1")
+	insertRow(t, schema, "invoices", b, "b1")
+	const view = "verify_matviews_policy.per_tenant"
+	// Its own tenant_id — and a value computed over every tenant's rows
+	// before any policy could run.
+	execSchema(t, nil, []string{
+		`CREATE MATERIALIZED VIEW ` + view + ` AS
+			SELECT tenant_id, name, count(*) OVER () AS rows_in_every_tenant FROM verify_matviews_policy.invoices`,
+	})
+
+	// The server refuses to protect it, both ways.
+	for _, stmt := range []string{
+		`ALTER MATERIALIZED VIEW ` + view + ` ENABLE ROW LEVEL SECURITY`,
+		`CREATE POLICY tenant_isolation ON ` + view + ` TO tenant_app
+			USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
+	} {
+		_, err := superPool.Exec(ctx, stmt)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42809" {
+			t.Fatalf("statement %.60q...: got %v, want the server to refuse it with 42809", stmt, err)
+		}
+	}
+
+	// So the tenant_id column filters nothing: tenant a reads both
+	// tenants' rows, and so does a tenant that does not exist.
+	for _, tenant := range []tenancy.TenantID{a, tenancy.TenantID("nobody-" + string(a))} {
+		if got, err := tenantSees(t, tenant, view); err != nil || got != 2 {
+			t.Fatalf("tenant %q sees %d rows through the materialized view (err %v), want 2", tenant, got, err)
+		}
+	}
+	var across int64
+	if err := db.Tx(tenancy.WithTenant(ctx, a), func(tx tenancy.Tx) error {
+		return tx.QueryRow(ctx, `SELECT rows_in_every_tenant FROM `+view+` LIMIT 1`).Scan(&across)
+	}); err != nil {
+		t.Fatalf("reading the derived column as tenant %q: %v", a, err)
+	}
+	if across != 2 {
+		t.Fatalf("the derived column says %d; it was computed over every tenant's rows", across)
+	}
+
+	err := db.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+	if err == nil || !strings.Contains(err.Error(), `materialized view "`+view+`"`) {
+		t.Fatalf("VerifyAll must report the materialized view with a tenant_id column, got %v", err)
+	}
+}
+
+// TestVerifyAllReportsEveryMaterializedViewTheTenantRoleReads pins the
+// rule's scope. For views, one over shared tables is out of scope; for
+// materialized views the rule is "any", and it has to be, since no
+// protected form exists. A materialized view of shared reference data is
+// reported too: tenant code that needs the data reads the tables, and
+// Shared classifies tables, not what is built on them.
+func TestVerifyAllReportsEveryMaterializedViewTheTenantRoleReads(t *testing.T) {
+	requireDB(t)
+	const schema = "verify_matviews_shared"
+	scratchSchema(t, schema)
+	execSchema(t, nil, []string{
+		`CREATE TABLE verify_matviews_shared.countries (code text PRIMARY KEY, name text NOT NULL)`,
+		`INSERT INTO verify_matviews_shared.countries VALUES ('nl', 'The Netherlands')`,
+		`CREATE MATERIALIZED VIEW verify_matviews_shared.country_count AS SELECT count(*) AS countries FROM verify_matviews_shared.countries`,
+	})
+
+	opts := tenancy.VerifyOptions{Schemas: []string{schema}, Shared: []string{"countries"}}
+	err := db.VerifyAll(t.Context(), opts)
+	if err == nil || !strings.Contains(err.Error(), `materialized view "verify_matviews_shared.country_count"`) {
+		t.Fatalf("VerifyAll must report every materialized view the tenant role reads, got %v", err)
+	}
+
+	// The same data through a view is left alone: a view is evaluated as
+	// its reader, and there is nothing of a tenant's in it.
+	execSchema(t, nil, []string{
+		`REVOKE SELECT ON verify_matviews_shared.country_count FROM tenant_app`,
+		`CREATE VIEW verify_matviews_shared.country_count_now AS SELECT count(*) AS countries FROM verify_matviews_shared.countries`,
+	})
+	if err := db.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll after the REVOKE, with a plain view over the same shared table: %v", err)
 	}
 }
 

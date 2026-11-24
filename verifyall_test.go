@@ -47,6 +47,11 @@ func viewRow(oid uint32, schema, name string, options []string, readable bool) [
 	return relationRow(oid, schema, name, "v", false, 0, options, readable)
 }
 
+// matviewRow is relationRow for a materialized view.
+func matviewRow(oid uint32, schema, name string, readable bool) []any {
+	return relationRow(oid, schema, name, "m", false, 0, []string{}, readable)
+}
+
 // healthyAllQueries scripts the two catalog reads: the schemas that
 // exist, then the relations in them — a shared table and a tenant table.
 func healthyAllQueries() []queryResult {
@@ -386,6 +391,49 @@ func TestVerifyAllSkipsTheViewWalkWhenNothingSuspectsIt(t *testing.T) {
 
 	if err := db.VerifyAll(t.Context(), VerifyOptions{}); err != nil {
 		t.Fatalf("VerifyAll: %v", err)
+	}
+	requireSpent(t, fake)
+	if got := scopes(t, pool); len(got) != 1 {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	}
+}
+
+// TestVerifyAllRejectsMaterializedViews: the tenant role must read no
+// materialized view. A readable one is reported with the REVOKE, an
+// unreadable one is not, and neither is given the reads a table gets. A
+// view that reaches a tenant table only through a materialized view is
+// still a view over a tenant table.
+func TestVerifyAllRejectsMaterializedViews(t *testing.T) {
+	fake := &fakeTx{rows: emptyTableRows(), queries: []queryResult{
+		{rows: [][]any{{"public"}}},
+		{rows: [][]any{
+			tableRow(1, "public", "invoices", "r"),
+			viewRow(2, "public", "through_snapshot", []string{}, true),
+			matviewRow(3, "public", "reference_snapshot", false),
+			matviewRow(4, "public", "invoice_snapshot", true),
+		}},
+		// What each view reaches: the walk returns the closure, so the
+		// view lists the table behind the materialized view too.
+		{rows: [][]any{
+			{uint32(2), uint32(2)}, {uint32(2), uint32(4)}, {uint32(2), uint32(1)},
+			{uint32(4), uint32(4)}, {uint32(4), uint32(1)},
+		}},
+	}}
+	pool := &fakePool{tx: fake}
+	db := New(pool, Config{TenantRole: "r1", CentralRole: "r2"})
+
+	err := db.VerifyAll(t.Context(), VerifyOptions{})
+	if err == nil || !strings.Contains(err.Error(), `materialized view "public.invoice_snapshot" is readable by the tenant role`) {
+		t.Fatalf("VerifyAll must report the materialized view the tenant role reads, got %v", err)
+	}
+	if !strings.Contains(err.Error(), `(REVOKE SELECT ON public.invoice_snapshot FROM r1)`) {
+		t.Fatalf("VerifyAll must name the REVOKE on the configured tenant role, got %v", err)
+	}
+	if !strings.Contains(err.Error(), `view "public.through_snapshot"`) {
+		t.Fatalf("VerifyAll must report the view that reaches the tenant table through the materialized view, got %v", err)
+	}
+	if strings.Contains(err.Error(), "reference_snapshot") {
+		t.Fatalf("VerifyAll reported a materialized view the tenant role cannot read: %v", err)
 	}
 	requireSpent(t, fake)
 	if got := scopes(t, pool); len(got) != 1 {
