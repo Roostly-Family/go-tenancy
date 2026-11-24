@@ -22,6 +22,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/Roostly-Family/go-tenancy"
+	"github.com/Roostly-Family/go-tenancy/internal/cataloglock"
 )
 
 // The test schema mirrors the reference SQL in the README: two NOLOGIN
@@ -156,35 +157,20 @@ func acquireDatabase(ctx context.Context) (dsn string, terminate func(), err err
 	return dsn, func() { _ = ctr.Terminate(context.Background()) }, nil
 }
 
-// applySchema applies the schema's statements on one connection while
-// holding the catalog advisory lock: the schema creates roles and
-// membership grants, and go test runs the packages' test binaries in
-// parallel against the shared test server — concurrent role DDL fails
-// with "tuple concurrently updated". tenancytest and the tasklist
-// example's migrations take the same key; keep them in sync.
-const catalogLockKey int64 = 0x474F54454E
-
+// applySchema applies the schema's statements under the server-wide
+// catalog lock: the schema creates roles and membership grants, and go
+// test runs the packages' test binaries in parallel against the shared
+// server — on a fresh one, a concurrent "create if missing" loses with
+// a duplicate key.
 func applySchema(ctx context.Context, super *pgxpool.Pool) error {
-	acq, err := super.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire connection: %w", err)
-	}
-	defer acq.Release()
-	conn := acq.Conn()
-
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", catalogLockKey); err != nil {
-		return fmt.Errorf("lock catalog: %w", err)
-	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
-	}()
-
-	for _, stmt := range schemaStatements {
-		if _, err := conn.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("statement %.60q...: %w", stmt, err)
+	return cataloglock.Lock(ctx, superDSN, func() error {
+		for _, stmt := range schemaStatements {
+			if _, err := super.Exec(ctx, stmt); err != nil {
+				return fmt.Errorf("statement %.60q...: %w", stmt, err)
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // resetTables empties every public table so the suite's count-based

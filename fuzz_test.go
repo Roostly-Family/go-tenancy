@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Roostly-Family/go-tenancy"
+	"github.com/Roostly-Family/go-tenancy/internal/cataloglock"
 )
 
 // The fuzz target's own copy of the reference schema, in its own schema
@@ -129,52 +130,40 @@ func FuzzTenantIDIsInert(f *testing.F) {
 }
 
 // fuzzSchema provisions the target's schema once per process and seeds
-// the victim row. The DDL runs under the catalog advisory lock so the
+// the victim row. The DDL runs under the server-wide catalog lock so the
 // coordinator and concurrently starting workers serialize, and it is
 // skipped entirely once the table is ready: a DROP/CREATE POLICY
 // replayed mid-run would open a window in which another process's tenant
 // role has no policy and sees nothing.
 func fuzzSchema(ctx context.Context) error {
-	acq, err := superPool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire connection: %w", err)
-	}
-	defer acq.Release()
-	conn := acq.Conn()
-
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", catalogLockKey); err != nil {
-		return fmt.Errorf("lock catalog: %w", err)
-	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
-	}()
-
-	var ready bool
-	err = conn.QueryRow(ctx,
-		`SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = to_regclass('fuzz.widgets')`,
-	).Scan(&ready)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("probe fuzz schema: %w", err)
-	}
-	if !ready {
-		for _, stmt := range fuzzSchemaStatements {
-			if _, err := conn.Exec(ctx, stmt); err != nil {
-				return fmt.Errorf("fuzz schema %.60q...: %w", stmt, err)
+	return cataloglock.Lock(ctx, superDSN, func() error {
+		var ready bool
+		err := superPool.QueryRow(ctx,
+			`SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = to_regclass('fuzz.widgets')`,
+		).Scan(&ready)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("probe fuzz schema: %w", err)
+		}
+		if !ready {
+			for _, stmt := range fuzzSchemaStatements {
+				if _, err := superPool.Exec(ctx, stmt); err != nil {
+					return fmt.Errorf("fuzz schema %.60q...: %w", stmt, err)
+				}
 			}
 		}
-	}
 
-	// Inserted only when missing, never deleted: a worker starting
-	// mid-run cannot make the victim disappear from under a concurrent
-	// iteration.
-	if _, err := conn.Exec(ctx,
-		`INSERT INTO fuzz.widgets (tenant_id, name)
-		 SELECT $1, 'victim' WHERE NOT EXISTS (SELECT 1 FROM fuzz.widgets WHERE tenant_id = $1)`,
-		fuzzVictim,
-	); err != nil {
-		return fmt.Errorf("seed victim: %w", err)
-	}
-	return nil
+		// Inserted only when missing, never deleted: a worker starting
+		// mid-run cannot make the victim disappear from under a
+		// concurrent iteration.
+		if _, err := superPool.Exec(ctx,
+			`INSERT INTO fuzz.widgets (tenant_id, name)
+			 SELECT $1, 'victim' WHERE NOT EXISTS (SELECT 1 FROM fuzz.widgets WHERE tenant_id = $1)`,
+			fuzzVictim,
+		); err != nil {
+			return fmt.Errorf("seed victim: %w", err)
+		}
+		return nil
+	})
 }
 
 // fuzzTag prefixes every tenant ID this process produces. The

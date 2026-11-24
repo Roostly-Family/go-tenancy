@@ -27,6 +27,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/Roostly-Family/go-tenancy"
+	"github.com/Roostly-Family/go-tenancy/internal/cataloglock"
 )
 
 // DB is a test harness: the tenancy.DB plus the pools an application's
@@ -65,36 +66,25 @@ $do$`,
 	`GRANT USAGE ON SCHEMA public TO tenant_app, tenant_admin`,
 }
 
-// catalogLockKey is the advisory-lock key that serializes role DDL across
-// every process sharing the test server. `go test ./...` runs package
-// binaries in parallel, and their concurrent CREATE ROLE / GRANT on the
-// cluster-global catalogs fails with "tuple concurrently updated". The
-// library's own integration tests and the tasklist example's migrations
-// use the same key — keep them in sync.
-const catalogLockKey int64 = 0x474F54454E
-
-// provisionRoles applies roleStatements once, on a dedicated connection
-// that holds the catalog advisory lock for the duration.
+// provisionRoles applies roleStatements once per server, under the
+// server-wide catalog lock: roles are cluster-global, and on a fresh
+// server two processes that both pass the "if missing" guard make the
+// loser fail with a duplicate key.
 func provisionRoles(ctx context.Context, serverDSN string) error {
-	conn, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
-	if err != nil {
-		return fmt.Errorf("connect maintenance database: %w", err)
-	}
-	defer conn.Close(ctx)
-
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", catalogLockKey); err != nil {
-		return fmt.Errorf("lock catalog: %w", err)
-	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
-	}()
-
-	for _, stmt := range roleStatements {
-		if _, err := conn.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("provision roles %.60q...: %w", stmt, err)
+	return cataloglock.Lock(ctx, serverDSN, func() error {
+		conn, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
+		if err != nil {
+			return fmt.Errorf("connect maintenance database: %w", err)
 		}
-	}
-	return nil
+		defer conn.Close(ctx)
+
+		for _, stmt := range roleStatements {
+			if _, err := conn.Exec(ctx, stmt); err != nil {
+				return fmt.Errorf("provision roles %.60q...: %w", stmt, err)
+			}
+		}
+		return nil
+	})
 }
 
 var (
@@ -213,8 +203,8 @@ func (p savepointPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx,
 
 // ensureServer returns the superuser DSN of the test server, starting a
 // container and provisioning the reference roles on first use. Role DDL
-// runs under the catalog advisory lock (see catalogLockKey), so processes
-// sharing a server never race on it.
+// runs under the server-wide catalog lock (cataloglock.Lock), so
+// processes sharing a server never race on it.
 func ensureServer(tb testing.TB) string {
 	tb.Helper()
 

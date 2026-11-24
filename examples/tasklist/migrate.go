@@ -79,16 +79,21 @@ var seedStatements = []string{
 	ON CONFLICT DO NOTHING`,
 }
 
-// catalogLockKey serializes migration runs: the role statements mutate
-// cluster-global catalogs, and concurrent runners (other test binaries
-// sharing the server, a second deploy) fail with "tuple concurrently
-// updated". The tenancytest harness and the library's own tests use the
-// same key, so none of them ever interleave. "GOTEN" in hex.
+// catalogLockKey identifies the advisory lock that serializes migration
+// runs. "GOTEN" in hex.
 const catalogLockKey int64 = 0x474F54454E
 
-// migrate applies the schema. The whole run executes on one connection
-// holding the catalog advisory lock — the standard way real migration
-// runners serialize against each other.
+// migrate applies the schema. The whole run executes while holding an
+// advisory lock on one pooled connection — the standard way migration
+// runners serialize against each other: the role statements are
+// cluster-global and CREATE ROLE has no IF NOT EXISTS, so two runners on
+// a fresh server can both pass the "if missing" guard before either
+// commits.
+//
+// An advisory lock only excludes sessions that take it in the same
+// database. That covers every instance of one application, which connect
+// to the same database; runners that connect to different databases must
+// agree on one to meet in.
 func migrate(ctx context.Context, super *pgxpool.Pool) error {
 	acq, err := super.Acquire(ctx)
 	if err != nil {
