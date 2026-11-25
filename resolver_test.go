@@ -46,6 +46,9 @@ func TestSubdomainResolver(t *testing.T) {
 		{"example.com", "", "the bare domain is not a tenant"},
 		{"a.b.example.com", "", "deeper hosts decline"},
 		{"acme.example.org", "", "a different domain declines"},
+		{"localhost", "", "a dotless host is not under the domain"},
+		{"localhost:8080", "", "a dotless host with a port is not under the domain"},
+		{"[::1]:8080", "", "an IPv6 literal with a port is not under the domain"},
 	}
 	for _, tt := range tests {
 		r := httptest.NewRequest("GET", "/", nil)
