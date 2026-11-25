@@ -13,9 +13,10 @@ import (
 
 // These tests seed what Verify could not see in the roles themselves: a
 // switched-to role that stands above the policies or carries the central
-// ones, a role that can empty a relation or owns it, and a tenant table
-// without the deny for the bare login. Each one confirms the exposure
-// first, then the finding, then that the fix clears it.
+// ones, a role that can empty a relation or owns it, a tenant table
+// without the deny for the bare login, and a membership the login cannot
+// switch into. Each one confirms the exposure first, then the finding,
+// then that the fix clears it.
 
 // scratchRoles is a tenant role, a central role and a login that is a
 // member of both, apart from the reference ones. Roles are cluster-global
@@ -294,6 +295,80 @@ func TestVerifyRejectsARoleThatInheritsTheCentralOne(t *testing.T) {
 	// SET ROLE is read as reaching it.
 	execSchema(t, []string{`REVOKE ` + roles.q(roles.central) + ` FROM ` + roles.q(roles.tenant)},
 		[]string{`GRANT ` + roles.q(roles.central) + ` TO ` + roles.q(roles.tenant) + ` WITH INHERIT FALSE, SET TRUE`})
+	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows through a membership without INHERIT (err %v), want 1", got, err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll on a membership without INHERIT: %v", err)
+	}
+}
+
+// TestVerifyRejectsAMembershipWithoutSet: a transaction switches into the
+// tenant role with set_config('role'), and from PostgreSQL 16 the server
+// refuses that for a membership granted without the SET option. Verify
+// asked whether the login was a member, which such a grant still makes it,
+// and passed; the service failed at its first transaction instead.
+func TestVerifyRejectsAMembershipWithoutSet(t *testing.T) {
+	requireDB(t)
+	roles, d, table := scratchTenantTable(t, "verify_set_option")
+	schema := strings.SplitN(table, ".", 2)[0]
+	// An empty table gives the end-to-end probes nothing to measure, so
+	// on it the membership is the whole report.
+	createScratchTable(t, roles, schema, "empty")
+	empty := schema + ".empty"
+	opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+	a := uniqueTenant(t, "a")
+	grant := func(option string) string {
+		return `GRANT ` + roles.q(roles.tenant) + ` TO ` + roles.q(roles.login) + option
+	}
+	finding := `tenancy: verify: role "` + roles.tenant + `" is granted to "` + roles.login + `" without the SET option; SET ROLE will fail at runtime (GRANT ` + roles.tenant + ` TO ` + roles.login + ` WITH SET TRUE)`
+
+	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows (err %v), want 1", got, err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll before the fault: %v", err)
+	}
+
+	// The fault: the membership stays, the right to switch into it goes.
+	execSchema(t, nil, []string{grant(` WITH SET FALSE`)})
+	if _, err := countAs(t, d, a, table); err == nil || !strings.Contains(err.Error(), `permission denied to set role "`+roles.tenant+`"`) {
+		t.Fatalf("a tenant transaction through a membership without SET: %v, want the refusal", err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), finding) {
+		t.Fatalf("VerifyAll must report the membership with its fix, got %v", err)
+	}
+	if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), finding) {
+		t.Fatalf("Verify must report the membership with its fix, got %v", err)
+	}
+	if err := d.Verify(t.Context(), empty); err == nil || err.Error() != finding {
+		t.Fatalf("Verify on an empty table must report the membership alone, got %v", err)
+	}
+
+	// Running the README's GRANT again is not the fix: a grant that omits
+	// the option leaves an existing membership as it is.
+	execSchema(t, nil, []string{grant(``)})
+	if err := d.Verify(t.Context(), empty); err == nil || err.Error() != finding {
+		t.Fatalf("Verify after a plain GRANT, want the membership still reported, got %v", err)
+	}
+
+	// The fix clears it.
+	execSchema(t, nil, []string{grant(` WITH SET TRUE`)})
+	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows after the fix (err %v), want 1", got, err)
+	}
+	if err := d.Verify(t.Context(), empty); err != nil {
+		t.Fatalf("Verify after the fix: %v", err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll after the fix: %v", err)
+	}
+
+	// A membership without INHERIT is not reported. That is a decision,
+	// pinned: the right to switch is what a transaction needs, and SET is
+	// what the server asks for it.
+	execSchema(t, []string{`REVOKE ` + roles.q(roles.tenant) + ` FROM ` + roles.q(roles.login)},
+		[]string{grant(` WITH INHERIT FALSE, SET TRUE`)})
 	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
 		t.Fatalf("tenant a sees %d rows through a membership without INHERIT (err %v), want 1", got, err)
 	}

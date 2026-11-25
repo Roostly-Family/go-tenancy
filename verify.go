@@ -16,6 +16,13 @@ import (
 // reference schema.
 const defaultSchema = "public"
 
+// firstVersionWithSetOption is the server_version_num of PostgreSQL 16,
+// the first release whose pg_has_role accepts 'SET'; before it the server
+// rejects the string. Nothing is lost by asking for membership instead
+// there: no grant can withhold SET ROLE before 16. Confirmed on 15.20,
+// 16.0, 16.16, 17.12 and 18.6, and in the manuals of 15 and 16.
+const firstVersionWithSetOption = 160000
+
 // Verify checks that the database actually enforces tenancy, and reports
 // every problem it finds in a single error. Run it at startup or from a
 // health check: it turns the silent failure modes of row-level security
@@ -32,13 +39,15 @@ const defaultSchema = "public"
 // applies to the login role: without one, a query that skips the role
 // switch matches the permissive policies through membership and reads every
 // row. It also checks that the login role is neither a superuser nor
-// BYPASSRLS and is a member of both configured roles; that neither
-// configured role is a superuser or BYPASSRLS, since a transaction runs as
-// the role it switches into; that the tenant role does not hold the central
-// role's privileges, which would carry the central policies into every
-// tenant transaction; and that the login role and both configured roles
-// neither hold TRUNCATE on the table — no policy filters it — nor own it or
-// hold the privileges of its owner, which can switch its protection off.
+// BYPASSRLS and can switch into both configured roles — a membership
+// granted without the SET option is reported on PostgreSQL 16 and newer,
+// where the server refuses the switch; that neither configured role is a
+// superuser or BYPASSRLS, since a transaction runs as the role it switches
+// into; that the tenant role does not hold the central role's privileges,
+// which would carry the central policies into every tenant transaction;
+// and that the login role and both configured roles neither hold TRUNCATE
+// on the table — no policy filters it — nor own it or hold the privileges
+// of its owner, which can switch its protection off.
 // On a partitioned table the last two are required of every partition too.
 // Finally, for tables that contain rows it proves the wiring end to end:
 // under the tenant role with an existing tenant's identifier set, the
@@ -187,6 +196,10 @@ type verifier struct {
 	// policy.
 	roles map[string]roleInfo
 
+	// serverVersionNum is the server's version as server_version_num
+	// reports it: the major version times 10000, plus the minor release.
+	serverVersionNum int
+
 	problems []error
 	// held are the tenant tables that hold rows. The probes that prove
 	// them follow the catalog checks, each in its own transaction.
@@ -205,17 +218,22 @@ func (db *DB) report(ctx context.Context, v *verifier) error {
 }
 
 // checkLogin verifies the connection's login role: neither superuser nor
-// BYPASSRLS, and a member of both configured roles. It then verifies the
-// configured roles themselves: neither superuser nor BYPASSRLS, and the
-// tenant role without the privileges of the central one.
+// BYPASSRLS, and able to switch into both configured roles. It then
+// verifies the configured roles themselves: neither superuser nor
+// BYPASSRLS, and the tenant role without the privileges of the central
+// one.
 func (v *verifier) checkLogin(ctx context.Context) error {
 	// Catalog checks read session_user, which SET ROLE cannot change:
-	// is_superuser would report the switched-into role instead.
+	// is_superuser would report the switched-into role instead. The
+	// server's version rides the same read, the first of every
+	// verification: it decides what the catalog can be asked.
 	var sessionUser, quoted string
 	var super, bypass bool
-	if err := v.tx.QueryRow(ctx, `SELECT session_user, rolsuper, rolbypassrls, quote_ident(session_user) FROM pg_roles WHERE rolname = session_user`).Scan(&sessionUser, &super, &bypass, &quoted); err != nil {
+	var version int
+	if err := v.tx.QueryRow(ctx, `SELECT session_user, rolsuper, rolbypassrls, quote_ident(session_user), current_setting('server_version_num')::int FROM pg_roles WHERE rolname = session_user`).Scan(&sessionUser, &super, &bypass, &quoted, &version); err != nil {
 		return fmt.Errorf("tenancy: verify: %w", err)
 	}
+	v.serverVersionNum = version
 	v.login = roleName{name: sessionUser, quoted: quoted}
 	v.roles = map[string]roleInfo{sessionUser: {quoted: quoted, above: super || bypass}}
 	if super {
@@ -225,13 +243,29 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy", sessionUser))
 	}
 
+	// A transaction switches into a role with set_config('role'), which
+	// the server answers by the rule it applies to SET ROLE. From
+	// PostgreSQL 16 a membership granted without the SET option does not
+	// allow it while MEMBER still holds, so membership alone passed a
+	// grant that fails at the first transaction: SET is what the server
+	// asks there. Before 16 no grant can withhold the switch, membership
+	// being the right to SET ROLE, and the server rejects the string
+	// 'SET': MEMBER answers both.
+	switchPrivilege := `'MEMBER'`
+	if version >= firstVersionWithSetOption {
+		switchPrivilege = `'SET'`
+	}
 	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
-		var member bool
-		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER')`, role).Scan(&member); err != nil {
+		var member, canSet bool
+		var quotedRole string
+		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, `+switchPrivilege+`), quote_ident($1::name)`, role).Scan(&member, &canSet, &quotedRole); err != nil {
 			return fmt.Errorf("tenancy: verify: %w", err)
 		}
-		if !member {
+		switch {
+		case !member:
 			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is not granted to %q; SET ROLE will fail at runtime", role, sessionUser))
+		case !canSet:
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is granted to %q without the SET option; SET ROLE will fail at runtime (GRANT %s TO %s WITH SET TRUE)", role, sessionUser, quotedRole, v.login.quoted))
 		}
 	}
 

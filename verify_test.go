@@ -14,22 +14,22 @@ import (
 // one at a time.
 func healthyRows() []rowResult {
 	return []rowResult{
-		{values: []any{"app_user", false, false, "app_user"}}, // session_user, rolsuper, rolbypassrls, the name as SQL needs it
-		{values: []any{true}},                         // member of the tenant role
-		{values: []any{true}},                         // member of the central role
-		{values: []any{false, false, "tenant_app"}},   // the tenant role: rolsuper, rolbypassrls, the name as SQL needs it
-		{values: []any{false, false, "tenant_admin"}}, // the central role: the same
-		{values: []any{false}},                        // the central role's privileges do not reach the tenant role
-		{values: tableRead("r")},                      // relkind, row security, forced, the owner, what each role holds
-		{values: []any{1}},                            // policies for the tenant role
-		{values: []any{1}},                            // policies for the central role
-		{values: []any{0}},                            // policies bound to PUBLIC
-		{values: []any{1}},                            // restrictive policies that apply to the login role
-		{values: []any{int64(2)}},                     // total rows
-		{values: []any{"acme"}},                       // a tenant to probe with
-		{values: []any{int64(2)}},                     // rows the central role counts for it
-		{values: []any{int64(2)}},                     // rows the tenant role sees
-		{values: []any{int64(0)}},                     // rows an unknown tenant sees
+		{values: []any{"app_user", false, false, "app_user", 170012}}, // session_user, rolsuper, rolbypassrls, the name as SQL needs it, server_version_num
+		{values: []any{true, true, "tenant_app"}},                     // the tenant role: a member, may switch into it, the name as SQL needs it
+		{values: []any{true, true, "tenant_admin"}},                   // the central role: the same
+		{values: []any{false, false, "tenant_app"}},                   // the tenant role: rolsuper, rolbypassrls, the name as SQL needs it
+		{values: []any{false, false, "tenant_admin"}},                 // the central role: the same
+		{values: []any{false}},                                        // the central role's privileges do not reach the tenant role
+		{values: tableRead("r")},                                      // relkind, row security, forced, the owner, what each role holds
+		{values: []any{1}},                                            // policies for the tenant role
+		{values: []any{1}},                                            // policies for the central role
+		{values: []any{0}},                                            // policies bound to PUBLIC
+		{values: []any{1}},                                            // restrictive policies that apply to the login role
+		{values: []any{int64(2)}},                                     // total rows
+		{values: []any{"acme"}},                                       // a tenant to probe with
+		{values: []any{int64(2)}},                                     // rows the central role counts for it
+		{values: []any{int64(2)}},                                     // rows the tenant role sees
+		{values: []any{int64(0)}},                                     // rows an unknown tenant sees
 	}
 }
 
@@ -165,6 +165,54 @@ func TestVerifyPropagatesTransactionFailures(t *testing.T) {
 	}
 }
 
+// onServer is quietTable on a server that reports version in
+// server_version_num.
+func onServer(version int) []rowResult {
+	rows := quietTable()
+	rows[0] = rowResult{values: []any{"app_user", false, false, "app_user", version}}
+	return rows
+}
+
+// TestVerifyMembershipFollowsServerVersion: pg_has_role accepts 'SET' from
+// PostgreSQL 16 and rejects the string before it, so the privilege asked
+// for the right to switch into a role follows server_version_num. Each
+// configured role is asked alike, and membership is asked on every version.
+func TestVerifyMembershipFollowsServerVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		asksSet bool // the right to switch is read as SET, not as membership again
+	}{
+		{"PostgreSQL 15", 150020, false},
+		{"the last number before 16", 159999, false},
+		{"PostgreSQL 16.0", 160000, true},
+		{"PostgreSQL 17", 170012, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeTx{rows: onServer(tc.version)}
+			db := New(&fakePool{tx: fake}, Config{})
+
+			if err := db.Verify(t.Context(), "widgets"); err != nil {
+				t.Fatalf("Verify on a healthy schema: %v", err)
+			}
+			// The login lookup, then one read per configured role, then
+			// the nine that follow them for an empty table.
+			if len(fake.rowSQL) != 12 {
+				t.Fatalf("Verify made %d row reads, want 12", len(fake.rowSQL))
+			}
+			for i, role := range []string{DefaultTenantRole, DefaultCentralRole} {
+				sql := fake.rowSQL[1+i]
+				if !strings.Contains(sql, `'MEMBER'`) || strings.Contains(sql, `'SET'`) != tc.asksSet {
+					t.Fatalf("the membership of %q was read as %q, want the right to switch asked as SET: %v", role, sql, tc.asksSet)
+				}
+			}
+			if len(fake.rows) != 0 {
+				t.Fatalf("Verify left %d answers unread", len(fake.rows))
+			}
+		})
+	}
+}
+
 // TestVerifyReportsRolesAndPrivileges: each fault in the roles, and each
 // thing a role may hold on the table, is reported on its own with what
 // ends it — on an empty table, where the probes have nothing to measure.
@@ -207,7 +255,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "a superuser login is not reported against the table",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[0] = rowResult{values: []any{"app_user", true, false, "app_user"}}
+				r[0] = rowResult{values: []any{"app_user", true, false, "app_user", 170012}}
 				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{
 					tenant: holds{truncate: true},
 					login:  holds{truncate: true, owns: true},
@@ -247,6 +295,56 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			want:   []string{`the tenant role and the central role are both "shared", so the central policies apply inside every tenant transaction and a tenant reads every row (configure a distinct role for each)`},
 			// There is no membership to revoke, so none is suggested.
 			absent: []string{"REVOKE"},
+		},
+		{
+			name:   "the tenant role is not granted",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[1] = rowResult{values: []any{false, false, "tenant_app"}} },
+			want:   []string{`role "tenant_app" is not granted to "app_user"; SET ROLE will fail at runtime`},
+			absent: []string{"SET option"},
+		},
+		{
+			name:   "the central role is not granted",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[2] = rowResult{values: []any{false, false, "tenant_admin"}} },
+			want:   []string{`role "tenant_admin" is not granted to "app_user"; SET ROLE will fail at runtime`},
+			absent: []string{"SET option"},
+		},
+		{
+			name:   "the tenant role is granted without the SET option",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[1] = rowResult{values: []any{true, false, "tenant_app"}} },
+			want:   []string{`role "tenant_app" is granted to "app_user" without the SET option; SET ROLE will fail at runtime (GRANT tenant_app TO app_user WITH SET TRUE)`},
+			// The membership is there.
+			absent: []string{"is not granted to"},
+		},
+		{
+			name:   "the central role is granted without the SET option",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[2] = rowResult{values: []any{true, false, `"tenant_admin"`}} },
+			want:   []string{`role "tenant_admin" is granted to "app_user" without the SET option; SET ROLE will fail at runtime (GRANT "tenant_admin" TO app_user WITH SET TRUE)`},
+			absent: []string{"is not granted to"},
+		},
+		{
+			name: "a grant without SET to a login role whose name needs quoting",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[0] = rowResult{values: []any{"Mixed.Case", false, false, `"Mixed.Case"`, 170012}}
+				r[1] = rowResult{values: []any{true, false, `"tenant_app"`}}
+			},
+			want: []string{`role "tenant_app" is granted to "Mixed.Case" without the SET option; SET ROLE will fail at runtime (GRANT "tenant_app" TO "Mixed.Case" WITH SET TRUE)`},
+		},
+		{
+			name: "each role is judged on its own",
+			// The tenant role is granted without the SET option and the
+			// central role is not granted: two findings, each the one
+			// for its case.
+			cfg: Config{},
+			breaks: func(r []rowResult) {
+				r[1] = rowResult{values: []any{true, false, "tenant_app"}}
+				r[2] = rowResult{values: []any{false, false, "tenant_admin"}}
+			},
+			want: []string{`role "tenant_app" is granted to "app_user" without the SET option`, `role "tenant_admin" is not granted to "app_user"`},
 		},
 		{
 			name: "the tenant role can TRUNCATE the table",
@@ -298,7 +396,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "a login role whose name needs quoting",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[0] = rowResult{values: []any{"Mixed.Case", false, false, `"Mixed.Case"`}}
+				r[0] = rowResult{values: []any{"Mixed.Case", false, false, `"Mixed.Case"`, 170012}}
 				r[10] = rowResult{values: []any{0}}
 			},
 			want: []string{`(CREATE POLICY bare_login_deny ON widgets AS RESTRICTIVE TO "Mixed.Case" USING (false))`},
