@@ -189,6 +189,47 @@ if err := db.VerifyAll(ctx, tenancy.VerifyOptions{
 
 `Verify` examines only the tables it is named, and a list drifts: a tenant table missing from its migration and from the call is readable by every tenant through the tenant role, and nothing reports it. `VerifyAll` reads the list from the catalog instead and holds every table in the schema to the checks above — and to the ones a list never reaches: a view the tenant role can read over a tenant table must be a `security_invoker` view, the tenant role must hold no `SELECT` on a materialized view, and every partition must carry `ENABLE` and `FORCE` of its own. List in `Shared` the tables that hold no tenant rows — a tenants directory, a members table — and nothing else: an entry that matches no table is reported, and every other table is held to the tenant checks. `Verify` stays for a named list, as in a test that seeds a fault on one table.
 
+### The findings as a report
+
+A pipeline that wants to keep the result — a deploy step, a scheduled job — gets the same run as a report beside the error. `VerifyWithReport` and `VerifyAllWithReport` return what `Verify` and `VerifyAll` return, unchanged, and a `Report` with it:
+
+```go
+report, err := db.VerifyAllWithReport(ctx, opts)
+encoded, _ := json.Marshal(report)
+archive(ctx, encoded) // whatever keeps evidence for you
+if err != nil {
+    log.Fatalf("tenancy is not enforced: %v", err)
+}
+```
+
+The error is the one `VerifyAll` returns, so a caller that never opens the report fails the same way. The report names the run — when it began, the server's release, the login and both configured roles, the setting, and what was asked — and holds one finding for each check that ran:
+
+```json
+{
+  "time": "2026-11-25T19:40:01.123456789Z",
+  "server": "17.12",
+  "login": "app_user",
+  "tenant_role": "tenant_app",
+  "central_role": "tenant_admin",
+  "setting": "app.tenant_id",
+  "schemas": ["public"],
+  "findings": [
+    {
+      "check": "rls_enabled",
+      "object": "public.notes",
+      "role": "",
+      "outcome": "fail",
+      "message": "tenancy: verify: row level security is not enabled on table \"public.notes\" (ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY)"
+    },
+    { "check": "policy", "object": "public.widgets", "role": "tenant", "outcome": "pass" }
+  ]
+}
+```
+
+Each finding carries its check, the object it examined, the role it is about and its outcome. An outcome is `pass`, `fail`, or `error` when a read failed and the check could not decide — which is never a pass. Passes are recorded too: a list with nothing in it cannot tell a schema where everything passed from one where nothing was checked. On a failure the `message` is the finding's line of the error, verbatim, so the two say the same thing in the same order. A run that stops on a failed read returns no report, and the error says what stopped it.
+
+The check names and the JSON field names are API like the Go names: they change by addition, never by renaming. The checks are the `Check` constants in `report.go`, each with the one thing it examines.
+
 ### The SSO + tenant picker flow
 
 1. User authenticates through your central IdP (your auth library — this package does no OIDC).
