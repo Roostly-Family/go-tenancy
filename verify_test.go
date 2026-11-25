@@ -8,24 +8,64 @@ import (
 )
 
 // healthyRows scripts the QueryRow answers Verify receives for one
-// correct table that holds rows: the login-role and membership checks,
-// the per-table catalog checks, the row count, and then the four dynamic
-// probes. Positions matter: the failure table below fails one at a time.
+// correct table that holds rows: the login-role checks, the checks on the
+// configured roles, the per-table catalog checks, the row count, and then
+// the four dynamic probes. Positions matter: the failure table below fails
+// one at a time.
 func healthyRows() []rowResult {
 	return []rowResult{
-		{values: []any{"app_user", false, false}}, // session_user, rolsuper, rolbypassrls
-		{values: []any{true}},                     // member of the tenant role
-		{values: []any{true}},                     // member of the central role
-		{values: []any{"r", true, true}},          // relkind, row security, forced
-		{values: []any{1}},                        // policies for the tenant role
-		{values: []any{1}},                        // policies for the central role
-		{values: []any{0}},                        // policies bound to PUBLIC
-		{values: []any{int64(2)}},                 // total rows
-		{values: []any{"acme"}},                   // a tenant to probe with
-		{values: []any{int64(2)}},                 // rows the central role counts for it
-		{values: []any{int64(2)}},                 // rows the tenant role sees
-		{values: []any{int64(0)}},                 // rows an unknown tenant sees
+		{values: []any{"app_user", false, false, "app_user"}}, // session_user, rolsuper, rolbypassrls, the name as SQL needs it
+		{values: []any{true}},                         // member of the tenant role
+		{values: []any{true}},                         // member of the central role
+		{values: []any{false, false, "tenant_app"}},   // the tenant role: rolsuper, rolbypassrls, the name as SQL needs it
+		{values: []any{false, false, "tenant_admin"}}, // the central role: the same
+		{values: []any{false}},                        // the central role's privileges do not reach the tenant role
+		{values: tableRead("r")},                      // relkind, row security, forced, the owner, what each role holds
+		{values: []any{1}},                            // policies for the tenant role
+		{values: []any{1}},                            // policies for the central role
+		{values: []any{0}},                            // policies bound to PUBLIC
+		{values: []any{1}},                            // restrictive policies that apply to the login role
+		{values: []any{int64(2)}},                     // total rows
+		{values: []any{"acme"}},                       // a tenant to probe with
+		{values: []any{int64(2)}},                     // rows the central role counts for it
+		{values: []any{int64(2)}},                     // rows the tenant role sees
+		{values: []any{int64(0)}},                     // rows an unknown tenant sees
 	}
+}
+
+// heldColumns scripts the tail of every read that reaches a relation: the
+// owner as the catalog names it and as SQL needs it, then for the tenant,
+// the central and the login role whether each can TRUNCATE it and whether
+// each holds the privileges of its owner.
+func heldColumns(owner string, h roleHolds) []any {
+	return []any{owner, owner,
+		h.tenant.truncate, h.tenant.owns,
+		h.central.truncate, h.central.owns,
+		h.login.truncate, h.login.owns}
+}
+
+// tableHeld scripts the read of a table with both flags set, owned by
+// owner, on which the roles hold h.
+func tableHeld(kind, owner string, h roleHolds) []any {
+	return append([]any{kind, true, true}, heldColumns(owner, h)...)
+}
+
+// tableRead scripts the read of a table that is protected and that the
+// roles hold nothing on.
+func tableRead(kind string) []any { return tableHeld(kind, "postgres", roleHolds{}) }
+
+// partitionHeld scripts one partition of a partition walk: its name, both
+// flags set, and what the roles hold on it.
+func partitionHeld(name, owner string, h roleHolds) []any {
+	return append([]any{name, true, true}, heldColumns(owner, h)...)
+}
+
+// quietTable is healthyRows up to an empty table's row count: the role
+// checks, the table's catalog answers, and no probes.
+func quietTable() []rowResult {
+	rows := healthyRows()[:12]
+	rows[11] = rowResult{values: []any{int64(0)}}
+	return rows
 }
 
 // TestVerifyOnHealthySchema is the control for the script: with every
@@ -72,15 +112,19 @@ func TestVerifyPropagatesQueryFailures(t *testing.T) {
 		{"login role lookup", 1, "tenancy: verify: boom"},
 		{"tenant role membership", 2, "tenancy: verify: boom"},
 		{"central role membership", 3, "tenancy: verify: boom"},
-		{"table lookup", 4, `table "widgets": boom`},
-		{"tenant role policies", 5, `table "widgets": boom`},
-		{"central role policies", 6, `table "widgets": boom`},
-		{"public policies", 7, `table "widgets": boom`},
-		{"row count", 8, `counting rows in table "widgets": boom`},
-		{"probe tenant read", 9, "reading a probe tenant: boom"},
-		{"probe tenant count", 10, "counting the probe tenant: boom"},
-		{"tenant role probe", 11, "probing as the tenant role: boom"},
-		{"unknown tenant probe", 12, "probing as an unknown tenant: boom"},
+		{"tenant role attributes", 4, "tenancy: verify: boom"},
+		{"central role attributes", 5, "tenancy: verify: boom"},
+		{"central role reaching the tenant role", 6, "tenancy: verify: boom"},
+		{"table lookup", 7, `table "widgets": boom`},
+		{"tenant role policies", 8, `table "widgets": boom`},
+		{"central role policies", 9, `table "widgets": boom`},
+		{"public policies", 10, `table "widgets": boom`},
+		{"restrictive policies for the login role", 11, `table "widgets": boom`},
+		{"row count", 12, `counting rows in table "widgets": boom`},
+		{"probe tenant read", 13, "reading a probe tenant: boom"},
+		{"probe tenant count", 14, "counting the probe tenant: boom"},
+		{"tenant role probe", 15, "probing as the tenant role: boom"},
+		{"unknown tenant probe", 16, "probing as an unknown tenant: boom"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,5 +162,227 @@ func TestVerifyPropagatesTransactionFailures(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "tenancy: verify: tenancy:") {
 		t.Fatalf("Verify prefixed the begin failure twice: %q", err)
+	}
+}
+
+// TestVerifyReportsRolesAndPrivileges: each fault in the roles, and each
+// thing a role may hold on the table, is reported on its own with what
+// ends it — on an empty table, where the probes have nothing to measure.
+func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
+	const switched = ", which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE "
+	const truncates = `, which no row-level security policy filters: one statement empties it of every tenant's rows (REVOKE TRUNCATE ON widgets FROM `
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		breaks func(rows []rowResult)
+		want   []string
+		absent []string // text the report must not carry
+		once   bool     // the first wanted text must appear exactly once
+	}{
+		{
+			name:   "the tenant role is a superuser",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[3] = rowResult{values: []any{true, false, "tenant_app"}} },
+			want:   []string{`role "tenant_app" is a superuser` + switched + `tenant_app NOSUPERUSER)`},
+		},
+		{
+			name:   "the tenant role has BYPASSRLS",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[3] = rowResult{values: []any{false, true, "tenant_app"}} },
+			want:   []string{`role "tenant_app" has BYPASSRLS` + switched + `tenant_app NOBYPASSRLS)`},
+		},
+		{
+			name:   "the central role is a superuser",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[4] = rowResult{values: []any{true, false, `"tenant_admin"`}} },
+			want:   []string{`role "tenant_admin" is a superuser` + switched + `"tenant_admin" NOSUPERUSER)`},
+		},
+		{
+			name:   "the central role has BYPASSRLS",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[4] = rowResult{values: []any{false, true, "tenant_admin"}} },
+			want:   []string{`role "tenant_admin" has BYPASSRLS` + switched + `tenant_admin NOBYPASSRLS)`},
+		},
+		{
+			name: "a superuser login is not reported against the table",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[0] = rowResult{values: []any{"app_user", true, false, "app_user"}}
+				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{
+					tenant: holds{truncate: true},
+					login:  holds{truncate: true, owns: true},
+				})}
+			},
+			want: []string{
+				`role "app_user" is a superuser, which bypasses every row-level security policy; connect as a non-superuser role`,
+				`role "tenant_app" can TRUNCATE widgets` + truncates + `tenant_app)`,
+			},
+			// A superuser holds everything by definition. Said per
+			// table, it would only suggest a revoke that does not exist.
+			absent: []string{`"app_user" can TRUNCATE`, `"app_user" holds`},
+		},
+		{
+			name: "a superuser tenant role is not reported against the table",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[3] = rowResult{values: []any{true, false, "tenant_app"}}
+				r[6] = rowResult{values: tableHeld("r", "tenant_app", roleHolds{
+					tenant:  holds{truncate: true, owns: true},
+					central: holds{truncate: true},
+				})}
+			},
+			want:   []string{`role "tenant_app" is a superuser` + switched + `tenant_app NOSUPERUSER)`, `role "tenant_admin" can TRUNCATE widgets`},
+			absent: []string{`"tenant_app" can TRUNCATE`, `"tenant_app" owns`},
+		},
+		{
+			name:   "the central role reaches the tenant role",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[5] = rowResult{values: []any{true}} },
+			want:   []string{`the central role "tenant_admin" reaches the tenant role "tenant_app", so the central policies apply inside every tenant transaction and a tenant reads every row (REVOKE tenant_admin FROM tenant_app)`},
+		},
+		{
+			name:   "one role serves as both",
+			cfg:    Config{TenantRole: "shared", CentralRole: "shared"},
+			breaks: func(r []rowResult) { r[5] = rowResult{values: []any{true}} },
+			want:   []string{`the tenant role and the central role are both "shared", so the central policies apply inside every tenant transaction and a tenant reads every row (configure a distinct role for each)`},
+			// There is no membership to revoke, so none is suggested.
+			absent: []string{"REVOKE"},
+		},
+		{
+			name: "the tenant role can TRUNCATE the table",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{tenant: holds{truncate: true}})}
+			},
+			want: []string{`role "tenant_app" can TRUNCATE widgets` + truncates + `tenant_app)`},
+		},
+		{
+			name: "the central role can TRUNCATE the table",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{central: holds{truncate: true}})}
+			},
+			want: []string{`role "tenant_admin" can TRUNCATE widgets` + truncates + `tenant_admin)`},
+		},
+		{
+			name: "the login role can TRUNCATE the table",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{login: holds{truncate: true}})}
+			},
+			want: []string{`role "app_user" can TRUNCATE widgets` + truncates + `app_user)`},
+		},
+		{
+			name: "the tenant role owns the table",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[6] = rowResult{values: tableHeld("r", "tenant_app", roleHolds{tenant: holds{truncate: true, owns: true}})}
+			},
+			want: []string{`role "tenant_app" owns widgets, and an owner can switch its protection off (ALTER TABLE widgets OWNER TO a role that runs no request code)`},
+		},
+		{
+			name: "the login role holds the privileges of the owner",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[6] = rowResult{values: tableHeld("r", "migrator", roleHolds{login: holds{truncate: true, owns: true}})}
+			},
+			want: []string{`role "app_user" holds the privileges of the owner of widgets, "migrator", and an owner can switch its protection off (REVOKE migrator FROM app_user)`},
+		},
+		{
+			name:   "no restrictive policy for the login role",
+			cfg:    Config{},
+			breaks: func(r []rowResult) { r[10] = rowResult{values: []any{0}} },
+			want:   []string{`table "widgets" has no restrictive policy for the login role "app_user": a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON widgets AS RESTRICTIVE TO app_user USING (false))`},
+		},
+		{
+			name: "a login role whose name needs quoting",
+			cfg:  Config{},
+			breaks: func(r []rowResult) {
+				r[0] = rowResult{values: []any{"Mixed.Case", false, false, `"Mixed.Case"`}}
+				r[10] = rowResult{values: []any{0}}
+			},
+			want: []string{`(CREATE POLICY bare_login_deny ON widgets AS RESTRICTIVE TO "Mixed.Case" USING (false))`},
+		},
+		{
+			name: "one name for all three roles",
+			// The role is the login, the tenant role and the central
+			// role at once: each fault is reported once, not three
+			// times.
+			cfg: Config{TenantRole: "app_user", CentralRole: "app_user"},
+			breaks: func(r []rowResult) {
+				r[3] = rowResult{values: []any{false, false, "app_user"}}
+				r[4] = rowResult{values: []any{false, false, "app_user"}}
+				r[5] = rowResult{values: []any{true}}
+				r[6] = rowResult{values: tableHeld("r", "app_user", roleHolds{
+					tenant:  holds{truncate: true, owns: true},
+					central: holds{truncate: true, owns: true},
+					login:   holds{truncate: true, owns: true},
+				})}
+			},
+			want: []string{`role "app_user" can TRUNCATE widgets` + truncates + `app_user)`, `role "app_user" owns widgets`},
+			once: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := quietTable()
+			tc.breaks(rows)
+			fake := &fakeTx{rows: rows}
+			db := New(&fakePool{tx: fake}, tc.cfg)
+
+			err := db.Verify(t.Context(), "widgets")
+			if err == nil {
+				t.Fatal("Verify passed")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Verify returned %q, want it to contain: %q", err, want)
+				}
+			}
+			for _, absent := range tc.absent {
+				if strings.Contains(err.Error(), absent) {
+					t.Fatalf("Verify returned %q, which carries %q", err, absent)
+				}
+			}
+			if got := strings.Count(err.Error(), tc.want[0]); tc.once && got != 1 {
+				t.Fatalf("%q appears %d times in %q, want once", tc.want[0], got, err)
+			}
+			// The whole script was read: the fault was reported, not
+			// run into.
+			if len(fake.rows) != 0 {
+				t.Fatalf("Verify left %d answers unread", len(fake.rows))
+			}
+		})
+	}
+}
+
+// TestVerifyChecksPrivilegesOnPartitions: each partition is asked, on its
+// own, what the roles hold on it. A grant on one and the ownership of
+// another are reported against the partitions, with what ends them.
+func TestVerifyChecksPrivilegesOnPartitions(t *testing.T) {
+	rows := append(healthyRows()[:6:6], rowResult{values: tableRead("p")})
+	rows = append(rows, healthyRows()[7:12]...)
+	rows[11] = rowResult{values: []any{int64(0)}}
+	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{
+		partitionHeld("public.events_a", "postgres", roleHolds{tenant: holds{truncate: true}}),
+		partitionHeld("public.events_b", "app_user", roleHolds{login: holds{owns: true}}),
+	}}}}
+	db := New(&fakePool{tx: fake}, Config{})
+
+	err := db.Verify(t.Context(), "events")
+	for _, want := range []string{
+		`role "tenant_app" can TRUNCATE public.events_a, which no row-level security policy filters: one statement empties it of every tenant's rows (REVOKE TRUNCATE ON public.events_a FROM tenant_app)`,
+		`role "app_user" owns public.events_b, and an owner can switch its protection off (ALTER TABLE public.events_b OWNER TO a role that runs no request code)`,
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Verify must report %q, got %v", want, err)
+		}
+	}
+	// The walk asked for the table as it was named, then the two
+	// configured roles, so that each partition can be asked about them.
+	if calls := fake.queryCalls; len(calls) != 1 || !reflect.DeepEqual(calls[0].args, []any{"events", DefaultTenantRole, DefaultCentralRole}) {
+		t.Fatalf("the partition walk asked for %v, want the table as it was named, then the two configured roles", calls)
+	}
+	if len(fake.rows) != 0 || len(fake.queries) != 0 {
+		t.Fatalf("Verify left answers unused: %d rows, %d queries", len(fake.rows), len(fake.queries))
 	}
 }

@@ -54,8 +54,8 @@ func scratchSchema(t *testing.T, name string) {
 }
 
 // tenantTableDDL protects a table the way the README does: ENABLE, FORCE,
-// and the tenant and central policies. table is the bare name, quoted
-// where SQL needs it.
+// the tenant and central policies, and the restrictive deny for the bare
+// login. table is the bare name, quoted where SQL needs it.
 func tenantTableDDL(schema, table string) []string {
 	q := pgx.Identifier{schema, table}.Sanitize()
 	return []string{
@@ -65,6 +65,7 @@ func tenantTableDDL(schema, table string) []string {
 			USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
 			WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
 		`CREATE POLICY central_access ON ` + q + ` TO tenant_admin USING (true)`,
+		`CREATE POLICY bare_login_deny ON ` + q + ` AS RESTRICTIVE TO app_user USING (false)`,
 	}
 }
 
@@ -271,6 +272,14 @@ func TestVerifyAllDefaultsToPublicSchema(t *testing.T) {
 // tenant_id, as a unique constraint on a partitioned table must.
 func createPartitionedTable(t *testing.T, schema, table string, partitions map[string][]string) {
 	t.Helper()
+	createPartitionedTableWith(t, schema, table, partitions, tenantTableDDL)
+}
+
+// createPartitionedTableWith is createPartitionedTable with the
+// statements that protect the parent given by the caller: the reference
+// ones, or ones written for other roles.
+func createPartitionedTableWith(t *testing.T, schema, table string, partitions map[string][]string, protect func(schema, table string) []string) {
+	t.Helper()
 	parent := pgx.Identifier{schema, table}.Sanitize()
 	stmts := []string{
 		`CREATE TABLE ` + parent + ` (
@@ -291,7 +300,7 @@ func createPartitionedTable(t *testing.T, schema, table string, partitions map[s
 		}
 		stmts = append(stmts, `CREATE TABLE `+pgx.Identifier{schema, name}.Sanitize()+` PARTITION OF `+parent+` `+bound)
 	}
-	execSchema(t, nil, append(stmts, tenantTableDDL(schema, table)...))
+	execSchema(t, nil, append(stmts, protect(schema, table)...))
 }
 
 // TestVerifyAllRequiresSecurityInvokerOnViews is the audit's case. A view

@@ -768,6 +768,15 @@ func TestVerifyDetectsSuperuserConnection(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "superuser") {
 		t.Fatalf("Verify must reject superuser connections, got %v", err)
 	}
+
+	// It is said once. A superuser holds everything on every table by
+	// definition, and repeating that per table would only suggest
+	// revokes that do not exist.
+	for _, repeated := range []string{"can TRUNCATE", "owns", "holds the privileges of the owner"} {
+		if strings.Contains(err.Error(), repeated) {
+			t.Fatalf("Verify must not report a superuser against each table as well, got %v", err)
+		}
+	}
 }
 
 func TestVerifyDetectsMissingRLS(t *testing.T) {

@@ -177,7 +177,7 @@ Each tenant gets its own transaction; the first error stops the run, wrapped wit
 
 ### Verify at startup
 
-RLS failure is silence: a superuser connection, a table someone forgot to `FORCE`, a policy bound to `PUBLIC` — every query still succeeds, isolation just quietly does not exist. One call at startup (or in a health check) turns all of it into errors, including an end-to-end probe that an existing tenant sees exactly its own rows and an unknown tenant sees none:
+RLS failure is silence: a superuser connection, a table someone forgot to `FORCE`, a policy bound to `PUBLIC` — every query still succeeds, isolation just quietly does not exist. One call at startup (or in a health check) turns all of it into errors, including an end-to-end probe that an existing tenant sees exactly its own rows and an unknown tenant sees none. It checks the roles as well: neither configured role is a superuser, has `BYPASSRLS`, or lets the tenant role reach the central one; the login role and both configured roles hold no `TRUNCATE` on the tables and own none of them, since `TRUNCATE` ignores row-level security and an owner can switch it off; and every table keeps the restrictive policy that leaves a query outside `db.Tx` with nothing.
 
 ```go
 if err := db.Verify(ctx, "invoices", "customers"); err != nil {

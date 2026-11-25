@@ -12,29 +12,27 @@ import (
 // queries. Positions matter, as in the Verify tests.
 
 // healthyAllRows scripts the QueryRow answers for one healthy schema: a
-// tenant table with rows, and the login checks and probes around it.
+// tenant table with rows, and the role checks and probes around it. They
+// are the answers Verify reads for that one table.
 func healthyAllRows() []rowResult {
-	return []rowResult{
-		{values: []any{"app_user", false, false}}, // session_user, rolsuper, rolbypassrls
-		{values: []any{true}},                     // member of the tenant role
-		{values: []any{true}},                     // member of the central role
-		{values: []any{"r", true, true}},          // relkind, row security, forced
-		{values: []any{1}},                        // policies for the tenant role
-		{values: []any{1}},                        // policies for the central role
-		{values: []any{0}},                        // policies bound to PUBLIC
-		{values: []any{int64(2)}},                 // total rows
-		{values: []any{"acme"}},                   // a tenant to probe with
-		{values: []any{int64(2)}},                 // rows the central role counts for it
-		{values: []any{int64(2)}},                 // rows the tenant role sees
-		{values: []any{int64(0)}},                 // rows an unknown tenant sees
-	}
+	return healthyRows()
 }
 
 // relationRow is one answer from the catalog enumeration, in column
 // order: oid, qualified name, schema, name, relkind, is a partition,
-// parent's oid, options, readable by the tenant role.
+// parent's oid, options, readable by the tenant role, then what the
+// catalog says the roles hold on it — here nothing, on a relation the
+// superuser owns.
 func relationRow(oid uint32, schema, name, kind string, partition bool, parent uint32, options []string, readable bool) []any {
-	return []any{oid, schema + "." + name, schema, name, kind, partition, parent, options, readable}
+	return append([]any{oid, schema + "." + name, schema, name, kind, partition, parent, options, readable},
+		heldColumns("postgres", roleHolds{})...)
+}
+
+// relationHeld is relationRow for a relation owned by owner, on which the
+// roles hold h. It is not a partition and holds no options.
+func relationHeld(oid uint32, schema, name, kind, owner string, h roleHolds, readable bool) []any {
+	return append([]any{oid, schema + "." + name, schema, name, kind, false, uint32(0), []string{}, readable},
+		heldColumns(owner, h)...)
 }
 
 // tableRow is relationRow for a table that is not a partition.
@@ -87,8 +85,8 @@ func TestVerifyAllOnHealthySchema(t *testing.T) {
 	}
 	requireSpent(t, fake)
 
-	// The zero Schemas is the reference schema, and it is the tenant
-	// role whose privileges the catalog is asked about.
+	// The zero Schemas is the reference schema, and it is the configured
+	// tenant and central roles the catalog is asked about.
 	calls := fake.queryCalls
 	if len(calls) != 2 {
 		t.Fatalf("VerifyAll made %d catalog queries, want 2", len(calls))
@@ -96,7 +94,7 @@ func TestVerifyAllOnHealthySchema(t *testing.T) {
 	if want := []any{[]string{"public"}}; !reflect.DeepEqual(calls[0].args, want) {
 		t.Fatalf("the schema lookup asked for %v, want %v", calls[0].args, want)
 	}
-	if want := []any{[]string{"public"}, DefaultTenantRole}; !reflect.DeepEqual(calls[1].args, want) {
+	if want := []any{[]string{"public"}, DefaultTenantRole, DefaultCentralRole}; !reflect.DeepEqual(calls[1].args, want) {
 		t.Fatalf("the enumeration asked for %v, want %v", calls[1].args, want)
 	}
 
@@ -118,7 +116,7 @@ func TestVerifyAllOnHealthySchema(t *testing.T) {
 // through to the catalog reads.
 func TestVerifyAllHonorsOptions(t *testing.T) {
 	fake := &fakeTx{
-		rows:    healthyAllRows()[:3],
+		rows:    healthyAllRows()[:6],
 		queries: []queryResult{{rows: [][]any{{"public"}, {"billing"}}}, {rows: nil}},
 	}
 	pool := &fakePool{tx: fake}
@@ -130,12 +128,12 @@ func TestVerifyAllHonorsOptions(t *testing.T) {
 	requireSpent(t, fake)
 
 	// Only the schemas that exist are enumerated, in name order, and it
-	// is the configured tenant role whose privileges are asked about.
+	// is the configured roles the catalog is asked about.
 	calls := fake.queryCalls
 	if want := []any{[]string{"billing", "public"}}; !reflect.DeepEqual(calls[0].args, want) {
 		t.Fatalf("the schema lookup asked for %v, want %v", calls[0].args, want)
 	}
-	if want := []any{[]string{"public", "billing"}, "r1"}; !reflect.DeepEqual(calls[1].args, want) {
+	if want := []any{[]string{"public", "billing"}, "r1", "r2"}; !reflect.DeepEqual(calls[1].args, want) {
 		t.Fatalf("the enumeration asked for %v, want %v", calls[1].args, want)
 	}
 	if got := scopes(t, pool); len(got) != 1 || got[0].Arguments[0] != "r2" {
@@ -155,15 +153,19 @@ func TestVerifyAllPropagatesQueryFailures(t *testing.T) {
 		unspent int // catalog queries left unread when VerifyAll stopped
 	}{
 		{"login role lookup", func(r []rowResult, _ []queryResult) { r[0] = rowResult{err: errBoom} }, "tenancy: verify: boom", 2},
+		{"tenant role attributes", func(r []rowResult, _ []queryResult) { r[3] = rowResult{err: errBoom} }, "tenancy: verify: boom", 2},
+		{"central role attributes", func(r []rowResult, _ []queryResult) { r[4] = rowResult{err: errBoom} }, "tenancy: verify: boom", 2},
+		{"central role reaching the tenant role", func(r []rowResult, _ []queryResult) { r[5] = rowResult{err: errBoom} }, "tenancy: verify: boom", 2},
 		{"schema lookup", func(_ []rowResult, q []queryResult) { q[0].err = errBoom }, "tenancy: verify: boom", 1},
 		{"schema row scan", func(_ []rowResult, q []queryResult) { q[0].scanErr = errBoom }, "tenancy: verify: boom", 1},
 		{"schema rows", func(_ []rowResult, q []queryResult) { q[0].rowsErr = errBoom }, "tenancy: verify: boom", 1},
 		{"relation lookup", func(_ []rowResult, q []queryResult) { q[1].err = errBoom }, "tenancy: verify: boom", 0},
 		{"relation row scan", func(_ []rowResult, q []queryResult) { q[1].scanErr = errBoom }, "tenancy: verify: boom", 0},
 		{"relation rows", func(_ []rowResult, q []queryResult) { q[1].rowsErr = errBoom }, "tenancy: verify: boom", 0},
-		{"table lookup", func(r []rowResult, _ []queryResult) { r[3] = rowResult{err: errBoom} }, `table "public.widgets": boom`, 0},
-		{"row count", func(r []rowResult, _ []queryResult) { r[7] = rowResult{err: errBoom} }, `counting rows in table "public.widgets": boom`, 0},
-		{"probe tenant read", func(r []rowResult, _ []queryResult) { r[8] = rowResult{err: errBoom} }, "reading a probe tenant: boom", 0},
+		{"table lookup", func(r []rowResult, _ []queryResult) { r[6] = rowResult{err: errBoom} }, `table "public.widgets": boom`, 0},
+		{"restrictive policies for the login role", func(r []rowResult, _ []queryResult) { r[10] = rowResult{err: errBoom} }, `table "public.widgets": boom`, 0},
+		{"row count", func(r []rowResult, _ []queryResult) { r[11] = rowResult{err: errBoom} }, `counting rows in table "public.widgets": boom`, 0},
+		{"probe tenant read", func(r []rowResult, _ []queryResult) { r[12] = rowResult{err: errBoom} }, "reading a probe tenant: boom", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,7 +196,7 @@ func TestVerifyAllPropagatesQueryFailures(t *testing.T) {
 // TestVerifyAllReportsMissingSchema: a schema nobody created — a typo in
 // Schemas — must not read as a schema with nothing wrong in it.
 func TestVerifyAllReportsMissingSchema(t *testing.T) {
-	fake := &fakeTx{rows: healthyAllRows()[:3], queries: []queryResult{{rows: [][]any{}}, {rows: nil}}}
+	fake := &fakeTx{rows: healthyAllRows()[:6], queries: []queryResult{{rows: [][]any{}}, {rows: nil}}}
 	pool := &fakePool{tx: fake}
 	db := New(pool, Config{})
 
@@ -215,7 +217,7 @@ func TestVerifyAllReportsMissingSchema(t *testing.T) {
 // TestVerifyAllOnEmptySchema: a schema with no relations has nothing to
 // report and nothing to probe.
 func TestVerifyAllOnEmptySchema(t *testing.T) {
-	fake := &fakeTx{rows: healthyAllRows()[:3], queries: []queryResult{{rows: [][]any{{"public"}}}, {rows: nil}}}
+	fake := &fakeTx{rows: healthyAllRows()[:6], queries: []queryResult{{rows: [][]any{{"public"}}}, {rows: nil}}}
 	pool := &fakePool{tx: fake}
 	db := New(pool, Config{})
 
@@ -252,14 +254,14 @@ func TestVerifyAllPropagatesTransactionFailures(t *testing.T) {
 // table of its own; a partition whose table is not there — it lives in
 // another schema — stands alone and is checked.
 func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
-	// The login checks, then one lookup and four catalog answers per
+	// The role checks, then one lookup and five catalog answers per
 	// table — the parent's, then the standalone partition's — then four
 	// probes for each, since both hold rows. The partition that belongs
 	// to the parent gets no reads of its own.
-	oneTable := []rowResult{{values: []any{"r", true, true}}}
-	oneTable = append(oneTable, healthyAllRows()[4:8]...)
-	probes := healthyAllRows()[8:]
-	rows := append(healthyAllRows()[:3:3], rowResult{values: []any{"p", true, true}})
+	oneTable := []rowResult{{values: tableRead("r")}}
+	oneTable = append(oneTable, healthyAllRows()[7:12]...)
+	probes := healthyAllRows()[12:]
+	rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p")})
 	rows = append(rows, oneTable[1:]...)
 	rows = append(rows, oneTable...)
 	rows = append(rows, probes...)
@@ -272,7 +274,7 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 			relationRow(3, "public", "orphan", "r", true, 99, []string{}, false),
 		}},
 		// The parent's partitions, both flags set.
-		{rows: [][]any{{"public.events_a", true, true}}},
+		{rows: [][]any{partitionHeld("public.events_a", "postgres", roleHolds{})}},
 	}}
 	pool := &fakePool{tx: fake}
 	db := New(pool, Config{})
@@ -287,11 +289,11 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 }
 
 // emptyTableRows scripts the QueryRow answers for a schema whose only
-// tenant table is empty: the login checks, its five catalog answers, and
+// tenant table is empty: the role checks, its six catalog answers, and
 // no probes.
 func emptyTableRows() []rowResult {
-	rows := healthyAllRows()[:8]
-	rows[7] = rowResult{values: []any{int64(0)}}
+	rows := healthyAllRows()[:12]
+	rows[11] = rowResult{values: []any{int64(0)}}
 	return rows
 }
 
@@ -471,18 +473,53 @@ func TestVerifyAllPropagatesViewWalkFailures(t *testing.T) {
 	}
 }
 
+// TestVerifyAllChecksSharedTablesAndViewsForPrivileges: a shared table and
+// a view get none of the tenant checks, but the roles must hold nothing on
+// them either. No table check reaches them, so what the roles hold is read
+// from the enumeration itself.
+func TestVerifyAllChecksSharedTablesAndViewsForPrivileges(t *testing.T) {
+	fake := &fakeTx{rows: emptyTableRows(), queries: []queryResult{
+		{rows: [][]any{{"public"}}},
+		{rows: [][]any{
+			relationHeld(1, "public", "tenants", "r", "postgres", roleHolds{tenant: holds{truncate: true}}, true),
+			relationHeld(2, "public", "widget_names", "v", "tenant_admin", roleHolds{central: holds{owns: true}}, false),
+			tableRow(3, "public", "widgets", "r"),
+		}},
+	}}
+	db := New(&fakePool{tx: fake}, Config{})
+
+	err := db.VerifyAll(t.Context(), VerifyOptions{Shared: []string{"tenants"}})
+	for _, want := range []string{
+		`role "tenant_app" can TRUNCATE public.tenants, which no row-level security policy filters: one statement empties it of every tenant's rows (REVOKE TRUNCATE ON public.tenants FROM tenant_app)`,
+		`role "tenant_admin" owns public.widget_names, and an owner can switch its protection off (ALTER TABLE public.widget_names OWNER TO a role that runs no request code)`,
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("VerifyAll must report %q, got %v", want, err)
+		}
+	}
+	// The tenant table is in order and holds nothing: it is not reported.
+	if strings.Contains(err.Error(), "public.widgets") {
+		t.Fatalf("VerifyAll reported the tenant table: %v", err)
+	}
+	requireSpent(t, fake)
+	// The enumeration is the only catalog read that reaches them.
+	if got := len(fake.queryCalls); got != 2 {
+		t.Fatalf("VerifyAll made %d catalog queries, want 2", got)
+	}
+}
+
 // TestVerifyChecksPartitions: Verify on a partitioned table walks its
 // partitions and requires both flags on each, with the ALTER TABLE that
 // sets the one missing. The walk is given the table as it was named.
 func TestVerifyChecksPartitions(t *testing.T) {
-	// The login checks, the parent's lookup with both flags set, then
-	// its four remaining answers on an empty table.
-	rows := append(healthyAllRows()[:3:3], rowResult{values: []any{"p", true, true}})
-	rows = append(rows, healthyAllRows()[4:8]...)
-	rows[7] = rowResult{values: []any{int64(0)}}
+	// The role checks, the parent's lookup with both flags set, then
+	// its five remaining answers on an empty table.
+	rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p")})
+	rows = append(rows, healthyAllRows()[7:12]...)
+	rows[11] = rowResult{values: []any{int64(0)}}
 	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{
-		{"public.events_a", false, true},
-		{"public.events_b", true, false},
+		append([]any{"public.events_a", false, true}, heldColumns("postgres", roleHolds{})...),
+		append([]any{"public.events_b", true, false}, heldColumns("postgres", roleHolds{})...),
 	}}}}
 	db := New(&fakePool{tx: fake}, Config{})
 
@@ -498,8 +535,8 @@ func TestVerifyChecksPartitions(t *testing.T) {
 	if len(fake.rows) != 0 || len(fake.queries) != 0 {
 		t.Fatalf("Verify left answers unused: %d rows, %d queries", len(fake.rows), len(fake.queries))
 	}
-	if calls := fake.queryCalls; len(calls) != 1 || !reflect.DeepEqual(calls[0].args, []any{"events"}) {
-		t.Fatalf("the partition walk asked for %v, want the table as it was named", calls)
+	if calls := fake.queryCalls; len(calls) != 1 || !reflect.DeepEqual(calls[0].args, []any{"events", DefaultTenantRole, DefaultCentralRole}) {
+		t.Fatalf("the partition walk asked for %v, want the table as it was named, then the two configured roles", calls)
 	}
 }
 
@@ -517,11 +554,11 @@ func TestVerifyPropagatesPartitionWalkFailures(t *testing.T) {
 		{"rows", func(q *queryResult) { q.rowsErr = errBoom }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The login checks and the lookup, then the four answers a run
-			// that wrongly carried on would consume.
-			rows := append(healthyAllRows()[:3:3], rowResult{values: []any{"p", true, true}})
-			rows = append(rows, healthyAllRows()[4:8]...)
-			walk := queryResult{rows: [][]any{{"public.events_a", true, true}}}
+			// The role checks and the lookup, then the five answers a
+			// run that wrongly carried on would consume.
+			rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p")})
+			rows = append(rows, healthyAllRows()[7:12]...)
+			walk := queryResult{rows: [][]any{partitionHeld("public.events_a", "postgres", roleHolds{})}}
 			tc.breaks(&walk)
 			fake := &fakeTx{rows: rows, queries: []queryResult{walk}}
 			db := New(&fakePool{tx: fake}, Config{})
@@ -531,8 +568,8 @@ func TestVerifyPropagatesPartitionWalkFailures(t *testing.T) {
 				t.Fatalf("Verify returned %v, want the cause wrapped", err)
 			}
 			// Nothing after the walk ran: the policies were not read.
-			if got := len(fake.rows); got != 4 {
-				t.Fatalf("%d answers left after the walk failed, want 4: Verify kept checking", got)
+			if got := len(fake.rows); got != 5 {
+				t.Fatalf("%d answers left after the walk failed, want 5: Verify kept checking", got)
 			}
 		})
 	}

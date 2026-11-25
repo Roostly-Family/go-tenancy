@@ -28,8 +28,18 @@ const defaultSchema = "public"
 // exists, that row-level security is enabled and forced — on a partitioned
 // table, on every partition of it as well, since the flags on the table do
 // not reach them — that the tenant and central roles each have at least one
-// policy, and that no policy applies to PUBLIC. It also checks that the login role is neither a
-// superuser nor BYPASSRLS and is a member of both configured roles.
+// policy, that no policy applies to PUBLIC, and that a restrictive policy
+// applies to the login role: without one, a query that skips the role
+// switch matches the permissive policies through membership and reads every
+// row. It also checks that the login role is neither a superuser nor
+// BYPASSRLS and is a member of both configured roles; that neither
+// configured role is a superuser or BYPASSRLS, since a transaction runs as
+// the role it switches into; that the tenant role does not hold the central
+// role's privileges, which would carry the central policies into every
+// tenant transaction; and that the login role and both configured roles
+// neither hold TRUNCATE on the table — no policy filters it — nor own it or
+// hold the privileges of its owner, which can switch its protection off.
+// On a partitioned table the last two are required of every partition too.
 // Finally, for tables that contain rows it proves the wiring end to end:
 // under the tenant role with an existing tenant's identifier set, the
 // visible row count must equal the central count, and with an unknown
@@ -130,6 +140,13 @@ type VerifyOptions struct {
 // hold no SELECT on any materialized view in Schemas, whatever it is
 // built on. The finding names the REVOKE.
 //
+// The roles are checked as Verify checks them. Beyond that, every
+// relation in Schemas must leave the login role and both configured roles
+// with nothing its policies do not allow: none may hold TRUNCATE on it,
+// own it, or hold the privileges of its owner. That reaches the shared
+// tables, the partitions — a partition can be named, so it counts on its
+// own — the views and the materialized views.
+//
 // Like Verify, VerifyAll assumes the reference schema's tenant_id column
 // and only reads. It does not examine foreign tables, or anything outside
 // Schemas.
@@ -155,11 +172,20 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 }
 
 // verifier carries one verification's state: the central transaction the
-// catalog checks read through, the configured roles, and what has been
-// found so far.
+// catalog checks read through, the configured roles, the role the
+// connection logged in as, and what has been found so far.
 type verifier struct {
 	tx  pgx.Tx
 	cfg Config
+
+	// login is the role the connection logged in as. Switching roles
+	// leaves it unchanged.
+	login roleName
+
+	// roles maps each of the three roles' names to what the catalog says
+	// of it: the name as SQL needs it, and whether it stands above every
+	// policy.
+	roles map[string]roleInfo
 
 	problems []error
 	// held are the tenant tables that hold rows. The probes that prove
@@ -179,15 +205,19 @@ func (db *DB) report(ctx context.Context, v *verifier) error {
 }
 
 // checkLogin verifies the connection's login role: neither superuser nor
-// BYPASSRLS, and a member of both configured roles.
+// BYPASSRLS, and a member of both configured roles. It then verifies the
+// configured roles themselves: neither superuser nor BYPASSRLS, and the
+// tenant role without the privileges of the central one.
 func (v *verifier) checkLogin(ctx context.Context) error {
 	// Catalog checks read session_user, which SET ROLE cannot change:
 	// is_superuser would report the switched-into role instead.
-	var sessionUser string
+	var sessionUser, quoted string
 	var super, bypass bool
-	if err := v.tx.QueryRow(ctx, `SELECT session_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = session_user`).Scan(&sessionUser, &super, &bypass); err != nil {
+	if err := v.tx.QueryRow(ctx, `SELECT session_user, rolsuper, rolbypassrls, quote_ident(session_user) FROM pg_roles WHERE rolname = session_user`).Scan(&sessionUser, &super, &bypass, &quoted); err != nil {
 		return fmt.Errorf("tenancy: verify: %w", err)
 	}
+	v.login = roleName{name: sessionUser, quoted: quoted}
+	v.roles = map[string]roleInfo{sessionUser: {quoted: quoted, above: super || bypass}}
 	if super {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is a superuser, which bypasses every row-level security policy; connect as a non-superuser role", sessionUser))
 	}
@@ -204,7 +234,150 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is not granted to %q; SET ROLE will fail at runtime", role, sessionUser))
 		}
 	}
+
+	// A transaction runs as the role it switches into, and the server
+	// then decides what a policy lets through as that role. An attribute
+	// on it is worth what it would be on the login role: every row.
+	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+		var super, bypass bool
+		var quoted string
+		if err := v.tx.QueryRow(ctx, `SELECT rolsuper, rolbypassrls, quote_ident(rolname) FROM pg_roles WHERE rolname = $1`, role).Scan(&super, &bypass, &quoted); err != nil {
+			return fmt.Errorf("tenancy: verify: %w", err)
+		}
+		v.roles[role] = roleInfo{quoted: quoted, above: super || bypass}
+		if super {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is a superuser, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOSUPERUSER)", role, quoted))
+		}
+		if bypass {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOBYPASSRLS)", role, quoted))
+		}
+	}
+
+	// A policy applies to a role that holds the privileges of the role it
+	// was written for. A tenant role with the central role's privileges
+	// gets the central policy inside every tenant transaction, and reads
+	// every row. USAGE is what the server asks when it applies a policy;
+	// a membership granted without INHERIT gives none.
+	var reaches bool
+	if err := v.tx.QueryRow(ctx, `SELECT pg_has_role($1::name, $2::name, 'USAGE')`, v.cfg.TenantRole, v.cfg.CentralRole).Scan(&reaches); err != nil {
+		return fmt.Errorf("tenancy: verify: %w", err)
+	}
+	if reaches {
+		v.problems = append(v.problems, v.centralReachesTenant())
+	}
 	return nil
+}
+
+// centralReachesTenant is the finding for a tenant role that holds the
+// central role's privileges, with what ends it.
+func (v *verifier) centralReachesTenant() error {
+	// One role for both leaves nothing to revoke — and nothing between a
+	// tenant transaction and the central policies.
+	if v.cfg.TenantRole == v.cfg.CentralRole {
+		return fmt.Errorf("tenancy: verify: the tenant role and the central role are both %q, so the central policies apply inside every tenant transaction and a tenant reads every row (configure a distinct role for each)", v.cfg.TenantRole)
+	}
+	return fmt.Errorf("tenancy: verify: the central role %q reaches the tenant role %q, so the central policies apply inside every tenant transaction and a tenant reads every row (REVOKE %s FROM %s)",
+		v.cfg.CentralRole, v.cfg.TenantRole, v.roles[v.cfg.CentralRole].quoted, v.roles[v.cfg.TenantRole].quoted)
+}
+
+// roleName is a role as the catalog names it, and the same name as SQL
+// needs it.
+type roleName struct {
+	name   string
+	quoted string
+}
+
+// roleInfo is what the catalog says of a role: its name as SQL needs it —
+// the server writes it, so keywords are quoted — and whether it stands
+// above every policy, as a superuser or with BYPASSRLS.
+type roleInfo struct {
+	quoted string
+	above  bool
+}
+
+// holds is what a relation gives a role beyond what its policies allow.
+type holds struct {
+	truncate bool // the role can TRUNCATE the relation
+	owns     bool // the role holds the privileges of its owner
+}
+
+// roleHolds is holds for each role the application acts as: the two the
+// transactions switch into, and the one they start from.
+type roleHolds struct {
+	tenant, central, login holds
+}
+
+// roleColumns is what the three roles hold on a relation aliased c: the
+// owner as the catalog names it and as SQL needs it, then for the tenant
+// role ($2), the central role ($3) and the login role, whether each can
+// TRUNCATE it and whether each holds the privileges of its owner. It is
+// the tail of the three reads that reach a relation, so they cannot drift
+// apart.
+const roleColumns = `pg_get_userbyid(c.relowner), quote_ident(pg_get_userbyid(c.relowner)),
+		       has_table_privilege($2::name, c.oid, 'TRUNCATE'), pg_has_role($2::name, c.relowner, 'USAGE'),
+		       has_table_privilege($3::name, c.oid, 'TRUNCATE'), pg_has_role($3::name, c.relowner, 'USAGE'),
+		       has_table_privilege(session_user, c.oid, 'TRUNCATE'), pg_has_role(session_user, c.relowner, 'USAGE')`
+
+// scanner is what pgx.Row and pgx.Rows have in common.
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+// scanRoleColumns reads the columns roleColumns adds, after leading.
+func scanRoleColumns(row scanner, leading []any, owner *roleName, h *roleHolds) error {
+	return row.Scan(append(leading, &owner.name, &owner.quoted,
+		&h.tenant.truncate, &h.tenant.owns,
+		&h.central.truncate, &h.central.owns,
+		&h.login.truncate, &h.login.owns)...)
+}
+
+// checkPrivileges requires that no role the application acts as can empty
+// relation or switch off its protection.
+//
+// TRUNCATE is not subject to row-level security: with it, one statement
+// inside a tenant transaction removes every tenant's rows, and the
+// restrictive policy that denies the bare login does not reach it either.
+// The privileges of the owner let a role do what only an owner may —
+// DISABLE and NO FORCE ROW LEVEL SECURITY, DROP POLICY — inside the same
+// transaction that then reads every row, FORCE notwithstanding.
+//
+// Both are read the way the server decides them. has_table_privilege
+// counts what a role inherits, and pg_has_role(role, owner, 'USAGE') is
+// the ownership check itself, which asks has_privs_of_role: a role that is
+// a member of the owner with INHERIT is an owner for that, and a member
+// without it is not. A role that is the owner itself is told so, since
+// there is no membership to revoke.
+func (v *verifier) checkPrivileges(relation string, owner roleName, h roleHolds) {
+	seen := make(map[string]bool, 3)
+	for _, role := range []struct {
+		name  string
+		holds holds
+	}{
+		{v.cfg.TenantRole, h.tenant},
+		{v.cfg.CentralRole, h.central},
+		{v.login.name, h.login},
+	} {
+		// A name two of them share is reported once, and a role already
+		// reported as standing above the policies holds everything on
+		// every relation by definition: said again here, it would only
+		// suggest a revoke that does not exist.
+		if seen[role.name] || v.roles[role.name].above {
+			continue
+		}
+		seen[role.name] = true
+		quoted := v.roles[role.name].quoted
+
+		if role.holds.truncate {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q can TRUNCATE %s, which no row-level security policy filters: one statement empties it of every tenant's rows (REVOKE TRUNCATE ON %s FROM %s)", role.name, relation, relation, quoted))
+		}
+		switch {
+		case !role.holds.owns:
+		case role.name == owner.name:
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q owns %s, and an owner can switch its protection off (ALTER TABLE %s OWNER TO a role that runs no request code)", role.name, relation, relation))
+		default:
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q holds the privileges of the owner of %s, %q, and an owner can switch its protection off (REVOKE %s FROM %s)", role.name, relation, owner.name, owner.quoted, quoted))
+		}
+	}
 }
 
 // tableRef is one table as the checks address it. The fields are
@@ -243,9 +416,13 @@ func parseTable(table string) tableRef {
 func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	var kind string
 	var rls, forced bool
-	err := v.tx.QueryRow(ctx,
-		`SELECT relkind, relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = to_regclass($1)`,
-		t.lookup).Scan(&kind, &rls, &forced)
+	var owner roleName
+	var held roleHolds
+	err := scanRoleColumns(v.tx.QueryRow(ctx, `
+		SELECT c.relkind, c.relrowsecurity, c.relforcerowsecurity, `+roleColumns+`
+		FROM pg_class c WHERE c.oid = to_regclass($1)`,
+		t.lookup, v.cfg.TenantRole, v.cfg.CentralRole),
+		[]any{&kind, &rls, &forced}, &owner, &held)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q does not exist", t.name))
@@ -258,6 +435,7 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: %q is not a table", t.name))
 		return 0, nil
 	}
+	v.checkPrivileges(t.name, owner, held)
 	if !rls {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", t.name, t.name))
 	}
@@ -300,6 +478,33 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has a policy bound TO PUBLIC, which applies to every role and defeats tenant isolation", t.name))
 	}
 
+	// The deny for the bare login. With the default INHERIT the login
+	// matches the permissive policies through its memberships, so the
+	// restrictive policy written for it is all that leaves a query which
+	// skips the role switch nothing; dropped, the table fails open. A
+	// policy applies to a role through membership, so one written for a
+	// role the login inherits, or for PUBLIC, is read the way the server
+	// applies it.
+	var restrictive int
+	q = `SELECT count(*) FROM pg_policies p
+		WHERE p.tablename = $1 AND p.permissive = 'RESTRICTIVE'
+		  AND EXISTS (SELECT 1 FROM unnest(p.roles) AS policy_role(name)
+		              WHERE policy_role.name = 'public' OR pg_has_role(session_user, policy_role.name, 'USAGE'))`
+	args = []any{t.plain}
+	if t.schema != "" {
+		q = `SELECT count(*) FROM pg_policies p
+			WHERE p.schemaname = $2 AND p.tablename = $1 AND p.permissive = 'RESTRICTIVE'
+			  AND EXISTS (SELECT 1 FROM unnest(p.roles) AS policy_role(name)
+			              WHERE policy_role.name = 'public' OR pg_has_role(session_user, policy_role.name, 'USAGE'))`
+		args = append(args, t.schema)
+	}
+	if err := v.tx.QueryRow(ctx, q, args...).Scan(&restrictive); err != nil {
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
+	if restrictive == 0 {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has no restrictive policy for the login role %q: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON %s AS RESTRICTIVE TO %s USING (false))", t.name, v.login.name, t.name, v.login.quoted))
+	}
+
 	var total int64
 	if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&total); err != nil {
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
@@ -317,11 +522,15 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 //
 // The partitions are not checked as tables of their own. What a tenant
 // reads through the table is the table's business; the flags are what
-// keep a partition from answering a query that names it.
+// keep a partition from answering a query that names it. Being nameable
+// is also why each partition is asked, on its own, what the roles hold on
+// it: a grant on one partition lets it be truncated by name.
 func (v *verifier) checkPartitions(ctx context.Context, t tableRef) error {
 	type partition struct {
 		name        string
 		rls, forced bool
+		owner       roleName
+		held        roleHolds
 	}
 	// pg_inherits lists each partition under its table, a partition that
 	// is partitioned again included, so a recursive walk reaches every
@@ -334,20 +543,22 @@ func (v *verifier) checkPartitions(ctx context.Context, t tableRef) error {
 		)
 		SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname),
 		       c.relrowsecurity,
-		       c.relforcerowsecurity
+		       c.relforcerowsecurity,
+		       `+roleColumns+`
 		FROM parts
 		JOIN pg_class c ON c.oid = parts.inhrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		ORDER BY 1`,
 		func(rows pgx.Rows) (partition, error) {
 			var p partition
-			err := rows.Scan(&p.name, &p.rls, &p.forced)
+			err := scanRoleColumns(rows, []any{&p.name, &p.rls, &p.forced}, &p.owner, &p.held)
 			return p, err
-		}, t.lookup)
+		}, t.lookup, v.cfg.TenantRole, v.cfg.CentralRole)
 	if err != nil {
 		return err
 	}
 	for _, p := range partitions {
+		v.checkPrivileges(p.name, p.owner, p.held)
 		if !p.rls {
 			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on partition %q of table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", p.name, t.name, p.name))
 		}
@@ -425,7 +636,9 @@ type relation struct {
 	partition bool   // attached to a partitioned table
 	parent    uint32 // that table's oid; 0 when this is not a partition
 	options   []string
-	readable  bool // the tenant role holds SELECT on it, if only a column's
+	readable  bool     // the tenant role holds SELECT on it, if only a column's
+	owner     roleName // the role that owns it
+	held      roleHolds
 }
 
 // isTable reports whether the relation is a table: plain or partitioned,
@@ -465,6 +678,9 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 	tenant := make(map[uint32]bool)
 	for _, r := range rels {
 		if !r.isTable() {
+			// A view or a materialized view is judged by the view
+			// rules, but the roles must hold nothing on it.
+			v.checkPrivileges(r.qualified, r.owner, r.held)
 			continue
 		}
 		root := rootOf(r, byOID)
@@ -472,6 +688,9 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 		// table's partitions belong to that table rather than standing
 		// as tables of their own.
 		if exempt[root.oid] {
+			// A shared table is exempt from the tenant checks only:
+			// the roles must still hold nothing on it.
+			v.checkPrivileges(r.qualified, r.owner, r.held)
 			continue
 		}
 		tenant[r.oid] = true
@@ -638,8 +857,8 @@ func (v *verifier) existingSchemas(ctx context.Context, names []string) ([]strin
 }
 
 // relations lists the tables, views and materialized views in schemas, by
-// name, each with the table a partition belongs to, its options, and
-// whether the tenant role can read it.
+// name, each with the table a partition belongs to, its options, whether
+// the tenant role can read it, and what the roles hold on it.
 func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation, error) {
 	return queryAll(ctx, v.tx, `
 		SELECT c.oid,
@@ -650,16 +869,19 @@ func (v *verifier) relations(ctx context.Context, schemas []string) ([]relation,
 		       c.relispartition,
 		       COALESCE((SELECT i.inhparent FROM pg_inherits i WHERE i.inhrelid = c.oid), 0),
 		       COALESCE(c.reloptions, '{}'),
-		       has_any_column_privilege($2, c.oid, 'SELECT')
+		       has_any_column_privilege($2, c.oid, 'SELECT'),
+		       `+roleColumns+`
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'v', 'm')
 		ORDER BY n.nspname, c.relname`,
 		func(rows pgx.Rows) (relation, error) {
 			var r relation
-			err := rows.Scan(&r.oid, &r.qualified, &r.schema, &r.name, &r.kind, &r.partition, &r.parent, &r.options, &r.readable)
+			err := scanRoleColumns(rows,
+				[]any{&r.oid, &r.qualified, &r.schema, &r.name, &r.kind, &r.partition, &r.parent, &r.options, &r.readable},
+				&r.owner, &r.held)
 			return r, err
-		}, schemas, v.cfg.TenantRole)
+		}, schemas, v.cfg.TenantRole, v.cfg.CentralRole)
 }
 
 // rootOf returns the table a relation belongs to: itself when it is not

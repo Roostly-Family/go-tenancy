@@ -1,0 +1,721 @@
+package tenancy_test
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Roostly-Family/go-tenancy"
+)
+
+// These tests seed what Verify could not see in the roles themselves: a
+// switched-to role that stands above the policies or carries the central
+// ones, a role that can empty a relation or owns it, and a tenant table
+// without the deny for the bare login. Each one confirms the exposure
+// first, then the finding, then that the fix clears it.
+
+// scratchRoles is a tenant role, a central role and a login that is a
+// member of both, apart from the reference ones. Roles are cluster-global
+// and every test on the server shares tenant_app, tenant_admin and
+// app_user, so a test that changes what a role is — its attributes, its
+// memberships — works on its own.
+type scratchRoles struct {
+	tenant, central, login string
+	pool                   *pgxpool.Pool // connected as the login
+	cfg                    tenancy.Config
+}
+
+// newScratchRoles creates the roles prefix_app, prefix_admin and
+// prefix_login, the last a member of both, and returns them with a pool
+// connected as the login. Create them before anything that will give them
+// something to own: they are dropped when the test ends, after everything
+// created later, and a role that still owns a table cannot be.
+func newScratchRoles(t *testing.T, prefix string) scratchRoles {
+	t.Helper()
+	r := scratchRoles{
+		tenant:  prefix + "_app",
+		central: prefix + "_admin",
+		login:   prefix + "_login",
+	}
+	r.cfg = tenancy.Config{TenantRole: r.tenant, CentralRole: r.central}
+	drop := []string{
+		`DROP ROLE IF EXISTS ` + r.q(r.login),
+		`DROP ROLE IF EXISTS ` + r.q(r.tenant),
+		`DROP ROLE IF EXISTS ` + r.q(r.central),
+	}
+	create := []string{
+		`CREATE ROLE ` + r.q(r.tenant) + ` NOLOGIN`,
+		`CREATE ROLE ` + r.q(r.central) + ` NOLOGIN`,
+		`CREATE ROLE ` + r.q(r.login) + ` LOGIN PASSWORD '` + r.login + `'`,
+		`GRANT ` + r.q(r.tenant) + `, ` + r.q(r.central) + ` TO ` + r.q(r.login),
+	}
+	// The drop runs first too, so a run that died before its cleanup
+	// leaves nothing for this one to trip over.
+	execSchema(t, drop, append(append([]string{}, drop...), create...))
+	pool, err := pgxpool.New(t.Context(), withCredentials(superDSN, r.login, r.login))
+	if err != nil {
+		t.Fatalf("connect pool as %s: %v", r.login, err)
+	}
+	t.Cleanup(pool.Close)
+	r.pool = pool
+	return r
+}
+
+// q quotes a role's name where SQL needs it.
+func (scratchRoles) q(name string) string { return pgx.Identifier{name}.Sanitize() }
+
+// grants gives these roles what the README gives the reference ones on a
+// tenant table: the schema's use, and the table.
+func (r scratchRoles) grants(schema, table string) []string {
+	q := pgx.Identifier{schema, table}.Sanitize()
+	return []string{
+		`GRANT USAGE ON SCHEMA ` + pgx.Identifier{schema}.Sanitize() + ` TO ` + r.q(r.tenant) + `, ` + r.q(r.central),
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ` + q + ` TO ` + r.q(r.tenant),
+		`GRANT SELECT ON ` + q + ` TO ` + r.q(r.central),
+	}
+}
+
+// tableDDL protects a tenant table for these roles the way the README
+// protects one for the reference roles: the grants, ENABLE, FORCE, a policy
+// per role, and the restrictive deny for the login.
+func (r scratchRoles) tableDDL(schema, table string) []string {
+	q := pgx.Identifier{schema, table}.Sanitize()
+	isolation := `tenant_id = NULLIF(current_setting('app.tenant_id', true), '')`
+	return append(r.grants(schema, table),
+		`ALTER TABLE `+q+` ENABLE ROW LEVEL SECURITY`,
+		`ALTER TABLE `+q+` FORCE ROW LEVEL SECURITY`,
+		`CREATE POLICY tenant_isolation ON `+q+` TO `+r.q(r.tenant)+
+			` USING (`+isolation+`) WITH CHECK (`+isolation+`)`,
+		`CREATE POLICY central_access ON `+q+` TO `+r.q(r.central)+` USING (true)`,
+		`CREATE POLICY bare_login_deny ON `+q+` AS RESTRICTIVE TO `+r.q(r.login)+` USING (false)`,
+	)
+}
+
+// scratchTenantTable makes a schema holding a tenant table for a fresh set
+// of scratch roles, with one row for each of two tenants. It returns the
+// roles, the tenancy.DB logged in as their login, and the table's name.
+func scratchTenantTable(t *testing.T, schema string) (scratchRoles, *tenancy.DB, string) {
+	t.Helper()
+	roles := newScratchRoles(t, schema)
+	newSchema(t, schema)
+	table := schema + ".widgets"
+	createScratchTable(t, roles, schema, "widgets")
+
+	d := tenancy.New(roles.pool, roles.cfg)
+	for _, prefix := range []string{"a", "b"} {
+		insertThrough(t, d, table, uniqueTenant(t, prefix), prefix+"1")
+	}
+	return roles, d, table
+}
+
+// createScratchTable makes a tenant table with the reference columns and
+// protects it for a set of scratch roles.
+func createScratchTable(t *testing.T, r scratchRoles, schema, table string) {
+	t.Helper()
+	execSchema(t, nil, append([]string{
+		`CREATE TABLE ` + pgx.Identifier{schema, table}.Sanitize() + ` (
+			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			tenant_id text NOT NULL,
+			name text NOT NULL
+		)`,
+	}, r.tableDDL(schema, table)...))
+}
+
+// insertThrough is insertRow for any DB: the insert runs as the tenant
+// itself and passes the table's policies, or fails loudly.
+func insertThrough(t *testing.T, d *tenancy.DB, table string, tenant tenancy.TenantID, name string) {
+	t.Helper()
+	if err := d.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+		_, err := tx.Exec(t.Context(), `INSERT INTO `+table+` (tenant_id, name) VALUES ($1, $2)`, string(tenant), name)
+		return err
+	}); err != nil {
+		t.Fatalf("insert into %s as tenant %q: %v", table, tenant, err)
+	}
+}
+
+// countAs is tenantSees for any DB: the rows in table as the tenant role,
+// scoped to tenant. The error is the caller's to assert on.
+func countAs(t *testing.T, d *tenancy.DB, tenant tenancy.TenantID, table string) (int64, error) {
+	t.Helper()
+	var n int64
+	err := d.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+		return tx.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&n)
+	})
+	return n, err
+}
+
+// bareSees counts the rows in table on a connection that switched into no
+// role: what code that bypasses the package gets.
+func bareSees(t *testing.T, pool *pgxpool.Pool, table string) int64 {
+	t.Helper()
+	var n int64
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		t.Fatalf("the bare login reading %s: %v", table, err)
+	}
+	return n
+}
+
+// superCount counts the rows in table as the superuser: what it holds,
+// whoever is allowed to see them.
+func superCount(t *testing.T, table string) int64 {
+	t.Helper()
+	var n int64
+	if err := superPool.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		t.Fatalf("the superuser counting %s: %v", table, err)
+	}
+	return n
+}
+
+// truncateAs runs TRUNCATE on table inside one tenant transaction through
+// d. A nil error means the statement went through.
+func truncateAs(t *testing.T, d *tenancy.DB, tenant tenancy.TenantID, table string) error {
+	t.Helper()
+	return d.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+		_, err := tx.Exec(t.Context(), `TRUNCATE `+table)
+		return err
+	})
+}
+
+// ownerOf returns the role that owns relation.
+func ownerOf(t *testing.T, relation string) string {
+	t.Helper()
+	var owner string
+	if err := superPool.QueryRow(t.Context(),
+		`SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = to_regclass($1)`, relation).Scan(&owner); err != nil {
+		t.Fatalf("reading the owner of %s: %v", relation, err)
+	}
+	return owner
+}
+
+// ownerIs transfers relation to role.
+func ownerIs(relation, role string) string {
+	return `ALTER TABLE ` + relation + ` OWNER TO ` + pgx.Identifier{role}.Sanitize()
+}
+
+// errRollback ends a transaction without committing what it changed.
+var errRollback = errors.New("rolled back on purpose")
+
+// rowsAfter runs statement inside one tenant transaction through d, then
+// counts the table's rows, and rolls everything back. The error is the
+// statement's: nil means the role was allowed to run it.
+func rowsAfter(t *testing.T, d *tenancy.DB, tenant tenancy.TenantID, table, statement string) (int64, error) {
+	t.Helper()
+	var n int64
+	err := d.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+		if _, err := tx.Exec(t.Context(), statement); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+			return err
+		}
+		return errRollback
+	})
+	if errors.Is(err, errRollback) {
+		return n, nil
+	}
+	return 0, err
+}
+
+// bareRowsAfter is rowsAfter for a connection that switches into no role.
+func bareRowsAfter(t *testing.T, pool *pgxpool.Pool, table, statement string) (int64, error) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("the bare login beginning a transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // nothing it changed is kept
+	if _, err := tx.Exec(ctx, statement); err != nil {
+		return 0, err
+	}
+	var n int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// TestVerifyRejectsARoleThatInheritsTheCentralOne: a policy applies to a
+// role through membership, so a tenant role that is a member of the
+// central one gets the central policy inside every tenant transaction.
+// Verify read only the login role's memberships, and passed.
+func TestVerifyRejectsARoleThatInheritsTheCentralOne(t *testing.T) {
+	requireDB(t)
+	roles, d, table := scratchTenantTable(t, "verify_inherit")
+	schema := strings.SplitN(table, ".", 2)[0]
+	// An empty table gives the end-to-end probes nothing to measure.
+	createScratchTable(t, roles, schema, "empty")
+	empty := schema + ".empty"
+	opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+	a := uniqueTenant(t, "a")
+
+	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows (err %v), want 1", got, err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll before the fault: %v", err)
+	}
+
+	// The fault: the tenant role inherits the central one, and with it
+	// the central policy.
+	execSchema(t, []string{`REVOKE ` + roles.q(roles.central) + ` FROM ` + roles.q(roles.tenant)},
+		[]string{`GRANT ` + roles.q(roles.central) + ` TO ` + roles.q(roles.tenant)})
+	if got, err := countAs(t, d, a, table); err != nil || got != 2 {
+		t.Fatalf("tenant a sees %d rows (err %v), want 2: the exposure this test is about", got, err)
+	}
+	const fix = `(REVOKE verify_inherit_admin FROM verify_inherit_app)`
+	if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+		t.Fatalf("VerifyAll must report the membership with its fix, got %v", err)
+	}
+	if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+		t.Fatalf("Verify must report the membership with its fix, got %v", err)
+	}
+	// On the empty table the probes have nothing to measure, so this
+	// finding is the only report: before the check, Verify passed here.
+	if err := d.Verify(t.Context(), empty); err == nil || !strings.Contains(err.Error(), fix) {
+		t.Fatalf("Verify must report the membership on an empty table, got %v", err)
+	}
+
+	// The fix clears it.
+	execSchema(t, nil, []string{`REVOKE ` + roles.q(roles.central) + ` FROM ` + roles.q(roles.tenant)})
+	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows after the fix (err %v), want 1", got, err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll after the fix: %v", err)
+	}
+
+	// A membership granted without INHERIT gives the tenant role none of
+	// the central role's privileges, so the central policy does not
+	// apply. That is a decision, pinned: only what a role can use without
+	// SET ROLE is read as reaching it.
+	execSchema(t, []string{`REVOKE ` + roles.q(roles.central) + ` FROM ` + roles.q(roles.tenant)},
+		[]string{`GRANT ` + roles.q(roles.central) + ` TO ` + roles.q(roles.tenant) + ` WITH INHERIT FALSE, SET TRUE`})
+	if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+		t.Fatalf("tenant a sees %d rows through a membership without INHERIT (err %v), want 1", got, err)
+	}
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll on a membership without INHERIT: %v", err)
+	}
+}
+
+// TestVerifyRejectsATruncateGrant: TRUNCATE is not subject to row-level
+// security. With the privilege, one statement inside a tenant transaction
+// empties the table of every tenant's rows, and the restrictive policy
+// that denies the bare login does not reach it either. A grant on one
+// partition alone is enough for that partition, and a shared table is
+// still a table the roles must not empty.
+func TestVerifyRejectsATruncateGrant(t *testing.T) {
+	requireDB(t)
+
+	t.Run("granted to the tenant role", func(t *testing.T) {
+		roles, d, table := scratchTenantTable(t, "verify_truncate_tenant")
+		schema := strings.SplitN(table, ".", 2)[0]
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+		a := uniqueTenant(t, "a")
+		const fix = `(REVOKE TRUNCATE ON verify_truncate_tenant.widgets FROM verify_truncate_tenant_app)`
+
+		if err := truncateAs(t, d, a, table); err == nil {
+			t.Fatal("the tenant role truncated the table without the grant")
+		}
+		execSchema(t, nil, []string{`GRANT TRUNCATE ON ` + table + ` TO ` + roles.q(roles.tenant)})
+		if err := truncateAs(t, d, a, table); err != nil {
+			t.Fatalf("the tenant role could not truncate with the grant: %v", err)
+		}
+		if got := superCount(t, table); got != 0 {
+			t.Fatalf("the table holds %d rows after the tenant role truncated it, want 0", got)
+		}
+		if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the grant with its fix, got %v", err)
+		}
+		if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("Verify must report the grant with its fix, got %v", err)
+		}
+
+		// The fix clears it.
+		execSchema(t, nil, []string{`REVOKE TRUNCATE ON ` + table + ` FROM ` + roles.q(roles.tenant)})
+		for _, prefix := range []string{"a", "b"} {
+			insertThrough(t, d, table, uniqueTenant(t, prefix), prefix+"1")
+		}
+		if err := truncateAs(t, d, a, table); err == nil {
+			t.Fatal("the tenant role truncated the table after the REVOKE")
+		}
+		if err := d.VerifyAll(t.Context(), opts); err != nil {
+			t.Fatalf("VerifyAll after the fix: %v", err)
+		}
+	})
+
+	t.Run("granted to the central role", func(t *testing.T) {
+		roles, d, table := scratchTenantTable(t, "verify_truncate_central")
+		schema := strings.SplitN(table, ".", 2)[0]
+		execSchema(t, nil, []string{`GRANT TRUNCATE ON ` + table + ` TO ` + roles.q(roles.central)})
+		const fix = `(REVOKE TRUNCATE ON verify_truncate_central.widgets FROM verify_truncate_central_admin)`
+		if err := d.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}}); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the central role's grant with its fix, got %v", err)
+		}
+	})
+
+	t.Run("granted to the login role", func(t *testing.T) {
+		// The bare login gets no protection from the deny: it is a
+		// policy, and TRUNCATE does not consult one.
+		roles, d, table := scratchTenantTable(t, "verify_truncate_login")
+		schema := strings.SplitN(table, ".", 2)[0]
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+		const fix = `(REVOKE TRUNCATE ON verify_truncate_login.widgets FROM verify_truncate_login_login)`
+
+		if bareSees(t, roles.pool, table) != 0 {
+			t.Fatal("the bare login sees rows through the deny")
+		}
+		execSchema(t, nil, []string{`GRANT TRUNCATE ON ` + table + ` TO ` + roles.q(roles.login)})
+		if _, err := roles.pool.Exec(t.Context(), `TRUNCATE `+table); err != nil {
+			t.Fatalf("the bare login could not truncate with the grant: %v", err)
+		}
+		if got := superCount(t, table); got != 0 {
+			t.Fatalf("the table holds %d rows after the bare login truncated it, want 0", got)
+		}
+		if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the login role's grant with its fix, got %v", err)
+		}
+	})
+
+	t.Run("granted on one partition", func(t *testing.T) {
+		roles := newScratchRoles(t, "verify_truncate_partition")
+		const schema = "verify_truncate_partition"
+		newSchema(t, schema)
+		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+		createPartitionedTableWith(t, schema, "events", map[string][]string{"events_a": {string(a)}, "events_b": {string(b)}}, roles.tableDDL)
+		// The partitions carry their own flags, as the reference setup
+		// requires, so that only the grant is wrong here.
+		execSchema(t, nil, []string{
+			`ALTER TABLE verify_truncate_partition.events_a ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_truncate_partition.events_a FORCE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_truncate_partition.events_b ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE verify_truncate_partition.events_b FORCE ROW LEVEL SECURITY`,
+		})
+		d := tenancy.New(roles.pool, roles.cfg)
+		const table = schema + ".events"
+		insertThrough(t, d, table, a, "a1")
+		insertThrough(t, d, table, b, "b1")
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+		const fix = `(REVOKE TRUNCATE ON verify_truncate_partition.events_a FROM verify_truncate_partition_app)`
+
+		if err := d.VerifyAll(t.Context(), opts); err != nil {
+			t.Fatalf("VerifyAll before the fault: %v", err)
+		}
+		execSchema(t, nil, []string{`GRANT TRUNCATE ON ` + schema + `.events_a TO ` + roles.q(roles.tenant)})
+		if err := truncateAs(t, d, a, schema+".events_a"); err != nil {
+			t.Fatalf("the tenant role could not truncate the partition by name with a grant on it alone: %v", err)
+		}
+		if got := superCount(t, table); got != 1 {
+			t.Fatalf("the partitioned table holds %d rows after its partition was truncated, want 1", got)
+		}
+		if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the partition's grant with its fix, got %v", err)
+		}
+		if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("Verify must report the partition's grant with its fix, got %v", err)
+		}
+	})
+
+	t.Run("granted on a shared table", func(t *testing.T) {
+		const schema = "verify_truncate_shared"
+		scratchSchema(t, schema)
+		execSchema(t, nil, []string{
+			`CREATE TABLE verify_truncate_shared.countries (id text PRIMARY KEY)`,
+			`GRANT TRUNCATE ON verify_truncate_shared.countries TO tenant_app`,
+		})
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}, Shared: []string{"countries"}}
+		const fix = `(REVOKE TRUNCATE ON verify_truncate_shared.countries FROM tenant_app)`
+
+		if err := truncateAs(t, db, uniqueTenant(t, "a"), schema+".countries"); err != nil {
+			t.Fatalf("the tenant role could not truncate the shared table with the grant: %v", err)
+		}
+		if err := db.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the grant on the shared table with its fix, got %v", err)
+		}
+	})
+}
+
+// TestVerifyRejectsABypassRole: under SET ROLE the server decides what a
+// policy lets through as the switched-to role. A tenant role with
+// BYPASSRLS, or made a superuser, reads every tenant's rows while the
+// login role passes every check Verify made on it.
+func TestVerifyRejectsABypassRole(t *testing.T) {
+	requireDB(t)
+
+	for _, tc := range []struct {
+		name, key, fault, fix string
+	}{
+		{"BYPASSRLS", "bypassrls", ` BYPASSRLS`, ` NOBYPASSRLS`},
+		{"superuser", "superuser", ` SUPERUSER`, ` NOSUPERUSER`},
+	} {
+		t.Run(tc.name+" on the tenant role", func(t *testing.T) {
+			roles, d, table := scratchTenantTable(t, "verify_bypass_"+tc.key)
+			schema := strings.SplitN(table, ".", 2)[0]
+			// An empty table gives the end-to-end probes nothing to
+			// measure, so only this check reports the attribute on it.
+			createScratchTable(t, roles, schema, "empty")
+			empty := schema + ".empty"
+			opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+			a := uniqueTenant(t, "a")
+			fix := `(ALTER ROLE ` + roles.tenant + tc.fix + `)`
+
+			if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+				t.Fatalf("tenant a sees %d rows (err %v), want 1", got, err)
+			}
+			execSchema(t,
+				[]string{`ALTER ROLE ` + roles.q(roles.tenant) + tc.fix},
+				[]string{`ALTER ROLE ` + roles.q(roles.tenant) + tc.fault})
+			if got, err := countAs(t, d, a, table); err != nil || got != 2 {
+				t.Fatalf("tenant a sees %d rows (err %v), want 2: the exposure this test is about", got, err)
+			}
+			if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+				t.Fatalf("VerifyAll must report the role with its fix, got %v", err)
+			}
+			if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+				t.Fatalf("Verify must report the role with its fix, got %v", err)
+			}
+			if err := d.Verify(t.Context(), empty); err == nil || !strings.Contains(err.Error(), fix) {
+				t.Fatalf("Verify must report the role on an empty table, got %v", err)
+			}
+
+			// The fix clears it.
+			execSchema(t, nil, []string{`ALTER ROLE ` + roles.q(roles.tenant) + tc.fix})
+			if got, err := countAs(t, d, a, table); err != nil || got != 1 {
+				t.Fatalf("tenant a sees %d rows after the fix (err %v), want 1", got, err)
+			}
+			if err := d.VerifyAll(t.Context(), opts); err != nil {
+				t.Fatalf("VerifyAll after the fix: %v", err)
+			}
+		})
+	}
+
+	t.Run("BYPASSRLS on the central role", func(t *testing.T) {
+		// The central role reads every row through its own policy, so
+		// the attribute changes nothing that a count can show; it is
+		// reported all the same, because it stops the policy from being
+		// what stands between a central transaction and the rows.
+		roles, d, table := scratchTenantTable(t, "verify_bypass_central")
+		schema := strings.SplitN(table, ".", 2)[0]
+		execSchema(t,
+			[]string{`ALTER ROLE ` + roles.q(roles.central) + ` NOBYPASSRLS`},
+			[]string{`ALTER ROLE ` + roles.q(roles.central) + ` BYPASSRLS`})
+		const fix = `(ALTER ROLE verify_bypass_central_admin NOBYPASSRLS)`
+		if err := d.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}}); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the central role with its fix, got %v", err)
+		}
+	})
+}
+
+// TestVerifyRejectsAnOwner: only an owner may switch row-level security
+// off or drop its policies, and a role that holds the owner's privileges
+// is an owner for that. Inside the transaction that then reads the table,
+// a tenant role that owns it — or is a member of the role that does, with
+// INHERIT — turns the protection off and reads every row, FORCE
+// notwithstanding. A member without INHERIT holds none of those
+// privileges and is refused.
+func TestVerifyRejectsAnOwner(t *testing.T) {
+	requireDB(t)
+
+	t.Run("the tenant role", func(t *testing.T) {
+		roles, d, table := scratchTenantTable(t, "verify_owner_tenant")
+		schema := strings.SplitN(table, ".", 2)[0]
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+		a := uniqueTenant(t, "a")
+		owner := ownerOf(t, table)
+		finding := `role "` + roles.tenant + `" owns ` + table
+
+		// With FORCE still on, the owner is subject to the policies.
+		execSchema(t, []string{ownerIs(table, owner)}, []string{ownerIs(table, roles.tenant)})
+		if got, err := rowsAfter(t, d, a, table, `SELECT 1`); err != nil || got != 1 {
+			t.Fatalf("the owner sees %d rows with FORCE on (err %v), want 1", got, err)
+		}
+		got, err := rowsAfter(t, d, a, table, `ALTER TABLE `+table+` NO FORCE ROW LEVEL SECURITY`)
+		if err != nil || got != 2 {
+			t.Fatalf("the owner sees %d rows after switching FORCE off (err %v), want 2: the exposure this test is about", got, err)
+		}
+		if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), finding) {
+			t.Fatalf("VerifyAll must report the owner, got %v", err)
+		}
+		if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), finding) {
+			t.Fatalf("Verify must report the owner, got %v", err)
+		}
+
+		// The fix clears it. A transfer of ownership carries the grants
+		// made to the owner along with it, so the tenant role's grant
+		// left with the ownership and is given back.
+		execSchema(t, nil, append([]string{ownerIs(table, owner)}, roles.grants(schema, "widgets")...))
+		if _, err := rowsAfter(t, d, a, table, `ALTER TABLE `+table+` NO FORCE ROW LEVEL SECURITY`); err == nil {
+			t.Fatal("the tenant role switched FORCE off on a table it no longer owns")
+		}
+		if err := d.VerifyAll(t.Context(), opts); err != nil {
+			t.Fatalf("VerifyAll after the fix: %v", err)
+		}
+	})
+
+	t.Run("a member of the owner", func(t *testing.T) {
+		roles, d, table := scratchTenantTable(t, "verify_owner_member")
+		schema := strings.SplitN(table, ".", 2)[0]
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+		a := uniqueTenant(t, "a")
+		owner := ownerOf(t, table)
+		migration := "verify_owner_member_migrator"
+		switchOff := `ALTER TABLE ` + table + ` DISABLE ROW LEVEL SECURITY`
+
+		execSchema(t,
+			[]string{ownerIs(table, owner), `REVOKE ` + roles.q(migration) + ` FROM ` + roles.q(roles.tenant), `DROP ROLE IF EXISTS ` + roles.q(migration)},
+			[]string{`CREATE ROLE ` + roles.q(migration) + ` NOLOGIN`, ownerIs(table, migration),
+				`GRANT ` + roles.q(migration) + ` TO ` + roles.q(roles.tenant)})
+		if got, err := rowsAfter(t, d, a, table, switchOff); err != nil || got != 2 {
+			t.Fatalf("a member of the owner sees %d rows after disabling row-level security (err %v), want 2: the exposure this test is about", got, err)
+		}
+		fix := `(REVOKE ` + migration + ` FROM ` + roles.tenant + `)`
+		if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("VerifyAll must report the membership in the owner with its fix, got %v", err)
+		}
+		if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+			t.Fatalf("Verify must report the membership in the owner with its fix, got %v", err)
+		}
+
+		// The fix clears it.
+		execSchema(t, nil, []string{`REVOKE ` + roles.q(migration) + ` FROM ` + roles.q(roles.tenant)})
+		if _, err := rowsAfter(t, d, a, table, switchOff); err == nil {
+			t.Fatal("the tenant role disabled row-level security on a table whose owner it left")
+		}
+		if err := d.VerifyAll(t.Context(), opts); err != nil {
+			t.Fatalf("VerifyAll after the fix: %v", err)
+		}
+
+		// A membership without INHERIT holds none of the owner's
+		// privileges: the server refuses the statement, and nothing is
+		// reported. That is a decision, pinned: a role owns a relation
+		// when the owner's privileges are its own without SET ROLE, which
+		// is how the server itself decides ownership.
+		execSchema(t, []string{`REVOKE ` + roles.q(migration) + ` FROM ` + roles.q(roles.tenant)},
+			[]string{`GRANT ` + roles.q(migration) + ` TO ` + roles.q(roles.tenant) + ` WITH INHERIT FALSE, SET TRUE`})
+		if _, err := rowsAfter(t, d, a, table, switchOff); err == nil {
+			t.Fatal("a member without INHERIT disabled row-level security")
+		}
+		if err := d.VerifyAll(t.Context(), opts); err != nil {
+			t.Fatalf("VerifyAll on a membership without INHERIT: %v", err)
+		}
+	})
+
+	t.Run("the login role", func(t *testing.T) {
+		roles, d, table := scratchTenantTable(t, "verify_owner_login")
+		schema := strings.SplitN(table, ".", 2)[0]
+		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+		owner := ownerOf(t, table)
+		finding := `role "` + roles.login + `" owns ` + table
+
+		execSchema(t, []string{ownerIs(table, owner)}, []string{ownerIs(table, roles.login)})
+		// On a connection that switched into no role, where the deny is
+		// the only protection.
+		got, err := bareRowsAfter(t, roles.pool, table, `ALTER TABLE `+table+` NO FORCE ROW LEVEL SECURITY`)
+		if err != nil || got != 2 {
+			t.Fatalf("the bare login sees %d rows after switching FORCE off (err %v), want 2: the exposure this test is about", got, err)
+		}
+		if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), finding) {
+			t.Fatalf("VerifyAll must report the owner, got %v", err)
+		}
+		if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), finding) {
+			t.Fatalf("Verify must report the owner, got %v", err)
+		}
+
+		// The fix clears it, grants included, as for the tenant role.
+		execSchema(t, nil, append([]string{ownerIs(table, owner)}, roles.grants(schema, "widgets")...))
+		if _, err := bareRowsAfter(t, roles.pool, table, `ALTER TABLE `+table+` NO FORCE ROW LEVEL SECURITY`); err == nil {
+			t.Fatal("the bare login switched FORCE off on a table it no longer owns")
+		}
+		if err := d.VerifyAll(t.Context(), opts); err != nil {
+			t.Fatalf("VerifyAll after the fix: %v", err)
+		}
+	})
+
+	t.Run("a view", func(t *testing.T) {
+		// Ownership of a view gives no rows away: made a non-invoker
+		// view, it would run as its owner, the tenant role, which the
+		// policies still bind. It is reported all the same — the roles
+		// that run request code own nothing in the verified schemas. The
+		// view is an invoker view, so that the owner is all it reports.
+		const schema = "verify_owner_view"
+		scratchSchema(t, schema)
+		createTable(t, schema, "widgets")
+		execSchema(t, nil, []string{
+			`CREATE VIEW verify_owner_view.names WITH (security_invoker = true) AS SELECT tenant_id, name FROM verify_owner_view.widgets`,
+			`ALTER TABLE verify_owner_view.names OWNER TO tenant_app`,
+		})
+		err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
+		if err == nil || !strings.Contains(err.Error(), `role "tenant_app" owns verify_owner_view.names`) {
+			t.Fatalf("VerifyAll must report the view's owner, got %v", err)
+		}
+	})
+}
+
+// TestVerifyRejectsATableWithoutTheBareLoginDeny: with the default
+// INHERIT the bare login matches the permissive policies through its
+// memberships, and the restrictive policy written for it is the only
+// thing between a query that skips the role switch and every row. Dropping
+// it fails open, and nothing reported that. A deny written for a role the
+// login inherits does the same work, and passes.
+func TestVerifyRejectsATableWithoutTheBareLoginDeny(t *testing.T) {
+	requireDB(t)
+	const schema = "verify_deny"
+	scratchSchema(t, schema)
+	createTable(t, schema, "widgets")
+	const table = schema + ".widgets"
+	opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+	insertRow(t, schema, "widgets", uniqueTenant(t, "a"), "a1")
+	insertRow(t, schema, "widgets", uniqueTenant(t, "b"), "b1")
+
+	if got := bareSees(t, appPool, table); got != 0 {
+		t.Fatalf("the bare login sees %d rows through the deny, want 0", got)
+	}
+	if err := db.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll before the fault: %v", err)
+	}
+
+	// The fault: the deny is dropped.
+	const fix = `(CREATE POLICY bare_login_deny ON verify_deny.widgets AS RESTRICTIVE TO app_user USING (false))`
+	execSchema(t, nil, []string{`DROP POLICY bare_login_deny ON ` + table})
+	if got := bareSees(t, appPool, table); got != 2 {
+		t.Fatalf("the bare login sees %d rows without the deny, want 2: the exposure this test is about", got)
+	}
+	if err := db.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+		t.Fatalf("VerifyAll must report the missing deny with its fix, got %v", err)
+	}
+	if err := db.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+		t.Fatalf("Verify must report the missing deny with its fix, got %v", err)
+	}
+
+	// The fix closes it again.
+	execSchema(t, nil, []string{`CREATE POLICY bare_login_deny ON ` + table + ` AS RESTRICTIVE TO app_user USING (false)`})
+	if got := bareSees(t, appPool, table); got != 0 {
+		t.Fatalf("the bare login sees %d rows after the fix, want 0", got)
+	}
+	if err := db.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll after the fix: %v", err)
+	}
+
+	// A policy applies to a role through membership, so a deny written
+	// for a group the login belongs to keeps the login out as well. The
+	// check reads it the way the server applies it.
+	group := "verify_deny_logins"
+	execSchema(t,
+		[]string{`DROP POLICY IF EXISTS group_deny ON ` + table, `DROP ROLE IF EXISTS ` + group},
+		[]string{
+			`CREATE ROLE ` + group + ` NOLOGIN`,
+			`GRANT ` + group + ` TO app_user`,
+			`DROP POLICY bare_login_deny ON ` + table,
+			`CREATE POLICY group_deny ON ` + table + ` AS RESTRICTIVE TO ` + group + ` USING (false)`,
+		})
+	if got := bareSees(t, appPool, table); got != 0 {
+		t.Fatalf("the bare login sees %d rows through a deny written for a group it belongs to, want 0", got)
+	}
+	if err := db.VerifyAll(t.Context(), opts); err != nil {
+		t.Fatalf("VerifyAll on a deny written for a group the login belongs to: %v", err)
+	}
+}
