@@ -60,6 +60,11 @@ const defaultSchema = "public"
 // from the catalog instead and checks every table, view and materialized
 // view in a schema.
 //
+// The roles are read before anything else, and before any role switch. If
+// the login cannot switch into the central role, Verify reports that and
+// stops: every other check reads through the central role, which would
+// answer with its refusal and nothing else.
+//
 // For the same checks as a report a pipeline can archive, see
 // VerifyWithReport.
 func (db *DB) Verify(ctx context.Context, tables ...string) error {
@@ -73,6 +78,10 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 // the report every check that ran, passes included. Verify is this method
 // with the report dropped.
 //
+// The roles are read first, in a transaction that switches into none.
+// When the login cannot switch into the central role, the run ends there
+// and returns those findings, the report beside them.
+//
 // The report is nil when the run stopped on a read that failed; the error
 // then says what stopped it. Otherwise the findings that are not passes
 // are the lines of the error, in its order.
@@ -82,11 +91,7 @@ func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, 
 	}
 
 	v := verifier{cfg: db.cfg, started: time.Now(), tables: slices.Clone(tables), findings: []Finding{}}
-	err := db.Central(ctx, func(tx pgx.Tx) error {
-		v.tx = tx
-		if err := v.checkLogin(ctx); err != nil {
-			return err
-		}
+	return db.verify(ctx, &v, func() error {
 		for _, table := range tables {
 			t := parseTable(table)
 			total, err := v.checkTable(ctx, t)
@@ -99,14 +104,6 @@ func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, 
 		}
 		return nil
 	})
-	if err != nil {
-		// The catalog checks prefix their own failures with
-		// "tenancy: verify"; a transaction that could not begin, scope or
-		// commit carries its own "tenancy:" context. Wrapping here would
-		// prefix either a second time.
-		return nil, err
-	}
-	return db.prove(ctx, &v)
 }
 
 // VerifyOptions configures VerifyAll.
@@ -184,7 +181,9 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 
 // VerifyAllWithReport runs VerifyAll and returns what it found as a
 // Report beside the error VerifyAll returns, as VerifyWithReport does for
-// Verify: the same error, and every check that ran with its outcome.
+// Verify: the same error, and every check that ran with its outcome. The
+// roles are read first as well, and the run ends with their findings when
+// the login cannot switch into the central role.
 //
 // The report is nil when the run stopped on a read that failed; the error
 // then says what stopped it. Otherwise the findings that are not passes
@@ -202,26 +201,55 @@ func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Rep
 		shared:   slices.Clone(opts.Shared),
 		findings: []Finding{},
 	}
-	err := db.Central(ctx, func(tx pgx.Tx) error {
-		v.tx = tx
-		if err := v.checkLogin(ctx); err != nil {
-			return err
-		}
+	return db.verify(ctx, &v, func() error {
 		return v.checkCatalog(ctx, schemas, opts.Shared)
 	})
-	if err != nil {
-		// Not wrapped, for the reason VerifyWithReport gives.
-		return nil, err
-	}
-	return db.prove(ctx, &v)
 }
 
-// verifier carries one verification's state: the central transaction the
-// catalog checks read through, the configured roles, the role the
-// connection logged in as, and what has been found so far.
+// verify runs one verification. The roles are read first, in a
+// transaction that switches into none: a login that cannot switch into
+// the central role is told so by the findings, where a central
+// transaction would have answered with the refusal and nothing else. When
+// the login can switch, the catalog is read through the central role,
+// and the probes on the tables that hold rows follow.
+func (db *DB) verify(ctx context.Context, v *verifier, catalog func() error) (*Report, error) {
+	if err := db.unscoped(ctx, func(tx pgx.Tx) error {
+		v.tx = tx
+		return v.checkLogin(ctx)
+	}); err != nil {
+		// The catalog checks prefix their own failures with
+		// "tenancy: verify"; a transaction that could not begin, be scoped
+		// or commit carries its own "tenancy:" context. Wrapping here
+		// would prefix either a second time.
+		return nil, err
+	}
+	if !v.centralSwitch {
+		// Nothing more can be read: every catalog check runs as the
+		// central role. The findings that say why are the report.
+		return v.report(), errors.Join(v.problems...)
+	}
+	if err := db.Central(ctx, func(tx pgx.Tx) error {
+		v.tx = tx
+		return catalog()
+	}); err != nil {
+		// Not wrapped, for the reason above.
+		return nil, err
+	}
+	return db.prove(ctx, v)
+}
+
+// verifier carries one verification's state: the transaction the checks
+// read through — the login's own at first, then the central one — the
+// configured roles, the role the connection logged in as, and what has
+// been found so far.
 type verifier struct {
 	tx  pgx.Tx
 	cfg Config
+
+	// centralSwitch says whether the login can switch into the central
+	// role, as the catalog reports it. Until the roles are read it is
+	// false, and no catalog check runs when it stays so.
+	centralSwitch bool
 
 	// started is when the verification began.
 	started time.Time

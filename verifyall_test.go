@@ -98,16 +98,17 @@ func TestVerifyAllOnHealthySchema(t *testing.T) {
 		t.Fatalf("the enumeration asked for %v, want %v", calls[1].args, want)
 	}
 
-	// Five scoped transactions, as for Verify: one for the catalog
-	// checks, two central for the probe tenant, one per tenant probe.
+	// Six transactions, as for Verify: the roles are read in one that
+	// switches into none, then one for the catalog checks, two central for
+	// the probe tenant, and one per tenant probe.
 	got := scopes(t, pool)
-	if len(got) != 5 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want 5", len(got))
+	if len(got) != 6 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d transactions, want 6 with the first scoped to nothing", len(got))
 	}
-	if tenantScope := []any{DefaultTenantRole, DefaultSetting, "acme"}; !reflect.DeepEqual(got[3].Arguments, tenantScope) {
-		t.Fatalf("the tenant probe scoped to %v, want %v", got[3].Arguments, tenantScope)
+	if tenantScope := []any{DefaultTenantRole, DefaultSetting, "acme"}; !reflect.DeepEqual(got[4].Arguments, tenantScope) {
+		t.Fatalf("the tenant probe scoped to %v, want %v", got[4].Arguments, tenantScope)
 	}
-	if args := got[4].Arguments; args[2] == "acme" || !strings.HasPrefix(args[2].(string), "tenancy-verify-") {
+	if args := got[5].Arguments; args[2] == "acme" || !strings.HasPrefix(args[2].(string), "tenancy-verify-") {
 		t.Fatalf("the unknown-tenant probe scoped to %v, want a fresh sentinel", args)
 	}
 }
@@ -136,8 +137,8 @@ func TestVerifyAllHonorsOptions(t *testing.T) {
 	if want := []any{[]string{"public", "billing"}, "r1", "r2"}; !reflect.DeepEqual(calls[1].args, want) {
 		t.Fatalf("the enumeration asked for %v, want %v", calls[1].args, want)
 	}
-	if got := scopes(t, pool); len(got) != 1 || got[0].Arguments[0] != "r2" {
-		t.Fatalf("VerifyAll ran %d scoped transactions (first scoped to %v), want one under the configured central role", len(got), got)
+	if got := scopes(t, pool); len(got) != 2 || got[0] != nil || got[1].Arguments[0] != "r2" {
+		t.Fatalf("VerifyAll ran %d scoped transactions (second scoped to %v), want the roles read in one with no scope, then one under the configured central role", len(got), got[1])
 	}
 }
 
@@ -209,8 +210,8 @@ func TestVerifyAllReportsMissingSchema(t *testing.T) {
 	if got := len(fake.queries); got != 1 {
 		t.Fatalf("%d catalog queries left unread, want 1: the enumeration must not run", got)
 	}
-	if got := scopes(t, pool); len(got) != 1 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	if got := scopes(t, pool); len(got) != 2 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want the roles read and only the catalog check", len(got))
 	}
 }
 
@@ -225,8 +226,8 @@ func TestVerifyAllOnEmptySchema(t *testing.T) {
 		t.Fatalf("VerifyAll on an empty schema: %v", err)
 	}
 	requireSpent(t, fake)
-	if got := scopes(t, pool); len(got) != 1 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	if got := scopes(t, pool); len(got) != 2 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want the roles read and only the catalog check", len(got))
 	}
 }
 
@@ -283,8 +284,8 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 		t.Fatalf("VerifyAll: %v", err)
 	}
 	requireSpent(t, fake)
-	if got := scopes(t, pool); len(got) != 9 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want 9: the catalog check and four probes for each table that holds rows", len(got))
+	if got := scopes(t, pool); len(got) != 10 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want 10: the roles read, the catalog check and four probes for each table that holds rows", len(got))
 	}
 }
 
@@ -374,8 +375,8 @@ func TestVerifyAllChecksViews(t *testing.T) {
 		}
 	}
 	requireSpent(t, fake)
-	if got := scopes(t, pool); len(got) != 1 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	if got := scopes(t, pool); len(got) != 2 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want the roles read and only the catalog check", len(got))
 	}
 }
 
@@ -397,8 +398,8 @@ func TestVerifyAllSkipsTheViewWalkWhenNothingSuspectsIt(t *testing.T) {
 		t.Fatalf("VerifyAll: %v", err)
 	}
 	requireSpent(t, fake)
-	if got := scopes(t, pool); len(got) != 1 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	if got := scopes(t, pool); len(got) != 2 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want the roles read and only the catalog check", len(got))
 	}
 }
 
@@ -440,8 +441,8 @@ func TestVerifyAllRejectsMaterializedViews(t *testing.T) {
 		t.Fatalf("VerifyAll reported a materialized view the tenant role cannot read: %v", err)
 	}
 	requireSpent(t, fake)
-	if got := scopes(t, pool); len(got) != 1 {
-		t.Fatalf("VerifyAll ran %d scoped transactions, want only the catalog check", len(got))
+	if got := scopes(t, pool); len(got) != 2 || got[0] != nil {
+		t.Fatalf("VerifyAll ran %d scoped transactions, want the roles read and only the catalog check", len(got))
 	}
 }
 

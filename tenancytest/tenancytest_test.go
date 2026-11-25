@@ -2,6 +2,7 @@ package tenancytest_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -104,6 +105,57 @@ func TestRollbackIsolatesWrites(t *testing.T) {
 
 	// The bubble rolled back with the subtest: the outer harness sees
 	// nothing. That is the per-test transaction isolation.
+	var n int64
+	if err := h.Central(context.Background(), func(tx pgx.Tx) error {
+		return tx.QueryRow(context.Background(), `SELECT count(*) FROM items`).Scan(&n)
+	}); err != nil || n != 0 {
+		t.Fatalf("after the rollback bubble %d items remain (err %v), want 0", n, err)
+	}
+}
+
+// TestRollbackAnswersTheBatchThatOnlyBegins: Verify reads the roles
+// first, in a transaction that switches into none, and sends it as a
+// batch of the BEGIN alone. Rollback mode answers that as it answers the
+// batch that carries a scope statement.
+func TestRollbackAnswersTheBatchThatOnlyBegins(t *testing.T) {
+	h := tenancytest.New(t)
+	migrateItems(t, h)
+
+	// A tenant table nobody protected. Both roles can read it, as they can
+	// read a table under the reference grants, so that only its missing
+	// protection is reported.
+	for _, stmt := range []string{
+		`CREATE TABLE notes (id bigint, tenant_id text NOT NULL)`,
+		`GRANT SELECT ON notes TO tenant_app, tenant_admin`,
+	} {
+		if _, err := h.Super.Exec(context.Background(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	t.Run("bubble", func(t *testing.T) {
+		db := h.Rollback(t)
+		ctx := context.Background()
+
+		if err := db.Tx(tenancy.WithTenant(ctx, "acme"), func(tx tenancy.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO items (tenant_id, name) VALUES ($1, 'wrench')`, "acme")
+			return err
+		}); err != nil {
+			t.Fatalf("insert inside the rollback bubble: %v", err)
+		}
+
+		// The table that holds rows is proved by the probes, through the
+		// bubble.
+		if err := db.Verify(ctx, "items"); err != nil {
+			t.Fatalf("Verify inside the rollback bubble: %v", err)
+		}
+		if err := db.VerifyAll(ctx, tenancy.VerifyOptions{}); err == nil || !strings.Contains(err.Error(), `row level security is not enabled on table "public.notes"`) {
+			t.Fatalf("VerifyAll inside the rollback bubble must report the unprotected table, got %v", err)
+		}
+	})
+
+	// The bubble rolled back with the subtest, the read of the roles
+	// included: nothing it wrote persists.
 	var n int64
 	if err := h.Central(context.Background(), func(tx pgx.Tx) error {
 		return tx.QueryRow(context.Background(), `SELECT count(*) FROM items`).Scan(&n)

@@ -88,17 +88,18 @@ func TestVerifyOnHealthySchema(t *testing.T) {
 		t.Fatalf("Verify made %d fewer queries than scripted", len(fake.rows))
 	}
 
-	// Three central transactions (catalog checks, probe read, probe
-	// count) then one per tenant probe.
+	// The roles are read in a transaction that switches into none. Then
+	// come three central transactions (the catalog checks, the probe read,
+	// the probe count), and one per tenant probe.
 	got := scopes(t, pool)
-	if len(got) != 5 {
-		t.Fatalf("Verify ran %d scoped transactions, want 5", len(got))
+	if len(got) != 6 || got[0] != nil {
+		t.Fatalf("Verify ran %d transactions, want 6 with the first scoped to nothing", len(got))
 	}
 	tenantScope := []any{DefaultTenantRole, DefaultSetting, "acme"}
-	if !reflect.DeepEqual(got[3].Arguments, tenantScope) {
-		t.Fatalf("the tenant probe scoped to %v, want %v", got[3].Arguments, tenantScope)
+	if !reflect.DeepEqual(got[4].Arguments, tenantScope) {
+		t.Fatalf("the tenant probe scoped to %v, want %v", got[4].Arguments, tenantScope)
 	}
-	if args := got[4].Arguments; args[2] == "acme" || !strings.HasPrefix(args[2].(string), "tenancy-verify-") {
+	if args := got[5].Arguments; args[2] == "acme" || !strings.HasPrefix(args[2].(string), "tenancy-verify-") {
 		t.Fatalf("the unknown-tenant probe scoped to %v, want a fresh sentinel", args)
 	}
 }
@@ -346,6 +347,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 		want   []string
 		absent []string // text the report must not carry
 		once   bool     // the first wanted text must appear exactly once
+		unread int      // answers left unread: a login that cannot switch into the central role ends the run at the roles
 	}{
 		{
 			name:   "the tenant role is a superuser",
@@ -429,6 +431,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			breaks: func(r []rowResult) { r[2] = rowResult{values: []any{false, false, "tenant_admin"}} },
 			want:   []string{`role "tenant_admin" is not granted to "app_user"; SET ROLE will fail at runtime`},
 			absent: []string{"SET option"},
+			unread: 6, // the run ends at the roles
 		},
 		{
 			name:   "the tenant role is granted without the SET option",
@@ -444,6 +447,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			breaks: func(r []rowResult) { r[2] = rowResult{values: []any{true, false, `"tenant_admin"`}} },
 			want:   []string{`role "tenant_admin" is granted to "app_user" without the SET option; SET ROLE will fail at runtime (GRANT "tenant_admin" TO app_user WITH SET TRUE)`},
 			absent: []string{"is not granted to"},
+			unread: 6, // the run ends at the roles
 		},
 		{
 			name: "a grant without SET to a login role whose name needs quoting",
@@ -465,6 +469,8 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 				r[2] = rowResult{values: []any{false, false, "tenant_admin"}}
 			},
 			want: []string{`role "tenant_app" is granted to "app_user" without the SET option`, `role "tenant_admin" is not granted to "app_user"`},
+			// The run ends at the roles, after both were judged.
+			unread: 6,
 		},
 		{
 			name: "the tenant role can TRUNCATE the table",
@@ -564,10 +570,11 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			if got := strings.Count(err.Error(), tc.want[0]); tc.once && got != 1 {
 				t.Fatalf("%q appears %d times in %q, want once", tc.want[0], got, err)
 			}
-			// The whole script was read: the fault was reported, not
-			// run into.
-			if len(fake.rows) != 0 {
-				t.Fatalf("Verify left %d answers unread", len(fake.rows))
+			// The whole script was read: the fault was reported, not run
+			// into — unless the login cannot switch into the central role,
+			// when the run ends at the roles and the table is never read.
+			if got := len(fake.rows); got != tc.unread || len(fake.queries) != 0 {
+				t.Fatalf("Verify left %d answers unread, want %d", got, tc.unread)
 			}
 		})
 	}

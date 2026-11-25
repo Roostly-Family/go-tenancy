@@ -989,3 +989,89 @@ func TestVerifyDoesNotReportAnotherSchemasPolicies(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyReportsACentralMembershipWithoutSet: every check ran inside a
+// central transaction, so a login that could not switch into the central
+// role got the scope error and none of the findings that say why. The
+// roles are read first now, in a transaction that switches into no role,
+// and the run stops there with what it found.
+func TestVerifyReportsACentralMembershipWithoutSet(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	roles, d, table := scratchTenantTable(t, "verify_central_set")
+	schema := strings.SplitN(table, ".", 2)[0]
+	// An empty table gives the end-to-end probes nothing to measure.
+	createScratchTable(t, roles, schema, "empty")
+	empty := schema + ".empty"
+	opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+	grant := func(option string) string {
+		return `GRANT ` + roles.q(roles.central) + ` TO ` + roles.q(roles.login) + option
+	}
+	finding := `tenancy: verify: role "` + roles.central + `" is granted to "` + roles.login + `" without the SET option; SET ROLE will fail at runtime (GRANT ` + roles.central + ` TO ` + roles.login + ` WITH SET TRUE)`
+
+	centralWorks := func() error {
+		var one int
+		return d.Central(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT 1`).Scan(&one)
+		})
+	}
+	if err := centralWorks(); err != nil {
+		t.Fatalf("a central transaction before the fault: %v", err)
+	}
+	if err := d.VerifyAll(ctx, opts); err != nil {
+		t.Fatalf("VerifyAll before the fault: %v", err)
+	}
+
+	// The fault: the membership stays, the right to switch into it goes.
+	execSchema(t, nil, []string{grant(` WITH SET FALSE`)})
+	if err := centralWorks(); err == nil || !strings.Contains(err.Error(), `permission denied to set role "`+roles.central+`"`) {
+		t.Fatalf("a central transaction through a membership without SET: %v, want the refusal", err)
+	}
+
+	// The finding, with its fix, and nothing else: there is nothing a
+	// central transaction could add but the refusal itself.
+	if err := d.VerifyAll(ctx, opts); err == nil || err.Error() != finding {
+		t.Fatalf("VerifyAll must report the membership alone, with its fix, got %v", err)
+	}
+	for _, named := range []string{table, empty} {
+		if err := d.Verify(ctx, named); err == nil || err.Error() != finding {
+			t.Fatalf("Verify on %s must report the membership alone, with its fix, got %v", named, err)
+		}
+	}
+	report, err := d.VerifyAllWithReport(ctx, opts)
+	if err == nil || err.Error() != finding || report == nil {
+		t.Fatalf("VerifyAllWithReport must report the membership and return a report, got %v", err)
+	}
+	want := tenancy.Finding{Check: tenancy.CheckRoleSetOption, Role: tenancy.RoleCentral, Outcome: tenancy.OutcomeFail, Message: finding}
+	var faults []tenancy.Finding
+	for _, f := range report.Findings {
+		if f.Object != "" {
+			t.Fatalf("the run went past the roles and judged %q", f.Object)
+		}
+		if f.Outcome != tenancy.OutcomePass {
+			faults = append(faults, f)
+		}
+	}
+	if len(faults) != 1 || faults[0] != want {
+		t.Fatalf("the report holds %+v, want the one finding %+v", faults, want)
+	}
+
+	// Running the README's GRANT again is not the fix: a grant that omits
+	// the option leaves an existing membership as it is.
+	execSchema(t, nil, []string{grant(``)})
+	if err := d.Verify(ctx, empty); err == nil || err.Error() != finding {
+		t.Fatalf("Verify after a plain GRANT, want the membership still reported, got %v", err)
+	}
+
+	// The fix clears it.
+	execSchema(t, nil, []string{grant(` WITH SET TRUE`)})
+	if err := centralWorks(); err != nil {
+		t.Fatalf("a central transaction after the fix: %v", err)
+	}
+	if err := d.Verify(ctx, table); err != nil {
+		t.Fatalf("Verify after the fix: %v", err)
+	}
+	if err := d.VerifyAll(ctx, opts); err != nil {
+		t.Fatalf("VerifyAll after the fix: %v", err)
+	}
+}

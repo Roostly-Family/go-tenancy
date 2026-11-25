@@ -197,10 +197,12 @@ type savepointPool struct {
 	outer pgx.Tx
 }
 
-// SendBatch implements tenancy.Pool. tenancy sends one shape of batch — a
-// transaction begun with pgx.Batch.BeginTx, then its scope statement — so
-// the begin becomes a savepoint on the outer transaction and the rest of
-// the batch runs inside it. The options are ignored: savepoints have none.
+// SendBatch implements tenancy.Pool. tenancy sends two shapes of batch,
+// each a transaction begun with pgx.Batch.BeginTx: one with its scope
+// statement after it, and one with nothing after it, for the read of the
+// roles that begins every verification. The begin becomes a savepoint on
+// the outer transaction, and the rest of the batch, when there is one,
+// runs inside it. The options are ignored: savepoints have none.
 func (p savepointPool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	sp, err := p.outer.Begin(ctx)
 	if err != nil {

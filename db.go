@@ -20,11 +20,13 @@ const (
 // ability to send a batch. *pgxpool.Pool and *pgx.Conn satisfy it, and a
 // simple fake satisfies it in unit tests.
 //
-// The package sends one shape of batch — a transaction begun with
-// pgx.Batch.BeginTx, then the scope statement — so that BEGIN and the scope
-// share a round trip. A Pool must answer with the results in queue order
-// and, from BatchResults.Tx, the transaction the batch began. This needs
-// pgx v5.12.0 or newer.
+// The package sends two shapes of batch, and each begins a transaction
+// with pgx.Batch.BeginTx: one goes on to queue the scope statement, so
+// that BEGIN and the scope share a round trip; the other queues nothing
+// after the BEGIN, for the reads Verify makes before it switches into any
+// role. A Pool must answer with the results in queue order and, from
+// BatchResults.Tx, the transaction the batch began — for a batch of one
+// query as for a batch of two. This needs pgx v5.12.0 or newer.
 type Pool interface {
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
@@ -141,6 +143,21 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 	if err != nil {
 		return err
 	}
+	return db.drive(ctx, tx, func(tx pgx.Tx) error { return fn(Tx{Tx: tx, tenant: tenant}) })
+}
+
+// unscoped runs fn in a transaction that switches into no role: for the
+// reads that must be answered whoever the login can switch into.
+func (db *DB) unscoped(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := db.beginPlain(ctx)
+	if err != nil {
+		return err
+	}
+	return db.drive(ctx, tx, fn)
+}
+
+// drive runs fn in tx, and commits when fn returns nil.
+func (db *DB) drive(ctx context.Context, tx pgx.Tx, fn func(pgx.Tx) error) error {
 	defer func() {
 		// A no-op after a successful commit; rolls back when fn failed
 		// before reaching Commit. WithoutCancel keeps the rollback
@@ -151,7 +168,7 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 	}()
 
-	if err := fn(Tx{Tx: tx, tenant: tenant}); err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -162,6 +179,14 @@ func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, tenant TenantID, ro
 
 // beginTag is the command tag PostgreSQL answers a BEGIN with.
 const beginTag = "BEGIN"
+
+// beginPlain begins a transaction and scopes it to nothing: the batch is
+// the BEGIN alone.
+func (db *DB) beginPlain(ctx context.Context) (pgx.Tx, error) {
+	batch := &pgx.Batch{}
+	batch.BeginTx(pgx.TxOptions{})
+	return db.beginBatch(ctx, batch, "")
+}
 
 // beginScoped begins a transaction and switches it into role and, for a
 // non-empty tenant, sets the tenant identifier — in one round trip: BEGIN
@@ -182,7 +207,14 @@ func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, tenant Tenant
 	} else {
 		batch.Queue("SELECT set_config('role', $1, true)", role)
 	}
+	return db.beginBatch(ctx, batch, role)
+}
 
+// beginBatch sends a batch that begins a transaction and, when role is
+// not empty, goes on to scope it into that role. It returns the
+// transaction once the pool has answered the BEGIN — and the scope, when
+// there is one.
+func (db *DB) beginBatch(ctx context.Context, batch *pgx.Batch, role string) (pgx.Tx, error) {
 	br := db.pool.SendBatch(ctx, batch)
 	tx := br.Tx()
 
@@ -201,10 +233,12 @@ func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, tenant Tenant
 		return nil, fmt.Errorf("tenancy: begin transaction: %w", err)
 	}
 
-	if _, err := br.Exec(); err != nil {
-		_ = br.Close()
-		discard(ctx, tx)
-		return nil, fmt.Errorf("tenancy: set tenant scope (role %q): %w", role, err)
+	if role != "" {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			discard(ctx, tx)
+			return nil, fmt.Errorf("tenancy: set tenant scope (role %q): %w", role, err)
+		}
 	}
 
 	// pgx requires the batch to be closed before the transaction is used.
