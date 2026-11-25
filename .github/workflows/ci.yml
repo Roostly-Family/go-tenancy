@@ -24,3 +24,20 @@ jobs:
       # A short fuzz session keeps the tenant-ID property under continuous
       # search; its seed corpus already runs in `make test`.
       - run: make fuzz FUZZTIME=15s FUZZMINIMIZETIME=3s
+
+  # The compatibility gate: an incompatible change to what a consumer can
+  # import, measured from the latest tag, fails here. Its own job, so it is
+  # a check a branch can require on its own and does not wait for the suite.
+  apidiff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The gate reads the tag: its name from the history, its tree
+          # from the objects.
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go mod download
+      - run: make apidiff
