@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Roostly-Family/go-tenancy"
 	"github.com/Roostly-Family/go-tenancy/tenancytest"
@@ -345,6 +348,265 @@ func TestStartupCheckPassesOnTheExample(t *testing.T) {
 	}
 	if err := verifyAtStartup(t.Context(), h.DB); err == nil || !strings.Contains(err.Error(), "bare_login_deny") {
 		t.Fatalf("the startup check must report the missing deny with its fix, got %v", err)
+	}
+}
+
+// asTenant runs a statement inside one tenant's transaction, through the
+// package, and returns the server's refusal if there was one: its SQLSTATE
+// and message, so that a test can tell a constraint from a privilege.
+func asTenant(t *testing.T, h *tenancytest.DB, tenant string, sql string, args ...any) error {
+	t.Helper()
+	err := h.Tx(tenancy.WithTenant(t.Context(), tenancy.TenantID(tenant)), func(tx tenancy.Tx) error {
+		_, err := tx.Exec(t.Context(), sql, args...)
+		return err
+	})
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return fmt.Errorf("%s: %s", pgErr.Code, pgErr.Message)
+	}
+	return err
+}
+
+// execTenant runs a statement inside one tenant's transaction, and fails
+// the test unless it goes through.
+func execTenant(t *testing.T, h *tenancytest.DB, tenant string, sql string, args ...any) {
+	t.Helper()
+	if err := asTenant(t, h, tenant, sql, args...); err != nil {
+		t.Fatalf("as tenant %q, %.60q...: %v", tenant, sql, err)
+	}
+}
+
+// seenAs is what one text-valued query returns inside one tenant's
+// transaction.
+func seenAs(t *testing.T, h *tenancytest.DB, tenant string, sql string, args ...any) string {
+	t.Helper()
+	var got string
+	if err := h.Tx(tenancy.WithTenant(t.Context(), tenancy.TenantID(tenant)), func(tx tenancy.Tx) error {
+		return tx.QueryRow(t.Context(), sql, args...).Scan(&got)
+	}); err != nil {
+		t.Fatalf("as tenant %q, %.60q...: %v", tenant, sql, err)
+	}
+	return got
+}
+
+// central is what one text-valued query returns under the central role,
+// which sees every tenant's rows.
+func central(t *testing.T, h *tenancytest.DB, sql string, args ...any) string {
+	t.Helper()
+	var got string
+	if err := h.Central(t.Context(), func(tx pgx.Tx) error {
+		return tx.QueryRow(t.Context(), sql, args...).Scan(&got)
+	}); err != nil {
+		t.Fatalf("under the central role, %.60q...: %v", sql, err)
+	}
+	return got
+}
+
+// super runs a statement as the owner of the schema.
+func super(t *testing.T, h *tenancytest.DB, sql string) {
+	t.Helper()
+	if _, err := h.Super.Exec(t.Context(), sql); err != nil {
+		t.Fatalf("as the owner of the schema, %.60q...: %v", sql, err)
+	}
+}
+
+// fillTenantTables gives every tenant table rows for acme and for globex,
+// the events in each of the three partitions, so that the checks which
+// need a row to measure have one. Acme's second task is done, which
+// leaves the view a row to leave out. It returns the two open tasks.
+func fillTenantTables(t *testing.T, h *tenancytest.DB) (acme, globex int64) {
+	t.Helper()
+	store := &TaskStore{db: h.DB}
+	create := func(tenant, title string) int64 {
+		var id int64
+		if err := h.Tx(tenancy.WithTenant(t.Context(), tenancy.TenantID(tenant)), func(tx tenancy.Tx) error {
+			task, err := store.Create(t.Context(), tx, title)
+			id = task.ID
+			return err
+		}); err != nil {
+			t.Fatalf("create %q as %q: %v", title, tenant, err)
+		}
+		return id
+	}
+	acme, globex = create("acme", "acme open"), create("globex", "globex open")
+	execTenant(t, h, "acme", `UPDATE tasks SET done = true WHERE id = $1`, create("acme", "acme done"))
+
+	for _, c := range []struct {
+		tenant string
+		task   int64
+	}{{"acme", acme}, {"globex", globex}} {
+		execTenant(t, h, c.tenant, `INSERT INTO task_comments (tenant_id, task_id, body) VALUES ($1, $2, 'first')`, c.tenant, c.task)
+	}
+	// A date per partition, given outright: which partition an event
+	// lands in must not depend on when the test runs.
+	for _, e := range []struct {
+		tenant string
+		task   int64
+		at     string
+	}{
+		{"acme", acme, "2026-06-15"}, {"globex", globex, "2026-06-15"},
+		{"acme", acme, "2027-06-15"}, {"globex", globex, "2027-06-15"},
+		{"acme", acme, "2028-06-15"}, {"globex", globex, "2028-06-15"},
+	} {
+		execTenant(t, h, e.tenant, `INSERT INTO task_events (tenant_id, task_id, kind, at) VALUES ($1, $2, 'created', $3::timestamptz)`, e.tenant, e.task, e.at)
+	}
+	return acme, globex
+}
+
+// listFindings is what a report found, one finding per line, for a
+// message that says which one is missing.
+func listFindings(findings []tenancy.Finding) string {
+	lines := make([]string, len(findings))
+	for i, f := range findings {
+		lines[i] = fmt.Sprintf("%s %s %s %s", f.Outcome, f.Check, f.Object, f.Role)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// TestStartupCheckOnTheNewShapes: with a row to measure in every tenant
+// table, the startup check passes, and the checks that only the new
+// shapes give it to run are in its report: the view's, each partition's,
+// and the probes on the new tables. A shape broken is named.
+func TestStartupCheckOnTheNewShapes(t *testing.T) {
+	h := tenancytest.New(t)
+	if err := migrate(t.Context(), h.Super); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	fillTenantTables(t, h)
+
+	// With rows present, the migration runs again unhindered: the
+	// example restarts freely on the database an earlier boot left.
+	if err := migrate(t.Context(), h.Super); err != nil {
+		t.Fatalf("migrate again over the database the first run left: %v", err)
+	}
+
+	if err := verifyAtStartup(t.Context(), h.DB); err != nil {
+		t.Fatalf("the startup check on the example schema, with rows in every tenant table: %v", err)
+	}
+
+	report, err := h.DB.VerifyAllWithReport(t.Context(), startupCheck)
+	if err != nil || report == nil {
+		t.Fatalf("the report of the startup check: %v", err)
+	}
+	for _, want := range []tenancy.Finding{
+		{Check: tenancy.CheckViewInvoker, Object: "public.open_tasks", Role: tenancy.RoleTenant, Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckRLSEnabled, Object: "public.task_events_2026", Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckRLSForced, Object: "public.task_events_2026", Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckRLSEnabled, Object: "public.task_events_2027", Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckRLSForced, Object: "public.task_events_2027", Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckRLSEnabled, Object: "public.task_events_later", Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckRLSForced, Object: "public.task_events_later", Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckProbeExisting, Object: "public.task_events", Role: tenancy.RoleTenant, Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckProbeUnknown, Object: "public.task_events", Role: tenancy.RoleTenant, Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckProbeExisting, Object: "public.task_comments", Role: tenancy.RoleTenant, Outcome: tenancy.OutcomePass},
+		{Check: tenancy.CheckProbeUnknown, Object: "public.task_comments", Role: tenancy.RoleTenant, Outcome: tenancy.OutcomePass},
+	} {
+		if !slices.Contains(report.Findings, want) {
+			t.Fatalf("the report does not hold %s on %s as a pass, so the shape gave the check nothing to run. It holds:\n%s",
+				want.Check, want.Object, listFindings(report.Findings))
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		breaks  string
+		undo    string
+		finding string
+	}{
+		{
+			"a view that runs as its owner",
+			`ALTER VIEW open_tasks SET (security_invoker = false)`,
+			`ALTER VIEW open_tasks SET (security_invoker = true)`,
+			`view "public.open_tasks" is readable by the tenant role`,
+		},
+		{
+			"a partition without FORCE",
+			`ALTER TABLE task_events_2027 NO FORCE ROW LEVEL SECURITY`,
+			`ALTER TABLE task_events_2027 FORCE ROW LEVEL SECURITY`,
+			`row level security is not forced on partition "public.task_events_2027"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			super(t, h, tc.breaks)
+			defer super(t, h, tc.undo)
+
+			err := verifyAtStartup(t.Context(), h.DB)
+			if err == nil || !strings.Contains(err.Error(), tc.finding) {
+				t.Fatalf("the startup check must report %q, got %v", tc.finding, err)
+			}
+		})
+	}
+	if err := verifyAtStartup(t.Context(), h.DB); err != nil {
+		t.Fatalf("the startup check with every shape as the migration made it: %v", err)
+	}
+}
+
+// TestNewShapesKeepTenantsApart: as the migration makes them, the view,
+// the partitioned table and the composite key each keep a tenant to its
+// own rows.
+func TestNewShapesKeepTenantsApart(t *testing.T) {
+	h := tenancytest.New(t)
+	if err := migrate(t.Context(), h.Super); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	acmeTask, globexTask := fillTenantTables(t, h)
+
+	// The view runs as its reader: each tenant sees its own open tasks,
+	// and acme's done task is left out.
+	titles := `SELECT string_agg(title, ', ' ORDER BY id) FROM open_tasks`
+	if got := seenAs(t, h, "acme", titles); got != "acme open" {
+		t.Fatalf("acme's open tasks through the view: %q, want only its own", got)
+	}
+	if got := seenAs(t, h, "globex", titles); got != "globex open" {
+		t.Fatalf("globex's open tasks through the view: %q, want only its own", got)
+	}
+
+	// Through the table, an event is the tenant's own, whichever
+	// partition holds it.
+	years := `SELECT string_agg(extract(year from at)::text, ',' ORDER BY at) FROM task_events`
+	if got := seenAs(t, h, "acme", years); got != "2026,2027,2028" {
+		t.Fatalf("acme's events through the table: %q, want one a year and none of globex's", got)
+	}
+
+	// A partition by name. No grant reaches it, so the tenant role cannot
+	// read one at all. Granted, it would still answer with nothing: it
+	// has the flags and none of the table's policies. Acme holds an event
+	// in this partition.
+	if err := asTenant(t, h, "acme", `SELECT count(*) FROM task_events_2026`); err == nil || !strings.HasPrefix(err.Error(), "42501") {
+		t.Fatalf("acme reading a partition by name: got %v, want the server to refuse it with 42501", err)
+	}
+	super(t, h, `GRANT SELECT ON task_events_2026 TO tenant_app`)
+	if got := seenAs(t, h, "acme", `SELECT count(*)::text FROM task_events_2026`); got != "0" {
+		t.Fatalf("acme reading a partition by name once it is granted: %s events, want 0", got)
+	}
+
+	// The composite key: globex cannot hang a comment off acme's task.
+	// The server refuses it as it refuses an id that is no task at all,
+	// so acme's task ids stay indistinguishable from nonexistent ones.
+	comment := `INSERT INTO task_comments (tenant_id, task_id, body) VALUES ($1, $2, 'a comment')`
+	if err := asTenant(t, h, "globex", comment, "globex", acmeTask); err == nil || !strings.HasPrefix(err.Error(), "23503") {
+		t.Fatalf("globex hanging a comment off acme's task: got %v, want the server to refuse it with 23503", err)
+	}
+	if err := asTenant(t, h, "globex", comment, "globex", 999999); err == nil || !strings.HasPrefix(err.Error(), "23503") {
+		t.Fatalf("globex commenting on an id that is no task: got %v, want the server to refuse it with 23503", err)
+	}
+	execTenant(t, h, "globex", comment, "globex", globexTask)
+
+	// The cascade stays inside the tenant: acme deletes its open task,
+	// the comment on it goes with it, and globex's comments stay.
+	globexBefore := central(t, h, `SELECT count(*)::text FROM task_comments WHERE tenant_id = 'globex'`)
+	execTenant(t, h, "acme", `DELETE FROM tasks WHERE id = $1`, acmeTask)
+	if got := central(t, h, `SELECT count(*)::text FROM task_comments WHERE tenant_id = 'acme'`); got != "0" {
+		t.Fatalf("acme's comments after it deleted its task: %s, want 0: the cascade takes them", got)
+	}
+	if got := central(t, h, `SELECT count(*)::text FROM task_comments WHERE tenant_id = 'globex'`); got != globexBefore {
+		t.Fatalf("globex's comments after acme's delete: %s, want the %s it had: the delete reached another tenant", got, globexBefore)
 	}
 }
 

@@ -81,12 +81,15 @@ func main() {
 	log.Fatal(http.ListenAndServe(":8080", srv.routes()))
 }
 
-// verifyAtStartup is the loud startup check, and it takes the table list
-// from the catalog rather than naming tables: one a later migration adds
-// without protection is reported too. The control plane holds no tenant
-// rows and is listed as shared; everything else is held to every check.
+// startupCheck is what the service verifies at startup: the loud startup
+// check, and it takes the table list from the catalog rather than naming
+// tables: one a later migration adds without protection is reported too.
+// The control plane holds no tenant rows and is listed as shared;
+// everything else is held to every check.
+var startupCheck = tenancy.VerifyOptions{
+	Shared: []string{"tenants", "members"},
+}
+
 func verifyAtStartup(ctx context.Context, db *tenancy.DB) error {
-	return db.VerifyAll(ctx, tenancy.VerifyOptions{
-		Shared: []string{"tenants", "members"},
-	})
+	return db.VerifyAll(ctx, startupCheck)
 }
