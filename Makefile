@@ -2,7 +2,7 @@ BENCHTIME ?= 1s
 FUZZTIME ?= 30s
 FUZZMINIMIZETIME ?= 5s
 
-.PHONY: test bench bench-stat fuzz lint fmt tidy
+.PHONY: test bench bench-stat fuzz lint apidiff fmt tidy
 
 test: ## Run the full suite (each test binary starts a throwaway PostgreSQL; needs Docker)
 	go test -race -count=1 ./...
@@ -22,6 +22,9 @@ fuzz: ## Fuzz tenant IDs for FUZZTIME (default 30s); seeds run in make test
 lint: ## go vet plus a gofmt drift check
 	go vet ./...
 	@test -z "$$(gofmt -l .)" || (gofmt -l . && echo 'files need gofmt: run make fmt' && exit 1)
+
+apidiff: ## Fail on an incompatible API change against the latest tag
+	@scripts/apidiff.sh
 
 fmt: ## Format all Go sources
 	gofmt -w .
