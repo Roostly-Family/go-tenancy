@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,14 +59,31 @@ const defaultSchema = "public"
 // not examined at all, and neither is any view. VerifyAll takes the list
 // from the catalog instead and checks every table, view and materialized
 // view in a schema.
+//
+// For the same checks as a report a pipeline can archive, see
+// VerifyWithReport.
 func (db *DB) Verify(ctx context.Context, tables ...string) error {
+	_, err := db.VerifyWithReport(ctx, tables...)
+	return err
+}
+
+// VerifyWithReport runs Verify and returns what it found as a Report
+// beside the error Verify returns: the same error, so a caller that looks
+// no further than it fails the same way, and for the caller that archives
+// the report every check that ran, passes included. Verify is this method
+// with the report dropped.
+//
+// The report is nil when the run stopped on a read that failed; the error
+// then says what stopped it. Otherwise the findings that are not passes
+// are the lines of the error, in its order.
+func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, error) {
 	if len(tables) == 0 {
-		return errors.New("tenancy: verify: no tables given")
+		return nil, errors.New("tenancy: verify: no tables given")
 	}
 
-	var v verifier
+	v := verifier{cfg: db.cfg, started: time.Now(), tables: slices.Clone(tables), findings: []Finding{}}
 	err := db.Central(ctx, func(tx pgx.Tx) error {
-		v = verifier{tx: tx, cfg: db.cfg}
+		v.tx = tx
 		if err := v.checkLogin(ctx); err != nil {
 			return err
 		}
@@ -86,9 +104,9 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 		// "tenancy: verify"; a transaction that could not begin, scope or
 		// commit carries its own "tenancy:" context. Wrapping here would
 		// prefix either a second time.
-		return err
+		return nil, err
 	}
-	return db.report(ctx, &v)
+	return db.prove(ctx, &v)
 }
 
 // VerifyOptions configures VerifyAll.
@@ -156,25 +174,46 @@ type VerifyOptions struct {
 // Like Verify, VerifyAll assumes the reference schema's tenant_id column
 // and only reads. It does not examine foreign tables, or anything outside
 // Schemas.
+//
+// For the same checks as a report a pipeline can archive, see
+// VerifyAllWithReport.
 func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
+	_, err := db.VerifyAllWithReport(ctx, opts)
+	return err
+}
+
+// VerifyAllWithReport runs VerifyAll and returns what it found as a
+// Report beside the error VerifyAll returns, as VerifyWithReport does for
+// Verify: the same error, and every check that ran with its outcome.
+//
+// The report is nil when the run stopped on a read that failed; the error
+// then says what stopped it. Otherwise the findings that are not passes
+// are the lines of the error, in its order.
+func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
 	schemas := opts.Schemas
 	if len(schemas) == 0 {
 		schemas = []string{defaultSchema}
 	}
 
-	var v verifier
+	v := verifier{
+		cfg:      db.cfg,
+		started:  time.Now(),
+		schemas:  slices.Clone(schemas),
+		shared:   slices.Clone(opts.Shared),
+		findings: []Finding{},
+	}
 	err := db.Central(ctx, func(tx pgx.Tx) error {
-		v = verifier{tx: tx, cfg: db.cfg}
+		v.tx = tx
 		if err := v.checkLogin(ctx); err != nil {
 			return err
 		}
 		return v.checkCatalog(ctx, schemas, opts.Shared)
 	})
 	if err != nil {
-		// Not wrapped, for the reason Verify gives.
-		return err
+		// Not wrapped, for the reason VerifyWithReport gives.
+		return nil, err
 	}
-	return db.report(ctx, &v)
+	return db.prove(ctx, &v)
 }
 
 // verifier carries one verification's state: the central transaction the
@@ -183,6 +222,14 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 type verifier struct {
 	tx  pgx.Tx
 	cfg Config
+
+	// started is when the verification began.
+	started time.Time
+	// tables are the tables Verify was named; schemas and shared are the
+	// schemas VerifyAll was given, the default included, and its shared
+	// entries.
+	tables          []string
+	schemas, shared []string
 
 	// login is the role the connection logged in as. Switching roles
 	// leaves it unchanged.
@@ -197,21 +244,88 @@ type verifier struct {
 	// reports it: the major version times 10000, plus the minor release.
 	serverVersionNum int
 
+	// problems are the faults and the checks that could not decide, in
+	// the order the error joins them. findings holds each of them too,
+	// beside the checks that passed: fail and errored add to both, so the
+	// error and the report cannot disagree.
 	problems []error
+	findings []Finding
+
 	// held are the tenant tables that hold rows. The probes that prove
 	// them follow the catalog checks, each in its own transaction.
 	held []tableRef
 }
 
-// report proves the tables that hold rows and joins everything the
-// verification found into the error it returns.
-func (db *DB) report(ctx context.Context, v *verifier) error {
-	sentinel := TenantID(fmt.Sprintf("tenancy-verify-%d", time.Now().UnixNano()))
-	problems := v.problems
-	for _, t := range v.held {
-		problems = append(problems, db.probeTable(ctx, t, sentinel)...)
+// pass records a check that held on object, as far as role is concerned.
+func (v *verifier) pass(check Check, object string, role Role) {
+	v.findings = append(v.findings, Finding{Check: check, Object: object, Role: role, Outcome: OutcomePass})
+}
+
+// fail records a check that found a fault. problem is the finding's line
+// of the error, and its Message.
+func (v *verifier) fail(check Check, object string, role Role, problem error) {
+	v.record(check, object, role, OutcomeFail, problem)
+}
+
+// errored records a check that could not decide, with the read's error:
+// one that could not run never reads as one that passed.
+func (v *verifier) errored(check Check, object string, role Role, problem error) {
+	v.record(check, object, role, OutcomeError, problem)
+}
+
+func (v *verifier) record(check Check, object string, role Role, outcome Outcome, problem error) {
+	v.problems = append(v.problems, problem)
+	v.findings = append(v.findings, Finding{Check: check, Object: object, Role: role, Outcome: outcome, Message: problem.Error()})
+}
+
+// verdict records the outcome of one check: a pass when problem is nil,
+// and the fault otherwise.
+func (v *verifier) verdict(check Check, object string, role Role, problem error) {
+	if problem == nil {
+		v.pass(check, object, role)
+		return
 	}
-	return errors.Join(problems...)
+	v.fail(check, object, role, problem)
+}
+
+// when is the finding for a check whose fault is present — a superuser,
+// a TRUNCATE grant — and nil when it is not.
+func when(present bool, format string, args ...any) error {
+	if !present {
+		return nil
+	}
+	return fmt.Errorf(format, args...)
+}
+
+// report is what the verification found: the run's header from what it
+// was asked and read, and every check with its outcome.
+func (v *verifier) report() *Report {
+	r := &Report{
+		Time:        v.started.UTC(),
+		Login:       v.login.name,
+		TenantRole:  v.cfg.TenantRole,
+		CentralRole: v.cfg.CentralRole,
+		Setting:     v.cfg.Setting,
+		Tables:      v.tables,
+		Schemas:     v.schemas,
+		Shared:      v.shared,
+		Findings:    v.findings,
+	}
+	if v.serverVersionNum > 0 {
+		r.Server = serverRelease(v.serverVersionNum)
+	}
+	return r
+}
+
+// prove runs the probes on the tables that hold rows, then joins
+// everything the verification found into the error it returns, beside the
+// report of it.
+func (db *DB) prove(ctx context.Context, v *verifier) (*Report, error) {
+	sentinel := TenantID(fmt.Sprintf("tenancy-verify-%d", time.Now().UnixNano()))
+	for _, t := range v.held {
+		db.probeTable(ctx, v, t, sentinel)
+	}
+	return v.report(), errors.Join(v.problems...)
 }
 
 // tableRef is one table as the checks address it. The fields are separate

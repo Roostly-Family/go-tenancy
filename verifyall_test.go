@@ -62,12 +62,12 @@ func healthyAllQueries() []queryResult {
 	}
 }
 
-// requireSpent fails when a script has answers left: VerifyAll made
+// requireSpent fails when a script has answers left: the check made
 // fewer reads than the test expected.
 func requireSpent(t *testing.T, fake *fakeTx) {
 	t.Helper()
 	if len(fake.rows) != 0 || len(fake.queries) != 0 {
-		t.Fatalf("VerifyAll left %d row answers and %d query answers unused: it made fewer reads than scripted", len(fake.rows), len(fake.queries))
+		t.Fatalf("%s left %d row answers and %d query answers unused", t.Name(), len(fake.rows), len(fake.queries))
 	}
 }
 
@@ -611,7 +611,7 @@ func TestSharedTables(t *testing.T) {
 		{"a plain name in two schemas", []string{"members"}, nil, `"members" is listed as shared and names a table in 2 schemas (billing, public); qualify it as schema.table`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			exempt, problems := sharedTables(rels, tc.shared)
+			exempt, entries := sharedTables(rels, tc.shared)
 
 			if len(exempt) != len(tc.exempt) {
 				t.Fatalf("Shared %v exempted %d relations, want %d", tc.shared, len(exempt), len(tc.exempt))
@@ -619,6 +619,26 @@ func TestSharedTables(t *testing.T) {
 			for _, oid := range tc.exempt {
 				if !exempt[oid] {
 					t.Fatalf("Shared %v did not exempt relation %d", tc.shared, oid)
+				}
+			}
+			// Each entry comes back under its name, in the order given:
+			// a clean one exempts what it matched, and any other exempts
+			// nothing.
+			if len(entries) != len(tc.shared) {
+				t.Fatalf("Shared %v came back as %d entries, want one per name", tc.shared, len(entries))
+			}
+			var problems []error
+			for i, e := range entries {
+				if e.name != tc.shared[i] {
+					t.Fatalf("entry %d came back as %q, want %q", i, e.name, tc.shared[i])
+				}
+				for _, oid := range e.matched {
+					if exempt[oid] != (e.problem == nil) {
+						t.Fatalf("%q matched relation %d and exempts it: %v, want one or the other", e.name, oid, e.problem)
+					}
+				}
+				if e.problem != nil {
+					problems = append(problems, e.problem)
 				}
 			}
 			switch {

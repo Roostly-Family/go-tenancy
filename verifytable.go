@@ -12,7 +12,8 @@ import (
 // checkTable runs the catalog checks for one table and returns its row
 // count, 0 when there are none to count. The error is a read that
 // failed: the caller stops there, because a check that could not run must
-// never read as a check that passed.
+// never read as a check that passed. Each answer is recorded as the
+// outcome of its check, for the report.
 func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	var kind, schema string
 	var rls, forced bool
@@ -27,23 +28,21 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 		[]any{&kind, &schema, &rls, &forced}, &owner, &held)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q does not exist", t.name))
+		v.fail(CheckTableExists, t.name, "", fmt.Errorf("tenancy: verify: table %q does not exist", t.name))
 		return 0, nil
 	case err != nil:
 		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 	}
+	v.pass(CheckTableExists, t.name, "")
 
 	if kind != "r" && kind != "p" {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: %q is not a table", t.name))
+		v.fail(CheckTableKind, t.name, "", fmt.Errorf("tenancy: verify: %q is not a table", t.name))
 		return 0, nil
 	}
+	v.pass(CheckTableKind, t.name, "")
 	v.checkPrivileges(t.name, owner, held)
-	if !rls {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", t.name, t.name))
-	}
-	if !forced {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", t.name, t.name))
-	}
+	v.verdict(CheckRLSEnabled, t.name, "", when(!rls, "tenancy: verify: row level security is not enabled on table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", t.name, t.name))
+	v.verdict(CheckRLSForced, t.name, "", when(!forced, "tenancy: verify: row level security is not forced on table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", t.name, t.name))
 	if kind == "p" {
 		if err := v.checkPartitions(ctx, t); err != nil {
 			return 0, err
@@ -55,15 +54,13 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	// name alone a same-named table in any other schema answered for this
 	// one: its policies passed a table that had none, and its faults were
 	// reported against a table that was in order.
-	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+	for _, role := range v.switchedInto() {
 		var n int
 		if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname = $3 AND tablename = $1 AND $2::name = ANY(roles)`,
-			t.plain, role, schema).Scan(&n); err != nil {
+			t.plain, role.name, schema).Scan(&n); err != nil {
 			return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 		}
-		if n == 0 {
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.name, role, role))
-		}
+		v.verdict(CheckPolicy, t.name, role.position, when(n == 0, "tenancy: verify: table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.name, role.name, role.name))
 	}
 
 	var public int
@@ -72,9 +69,7 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	if err := v.tx.QueryRow(ctx, q, args...).Scan(&public); err != nil {
 		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 	}
-	if public > 0 {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has a policy bound TO PUBLIC, which applies to every role and defeats tenant isolation", t.name))
-	}
+	v.verdict(CheckPolicyPublic, t.name, "", when(public > 0, "tenancy: verify: table %q has a policy bound TO PUBLIC, which applies to every role and defeats tenant isolation", t.name))
 
 	// The deny for the bare login. With the default INHERIT the login
 	// matches the permissive policies through its memberships, so the
@@ -92,13 +87,14 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	if err := v.tx.QueryRow(ctx, q, args...).Scan(&restrictive); err != nil {
 		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 	}
-	if restrictive == 0 {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has no restrictive policy for the login role %q: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON %s AS RESTRICTIVE TO %s USING (false))", t.name, v.login.name, t.name, v.login.quoted))
-	}
+	v.verdict(CheckRestrictivePolicy, t.name, RoleLogin, when(restrictive == 0, "tenancy: verify: table %q has no restrictive policy for the login role %q: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON %s AS RESTRICTIVE TO %s USING (false))", t.name, v.login.name, t.name, v.login.quoted))
 
+	// The count only decides whether the probes run, so it is no check of
+	// the schema: it is reported when it fails, and then as a check that
+	// could not decide.
 	var total int64
 	if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&total); err != nil {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
+		v.errored(CheckRowCount, t.name, "", fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
 	}
 	return total, nil
 }
@@ -150,22 +146,17 @@ func (v *verifier) checkPartitions(ctx context.Context, t tableRef) error {
 	}
 	for _, p := range partitions {
 		v.checkPrivileges(p.name, p.owner, p.held)
-		if !p.rls {
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on partition %q of table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", p.name, t.name, p.name))
-		}
-		if !p.forced {
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on partition %q of table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", p.name, t.name, p.name))
-		}
+		v.verdict(CheckRLSEnabled, p.name, "", when(!p.rls, "tenancy: verify: row level security is not enabled on partition %q of table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", p.name, t.name, p.name))
+		v.verdict(CheckRLSForced, p.name, "", when(!p.forced, "tenancy: verify: row level security is not forced on partition %q of table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", p.name, t.name, p.name))
 	}
 	return nil
 }
 
 // probeTable proves the wiring end to end on a table that holds rows:
 // under the tenant role, an existing tenant sees exactly its own rows and
-// an unknown tenant sees none.
-func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []error {
-	var problems []error
-
+// an unknown tenant sees none. Each outcome is recorded: a probe whose
+// read fails is a check that could not decide, never one that passed.
+func (db *DB) probeTable(ctx context.Context, v *verifier, t tableRef, sentinel TenantID) {
 	var probeTenant string
 	err := db.Central(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT tenant_id FROM `+t.ident+` LIMIT 1`).Scan(&probeTenant)
@@ -173,19 +164,20 @@ func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []e
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "42703" {
-			problems = append(problems, fmt.Errorf("tenancy: verify: table %q has no tenant_id column; Verify assumes the reference schema", t.name))
+			v.fail(CheckTenantIDColumn, t.name, "", fmt.Errorf("tenancy: verify: table %q has no tenant_id column; Verify assumes the reference schema", t.name))
 		} else {
-			problems = append(problems, fmt.Errorf("tenancy: verify: table %q: reading a probe tenant: %w", t.name, err))
+			v.errored(CheckProbeExisting, t.name, RoleTenant, fmt.Errorf("tenancy: verify: table %q: reading a probe tenant: %w", t.name, err))
 		}
-		return problems
+		return
 	}
+	v.pass(CheckTenantIDColumn, t.name, "")
 
 	var centralCount int64
 	if err := db.Central(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident+` WHERE tenant_id = $1`, probeTenant).Scan(&centralCount)
 	}); err != nil {
-		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: counting the probe tenant: %w", t.name, err))
-		return problems
+		v.errored(CheckProbeExisting, t.name, RoleTenant, fmt.Errorf("tenancy: verify: table %q: counting the probe tenant: %w", t.name, err))
+		return
 	}
 
 	// Positive probe: the real tenant must see exactly its own rows.
@@ -195,23 +187,18 @@ func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []e
 	if err := db.begin(ctx, pgx.TxOptions{}, TenantID(probeTenant), db.cfg.TenantRole, func(tx Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&seen)
 	}); err != nil {
-		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: probing as the tenant role: %w", t.name, err))
-		return problems
+		v.errored(CheckProbeExisting, t.name, RoleTenant, fmt.Errorf("tenancy: verify: table %q: probing as the tenant role: %w", t.name, err))
+		return
 	}
-	if seen != centralCount {
-		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: the tenant role sees %d of %d rows for an existing tenant; the policy does not match the configured setting %q", t.name, seen, centralCount, db.cfg.Setting))
-	}
+	v.verdict(CheckProbeExisting, t.name, RoleTenant, when(seen != centralCount, "tenancy: verify: table %q: the tenant role sees %d of %d rows for an existing tenant; the policy does not match the configured setting %q", t.name, seen, centralCount, db.cfg.Setting))
 
 	// Negative probe: an unknown tenant must see nothing.
 	var leaked int64
 	if err := db.begin(ctx, pgx.TxOptions{}, sentinel, db.cfg.TenantRole, func(tx Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&leaked)
 	}); err != nil {
-		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: probing as an unknown tenant: %w", t.name, err))
-		return problems
+		v.errored(CheckProbeUnknown, t.name, RoleTenant, fmt.Errorf("tenancy: verify: table %q: probing as an unknown tenant: %w", t.name, err))
+		return
 	}
-	if leaked != 0 {
-		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: the tenant role sees %d rows for an unknown tenant", t.name, leaked))
-	}
-	return problems
+	v.verdict(CheckProbeUnknown, t.name, RoleTenant, when(leaked != 0, "tenancy: verify: table %q: the tenant role sees %d rows for an unknown tenant", t.name, leaked))
 }
