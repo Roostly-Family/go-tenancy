@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -284,6 +285,66 @@ func TestStatsAndReminders(t *testing.T) {
 	}
 	if open["acme"] != 1 || open["globex"] != 1 {
 		t.Fatalf("reminders = %v, want one open task per tenant", open)
+	}
+}
+
+// TestStartupCheckPassesOnTheExample: the schema the example ships — the
+// shared control plane and the protected tasks table, with a task in it
+// — passes the check main runs at startup. The same check reports a
+// table no call names, where Verify(ctx, "tasks") passes, and refuses
+// once the deny for the bare login is dropped.
+func TestStartupCheckPassesOnTheExample(t *testing.T) {
+	h := tenancytest.New(t)
+	if err := migrate(t.Context(), h.Super); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// A task, so the end-to-end probes have a row to measure.
+	store := &TaskStore{db: h.DB}
+	if err := h.Tx(tenancy.WithTenant(t.Context(), "acme"), func(tx tenancy.Tx) error {
+		_, err := store.Create(t.Context(), tx, "one")
+		return err
+	}); err != nil {
+		t.Fatalf("create a task as acme: %v", err)
+	}
+
+	if err := verifyAtStartup(t.Context(), h.DB); err != nil {
+		t.Fatalf("the startup check on the example schema: %v", err)
+	}
+
+	// A table no call names — a later migration that forgot the policies.
+	// Only the catalog-wide check sees it; Verify(ctx, "tasks") does not.
+	// The central role is given its SELECT, or the row count could not
+	// run.
+	if _, err := h.Super.Exec(t.Context(), `CREATE TABLE audit_log (
+		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		tenant_id text NOT NULL,
+		note text NOT NULL
+	)`); err != nil {
+		t.Fatalf("create an unprotected table: %v", err)
+	}
+	if _, err := h.Super.Exec(t.Context(), `GRANT SELECT ON audit_log TO tenant_admin`); err != nil {
+		t.Fatalf("grant the central role its read: %v", err)
+	}
+	if err := verifyAtStartup(t.Context(), h.DB); err == nil || !strings.Contains(err.Error(), `row level security is not enabled on table "public.audit_log"`) {
+		t.Fatalf("the startup check must report the table nobody named, got %v", err)
+	}
+	if _, err := h.Super.Exec(t.Context(), `DROP TABLE audit_log`); err != nil {
+		t.Fatalf("drop the unprotected table: %v", err)
+	}
+	if err := verifyAtStartup(t.Context(), h.DB); err != nil {
+		t.Fatalf("the startup check once the table is gone: %v", err)
+	}
+
+	// The fault: without the restrictive policy, a query that skips the
+	// role switch reads every tenant's tasks.
+	if _, err := h.Super.Exec(t.Context(), `DROP POLICY bare_login_deny ON tasks`); err != nil {
+		t.Fatalf("drop the deny: %v", err)
+	}
+	if err := verifyAtStartup(t.Context(), h.DB); err == nil || !strings.Contains(err.Error(), "bare_login_deny") {
+		t.Fatalf("the startup check must report the missing deny with its fix, got %v", err)
 	}
 }
 

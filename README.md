@@ -6,7 +6,7 @@ One database, one schema, a `tenant_id` column on every tenant table. The packag
 
 - **Transaction-scoped by construction.** Every tenant-scoped unit of work runs inside a transaction whose first statements switch into the tenant role and set the tenant identifier with `set_config(..., true)`. The setting dies at `COMMIT`/`ROLLBACK`, so a pooled connection can never inherit the previous request's tenant, and the pattern stays correct behind PgBouncer in transaction mode.
 - **Loud failures.** A missing tenant is `tenancy.ErrNoTenant` before the database is touched — never a silent zero-row result.
-- **Verifiable.** `db.Verify` turns the silent failure modes of RLS — a superuser connection, a table without `FORCE`, a policy bound to `PUBLIC`, a role never granted — into startup errors.
+- **Verifiable.** `db.Verify` turns the silent failure modes of RLS — a superuser connection, a table without `FORCE`, a policy bound to `PUBLIC`, a role never granted — into startup errors, and `db.VerifyAll` runs them on every table in the schema, not only the ones a call names.
 - **Compile-time tenancy.** Callbacks receive a `tenancy.Tx` that satisfies `pgx.Tx` (and sqlc's `DBTX`), so repositories can *require* a tenanted transaction in their signatures.
 - **Central access, explicit.** Cross-tenant queries run under a separate role via `DB.Central`, and the bare login role is denied by a restrictive policy, so code that bypasses the package sees nothing.
 
@@ -118,7 +118,7 @@ tenantScoped := tenancy.Middleware(
             return assertMembership(ctx, db, auth.FromContext(ctx), id) // one Central query
         },
     ),
-    tenancy.Subdomain("example.com"), // DNS-bound: acme.example.com, no check needed
+    tenancy.Subdomain("example.com"), // the host names the tenant; safe alone only with host-scoped sessions
 )(authenticatedRoutes(db))
 
 mux.Handle("/api/", tenantScoped)
@@ -177,13 +177,17 @@ Each tenant gets its own transaction; the first error stops the run, wrapped wit
 
 ### Verify at startup
 
-RLS failure is silence: a superuser connection, a table someone forgot to `FORCE`, a policy bound to `PUBLIC` — every query still succeeds, isolation just quietly does not exist. One call at startup (or in a health check) turns all of it into errors, including an end-to-end probe that an existing tenant sees exactly its own rows and an unknown tenant sees none. It checks the roles as well: the login role must be able to switch into each configured role, so on PostgreSQL 16 and newer a membership granted `WITH SET FALSE` is reported with the `GRANT tenant_app TO app_user WITH SET TRUE` that restores it, since running the plain `GRANT` again changes nothing; on PostgreSQL 15 and older it asks for membership, which is the right to `SET ROLE` there. Neither configured role is a superuser, has `BYPASSRLS`, or lets the tenant role reach the central one; the login role and both configured roles hold no `TRUNCATE` on the tables and own none of them, since `TRUNCATE` ignores row-level security and an owner can switch it off; and every table keeps the restrictive policy that leaves a query outside `db.Tx` with nothing.
+RLS failure is silence: a superuser connection, a table someone forgot to `FORCE`, a policy bound to `PUBLIC` — every query still succeeds, isolation just quietly does not exist. One call at startup (or in a health check) turns all of it into errors, including an end-to-end probe that an existing tenant sees exactly its own rows and an unknown tenant sees none. It checks the roles as well: the login role must be able to switch into each configured role, so on PostgreSQL 16 and newer a membership granted `WITH SET FALSE` is reported with the `GRANT tenant_app TO app_user WITH SET TRUE` that restores it, since running the plain `GRANT` again changes nothing; on PostgreSQL 15 and older it asks for membership, which is the right to `SET ROLE` there. Neither configured role is a superuser, has `BYPASSRLS`, or lets the tenant role reach the central one; the login role and both configured roles hold no `TRUNCATE` on the tables and own none of them, since `TRUNCATE` ignores row-level security and an owner can switch it off; and every table keeps the restrictive policy that leaves a query outside `db.Tx` with nothing. The server must also carry the fixes for CVE-2024-10976 — PostgreSQL 17.1, 16.5, 15.9, 14.14, 13.17 or 12.21 — since every transaction switches roles on a connection that caches plans, and before those fixes a cached plan could keep the policies of the role it was planned under; PostgreSQL 11 and older, which never received the fix, are reported too.
 
 ```go
-if err := db.Verify(ctx, "invoices", "customers"); err != nil {
+if err := db.VerifyAll(ctx, tenancy.VerifyOptions{
+	Shared: []string{"tenants", "members"}, // tables that hold no tenant rows
+}); err != nil {
     log.Fatalf("tenancy is not enforced: %v", err)
 }
 ```
+
+`Verify` examines only the tables it is named, and a list drifts: a tenant table missing from its migration and from the call is readable by every tenant through the tenant role, and nothing reports it. `VerifyAll` reads the list from the catalog instead and holds every table in the schema to the checks above — and to the ones a list never reaches: a view the tenant role can read over a tenant table must be a `security_invoker` view, the tenant role must hold no `SELECT` on a materialized view, and every partition must carry `ENABLE` and `FORCE` of its own. List in `Shared` the tables that hold no tenant rows — a tenants directory, a members table — and nothing else: an entry that matches no table is reported, and every other table is held to the tenant checks. `Verify` stays for a named list, as in a test that seeds a fault on one table.
 
 ### The SSO + tenant picker flow
 
@@ -201,7 +205,7 @@ make test          # full suite; each test binary starts a throwaway PostgreSQL
 make fuzz          # search 30s for a tenant ID that escapes its scope
 ```
 
-`make test` needs Docker. Each test binary starts its own `postgres:17-alpine` through [testcontainers-go](https://golang.testcontainers.org/) and removes it when it exits, so nothing persists between runs and CI takes the same path as a local one. Without a reachable Docker daemon the suite fails rather than skipping: a skipped isolation proof reads as a passed one. To run against a server instead, set `TEST_DATABASE_URL` to a DSN the suite may create roles and databases on. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it. Tenant IDs are client-controlled data, so the suite also proves they are inert: injection payloads, near-misses of another tenant's ID, unicode, and 10KB values each see exactly their own rows — and `make fuzz` turns that proof into a search, with Go's fuzzer generating IDs and every one held to the same property.
+`make test` needs Docker. Each test binary starts its own `postgres:17-alpine` through [testcontainers-go](https://golang.testcontainers.org/). This package's binary stops its container when it exits, and a binary built on `tenancytest` leaves that to the testcontainers reaper, which removes it after the process ends, so nothing persists between runs and CI takes the same path as a local one. Without a reachable Docker daemon the suite fails rather than skipping: a skipped isolation proof reads as a passed one. To run against a server instead, set `TEST_DATABASE_URL` to a DSN the suite may create roles and databases on. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it. Tenant IDs are client-controlled data, so the suite also proves they are inert: injection payloads, near-misses of another tenant's ID, unicode, and 10KB values each see exactly their own rows — and `make fuzz` turns that proof into a search, with Go's fuzzer generating IDs and every one held to the same property.
 
 ### Your application
 
@@ -230,11 +234,11 @@ Rollback mode runs on a single connection (sequential tests only) and ignores tr
 
 ## Security notes
 
-- **Client-controlled tenant sources.** `Header` and `Cookie` values come from the client. Always wrap them in `Validating` with a membership check; `Subdomain` is DNS-bound and needs none. `tenancy.WithTenant` itself performs no authorization — the tenant in the context is whatever your code put there.
+- **Client-controlled tenant sources.** `Header` and `Cookie` values come from the client. Always wrap them in `Validating` with a membership check. `Subdomain` needs none only when the host itself carries the authorization: a session scoped to that host, or a sign-in that checks membership. The `Host` header is the client's too, so a session shared across subdomains makes `Subdomain` a client-controlled source like the others — wrap it as well. `tenancy.WithTenant` itself performs no authorization — the tenant in the context is whatever your code put there.
 - **Membership is checked once, at resolution.** If a user is removed from a tenant mid-request, the change is not re-checked before `Tx` runs. Window is request-lifetime; re-check inside the transaction if your threat model needs it.
 - **Large objects bypass RLS.** `pg_largeobject` is a shared catalog with no tenant policies. Anything routed through `tx.LargeObjects()` is not tenant-isolated.
 - **HTTP caching.** When the tenant resolves from a cookie or header, responses must not be served from a shared cache without a matching `Vary` header — otherwise tenant A's cached response can reach tenant B. Subdomain-based tenants are in the host, which caches already key on.
-- **Never connect as a superuser or `BYPASSRLS` role**, and keep migrations on a separate role from the service login. `Verify` checks all of this at startup.
+- **Never connect as a superuser or `BYPASSRLS` role**, and keep migrations on a separate role from the service login. `Verify` and `VerifyAll` check all of this at startup.
 - **RLS fails silently by design.** Cross-tenant reads and updates return zero rows without error; cross-tenant *inserts* raise `42501`. Return the same response for every tenant lookup failure so identifiers cannot be probed.
 
 ## Performance
@@ -259,13 +263,13 @@ What each benchmark measures:
 | `TxInsert` / `CentralQuery` | representative write and central read |
 | `ParallelTenants` | concurrent tenants on the shared pool; what isolation costs under contention |
 | `TxQueries/{1,10,50}` | how the fixed scope overhead amortizes across queries in one transaction |
-| `TxQueriesStickyRole` | the plan-cache invalidation control (see findings) |
+| `TxQueriesStickyRole` | the role-switch control (see findings) |
 | `TxQueryFloor` | begin, scope and the query in one batch, then commit — the two-round-trip floor, hand-rolled; what is still on the table |
 | `TenReads/{sequenced,batched}` | the application-level batching win |
 
 Measured findings (local: Postgres 17 in Docker on an M4, ~75µs per round trip; your numbers scale with your network):
 
-- **The tenancy overhead is round trips, nothing else.** A tenanted unit of work costs two round trips beyond a bare pooled statement — the batched `BEGIN` and scope, then the `COMMIT` — and nothing measurable on top: `TxQuery` 245µ vs `RawTxQuery` 227µ. The plan-cache invalidation from switching roles every transaction — Postgres replans on role change — was isolated with the sticky-role control and measured at **effectively zero**: no optimization is warranted, and the control stays in the suite so the claim can be re-verified.
+- **The tenancy overhead is round trips, nothing else.** A tenanted unit of work costs two round trips beyond a bare pooled statement — the batched `BEGIN` and scope, then the `COMMIT` — and nothing measurable on top: `TxQuery` 245µ vs `RawTxQuery` 227µ. Switching roles every transaction was isolated with the sticky-role control and measured at **effectively zero**: no optimization is warranted, and the control stays in the suite so the claim can be re-verified. The control was built to price plan invalidation; the PostgreSQL source shows there is none for this pattern — a cached plan is redone when the role it was planned for is not the one executing it, so a statement that always runs under `tenant_app` keeps its plan across transactions, and only a statement that runs under both the tenant and the central role is replanned — and the measurement agrees. The suite does not yet measure that last case.
 - **Batching is the big lever.** Ten reads pipelined through one `tx.SendBatch` ran **3.2× faster** than the same reads one at a time (297µ vs 947µ) — that saving belongs to the application. The library's own slice is the batched begin: measured against a `BEGIN` followed by the scope, it made a small read **20% faster** (308µ → 245µ), an empty transaction **33% faster** (228µ → 154µ), and concurrent tenants under load 19% faster. One round trip is left on a single-statement transaction; `TxQueryFloor` hand-rolls it at 180µ, and the design notes say why it is not built.
 - **The parallel path is I/O-bound.** Profiling `ParallelTenants` shows syscall and kqueue wait dominating (62% flat), with pgx's connection reader as the only library frame — the package's own CPU cost is invisible. Headroom is in round trips, not Go code.
 

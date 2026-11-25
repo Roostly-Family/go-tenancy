@@ -72,11 +72,21 @@ func main() {
 
 	// The loud startup check: if the database does not enforce tenancy,
 	// refuse to serve.
-	if err := db.Verify(ctx, "tasks"); err != nil {
+	if err := verifyAtStartup(ctx, db); err != nil {
 		log.Fatalf("tenancy is not enforced: %v", err)
 	}
 
 	srv := newServer(db)
 	log.Println("tasklist listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", srv.routes()))
+}
+
+// verifyAtStartup is the loud startup check, and it takes the table list
+// from the catalog rather than naming tables: one a later migration adds
+// without protection is reported too. The control plane holds no tenant
+// rows and is listed as shared; everything else is held to every check.
+func verifyAtStartup(ctx context.Context, db *tenancy.DB) error {
+	return db.VerifyAll(ctx, tenancy.VerifyOptions{
+		Shared: []string{"tenants", "members"},
+	})
 }
