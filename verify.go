@@ -50,7 +50,8 @@ const defaultSchema = "public"
 // under the tenant role with an existing tenant's identifier set, the
 // visible row count must equal the central count, and with an unknown
 // tenant identifier it must be zero. Empty tables skip the dynamic probe:
-// there is nothing to prove against.
+// there is nothing to prove against. A table whose rows the central role
+// cannot count is reported as such, and the checks go on.
 //
 // Verify assumes the reference schema's tenant_id column, and it only
 // reads: it never writes to your tables.

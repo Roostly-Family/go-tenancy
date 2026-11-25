@@ -580,6 +580,91 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 	}
 }
 
+// TestVerifyCountsRowsInsideASavepoint: the row count is the one read of
+// the catalog checks that touches a table, and the central role may hold
+// no SELECT on it. Each count opens a savepoint, and a failed one rolls
+// back to it, so that it costs its own finding and nothing else. A count
+// that succeeds releases nothing: the commit does.
+func TestVerifyCountsRowsInsideASavepoint(t *testing.T) {
+	// A healthy table: the savepoint, and nothing else.
+	fake := &fakeTx{rows: healthyRows()}
+	if err := New(&fakePool{tx: fake}, Config{}).Verify(t.Context(), "widgets"); err != nil {
+		t.Fatalf("Verify on a healthy schema: %v", err)
+	}
+	if got := strings.Join(fake.execSQL, "; "); got != "SAVEPOINT "+countSavepoint {
+		t.Fatalf("Verify asked the transaction to run %q, want the savepoint alone", got)
+	}
+
+	// The faulty run: events counts, countless fails and rolls back, and
+	// nocolumn counts after it. The two tables that are no tables never
+	// reach a count.
+	fake, tables := faultyVerify()
+	err := New(&fakePool{tx: fake}, Config{}).Verify(t.Context(), tables...)
+	if err == nil || err.Error() != verifyErrorText {
+		t.Fatalf("Verify returned %q, want the golden text", err)
+	}
+	want := strings.Join([]string{
+		"SAVEPOINT " + countSavepoint,
+		"SAVEPOINT " + countSavepoint,
+		"ROLLBACK TO SAVEPOINT " + countSavepoint,
+		"SAVEPOINT " + countSavepoint,
+	}, "; ")
+	if got := strings.Join(fake.execSQL, "; "); got != want {
+		t.Fatalf("Verify asked the transaction to run %q, want %q", got, want)
+	}
+}
+
+// TestVerifyStopsWhenASavepointFails: a savepoint that cannot be set, or
+// rolled back to, leaves a transaction that cannot go on. The run ends
+// there with the cause, as it does for any read that fails, and returns
+// no report.
+func TestVerifyStopsWhenASavepointFails(t *testing.T) {
+	errRollback := errors.New("rollback failed")
+	for _, tc := range []struct {
+		name   string
+		breaks func(rows []rowResult, execs *[]error)
+		want   string // text the error carries
+		cause  error  // reachable through it
+		unread int    // answers the run left, of the sixteen healthyRows scripts
+	}{
+		{
+			name:   "the savepoint cannot be set",
+			breaks: func(_ []rowResult, execs *[]error) { *execs = []error{errBoom} },
+			want:   `table "widgets": boom`,
+			cause:  errBoom,
+			unread: 5, // the count and the four probes
+		},
+		{
+			name: "the count fails and the rollback fails",
+			breaks: func(rows []rowResult, execs *[]error) {
+				rows[11] = rowResult{err: errBoom}
+				*execs = []error{nil, errRollback}
+			},
+			want:   `table "widgets": the count failed (boom) and the rollback to its savepoint failed: rollback failed`,
+			cause:  errRollback,
+			unread: 4, // the probes
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := healthyRows()
+			fake := &fakeTx{rows: rows}
+			tc.breaks(fake.rows, &fake.execs)
+			db := New(&fakePool{tx: fake}, Config{})
+
+			report, err := db.VerifyWithReport(t.Context(), "widgets")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, tc.cause) {
+				t.Fatalf("Verify returned %v, want it to carry %q and its cause", err, tc.want)
+			}
+			if report != nil {
+				t.Fatalf("Verify returned a report of %d findings from a run that stopped", len(report.Findings))
+			}
+			if got := len(fake.rows); got != tc.unread {
+				t.Fatalf("%d answers left unread, want %d: nothing ran after the failure", got, tc.unread)
+			}
+		})
+	}
+}
+
 // TestVerifyChecksPrivilegesOnPartitions: each partition is asked, on its
 // own, what the roles hold on it. A grant on one and the ownership of
 // another are reported against the partitions, with what ends them.

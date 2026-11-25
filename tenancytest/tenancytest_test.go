@@ -164,6 +164,49 @@ func TestRollbackAnswersTheBatchThatOnlyBegins(t *testing.T) {
 	}
 }
 
+// TestRollbackKeepsTheFindingsWhenACountFails: the central role may hold
+// no SELECT on a table. Verify counts a table's rows inside a savepoint
+// and rolls back to it when the count fails, so that one failed read
+// costs one finding. Inside a rollback bubble that savepoint nests in the
+// bubble's own, and the rest is still reported.
+func TestRollbackKeepsTheFindingsWhenACountFails(t *testing.T) {
+	h := tenancytest.New(t)
+	migrateItems(t, h)
+
+	// A table the central role cannot read, and one nobody protected.
+	for _, stmt := range []string{
+		`CREATE TABLE secret (id bigint, tenant_id text NOT NULL)`,
+		`CREATE TABLE notes (id bigint, tenant_id text NOT NULL)`,
+		`GRANT SELECT ON notes TO tenant_app, tenant_admin`,
+	} {
+		if _, err := h.Super.Exec(context.Background(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	want := []string{
+		`row level security is not enabled on table "public.notes"`,
+		`counting rows in table "public.secret": ERROR: permission denied for table secret (SQLSTATE 42501)`,
+	}
+	for _, inside := range []struct {
+		name  string
+		query func(tb testing.TB) error
+	}{
+		{"bubble", func(tb testing.TB) error {
+			return h.Rollback(tb).VerifyAll(context.Background(), tenancy.VerifyOptions{})
+		}},
+		{"pool", func(testing.TB) error { return h.VerifyAll(context.Background(), tenancy.VerifyOptions{}) }},
+	} {
+		t.Run(inside.name, func(t *testing.T) {
+			err := inside.query(t)
+			for _, text := range want {
+				if err == nil || !strings.Contains(err.Error(), text) {
+					t.Fatalf("VerifyAll must report %q, got %v", text, err)
+				}
+			}
+		})
+	}
+}
+
 func TestFreshDatabasePerCall(t *testing.T) {
 	h1 := tenancytest.New(t)
 	migrateItems(t, h1)
