@@ -309,20 +309,25 @@ func (f *fakeTx) Rollback(context.Context) error {
 	return nil
 }
 
-// scopes returns the scope statement of every batch the pool sent. Each
-// batch must be exactly a BEGIN — plain or with transaction options —
-// followed by that one statement.
+// scopes returns the scope statement of every batch the pool sent. A
+// batch is a BEGIN — plain or with transaction options — followed by that
+// one statement; or it is the BEGIN alone, for the transaction that reads
+// the roles before any switch, and its place here is nil.
 func scopes(t *testing.T, pool *fakePool) []*pgx.QueuedQuery {
 	t.Helper()
 	var out []*pgx.QueuedQuery
 	for _, b := range pool.batches {
 		q := b.QueuedQueries
-		if len(q) != 2 || !strings.HasPrefix(strings.ToLower(q[0].SQL), "begin") {
+		if (len(q) != 1 && len(q) != 2) || !strings.HasPrefix(strings.ToLower(q[0].SQL), "begin") {
 			var sqls []string
 			for _, qq := range q {
 				sqls = append(sqls, qq.SQL)
 			}
-			t.Fatalf("a batch sent to the pool is %v, want [begin <scope statement>]", sqls)
+			t.Fatalf("a batch sent to the pool is %v, want [begin] or [begin <scope statement>]", sqls)
+		}
+		if len(q) == 1 {
+			out = append(out, nil)
+			continue
 		}
 		out = append(out, q[1])
 	}
@@ -333,8 +338,8 @@ func scopes(t *testing.T, pool *fakePool) []*pgx.QueuedQuery {
 func scope(t *testing.T, pool *fakePool) *pgx.QueuedQuery {
 	t.Helper()
 	got := scopes(t, pool)
-	if len(got) != 1 {
-		t.Fatalf("the pool received %d batches, want 1", len(got))
+	if len(got) != 1 || got[0] == nil {
+		t.Fatalf("the pool received %d batches, want 1 with a scope statement", len(got))
 	}
 	return got[0]
 }
@@ -566,6 +571,95 @@ func TestCentralSetsRoleWithoutTenant(t *testing.T) {
 	}
 	if !tx.committed {
 		t.Fatal("Central transaction was not committed")
+	}
+}
+
+// TestUnscopedBeginsATransactionAndQueuesNothingAfterIt: the batch is the
+// BEGIN alone, its one result is all that is read, and fn runs in the
+// transaction the pool handed back, which commits when fn returns nil.
+func TestUnscopedBeginsATransactionAndQueuesNothingAfterIt(t *testing.T) {
+	var ops []string
+	tx := &fakeTx{ops: &ops}
+	// A second result is scripted. It must never be read.
+	pool := &fakePool{tx: tx, script: []batchResult{{tag: pgconn.NewCommandTag(beginTag)}, {err: errors.New("read past the BEGIN")}}}
+	db := New(pool, Config{})
+
+	var ran bool
+	err := db.unscoped(context.Background(), func(got pgx.Tx) error {
+		ran = true
+		if got != pgx.Tx(tx) {
+			return errors.New("fn did not get the transaction the batch began")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unscoped: %v", err)
+	}
+	if !ran || !tx.committed {
+		t.Fatalf("ran=%v committed=%v, want fn to run in the transaction and the transaction to commit", ran, tx.committed)
+	}
+	if len(pool.batches) != 1 || len(pool.batches[0].QueuedQueries) != 1 {
+		t.Fatalf("the pool received %d batches, want one of the BEGIN alone", len(pool.batches))
+	}
+	// The batch is closed before the transaction is used.
+	if got := strings.Join(ops, " "); got != "close commit" {
+		t.Fatalf("transaction timeline = %q, want %q", got, "close commit")
+	}
+}
+
+// TestUnscopedGivesFnItsOwnErrorAndRollsBack: as for Tx, what fn returns
+// is what unscoped returns, and the transaction does not commit.
+func TestUnscopedGivesFnItsOwnErrorAndRollsBack(t *testing.T) {
+	tx := &fakeTx{}
+	db := New(&fakePool{tx: tx}, Config{})
+
+	err := db.unscoped(context.Background(), func(pgx.Tx) error { return errors.New("boom") })
+	if err == nil || err.Error() != "boom" {
+		t.Fatalf("unscoped should return fn's error unchanged, got %v", err)
+	}
+	if tx.committed || !tx.rolledBack {
+		t.Fatalf("committed=%v rolledBack=%v, want a rollback", tx.committed, tx.rolledBack)
+	}
+}
+
+// TestUnscopedSurfacesWhatThePoolAnswers: a pool that cannot begin, one
+// whose first result is not BEGIN, one that hands back no transaction and
+// one whose batch will not close each fail the run before fn, with the
+// cause wrapped as a begin.
+func TestUnscopedSurfacesWhatThePoolAnswers(t *testing.T) {
+	sentinel := errors.New("the pool's answer")
+	for _, tc := range []struct {
+		name string
+		pool *fakePool
+		want string // text the error carries
+	}{
+		{"no connection", &fakePool{tx: &fakeTx{}, err: sentinel}, "begin transaction"},
+		{"BEGIN rejected", &fakePool{tx: &fakeTx{}, script: []batchResult{{err: sentinel}}}, "begin transaction"},
+		{"first result not BEGIN", &fakePool{tx: &fakeTx{}, script: []batchResult{{tag: pgconn.NewCommandTag("SELECT 1")}}}, `"SELECT 1", want BEGIN`},
+		{"no transaction", &fakePool{}, "no transaction"},
+		{"batch will not close", &fakePool{tx: &fakeTx{}, closeErr: sentinel}, "begin transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := New(tc.pool, Config{})
+
+			var ran bool
+			err := db.unscoped(context.Background(), func(pgx.Tx) error {
+				ran = true
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("unscoped returned %v, want it to carry %q", err, tc.want)
+			}
+			switch tc.name {
+			case "no connection", "BEGIN rejected", "batch will not close":
+				if !errors.Is(err, sentinel) {
+					t.Fatalf("unscoped returned %v, want the cause wrapped", err)
+				}
+			}
+			if ran {
+				t.Fatal("fn must not run when the transaction could not be begun")
+			}
+		})
 	}
 }
 

@@ -73,6 +73,11 @@ func serverRelease(version int) string {
 // BYPASSRLS, and the tenant role without the privileges of the central
 // one. Each answer is recorded as the outcome of its check, for the
 // report.
+//
+// It is the first read of every verification, and it runs in a
+// transaction that switches into no role: it must be answered for the
+// login that can switch into neither configured role, since it is what
+// says so.
 func (v *verifier) checkLogin(ctx context.Context) error {
 	// Catalog checks read session_user, which SET ROLE cannot change:
 	// is_superuser would report the switched-into role instead. The
@@ -118,6 +123,11 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 			// the login does not hold, it would be the same fault said
 			// twice.
 			v.verdict(CheckRoleSetOption, "", role.position, when(!canSet, "tenancy: verify: role %q is granted to %q without the SET option; SET ROLE will fail at runtime (GRANT %s TO %s WITH SET TRUE)", role.name, sessionUser, quotedRole, v.login.quoted))
+		}
+		if role.position == RoleCentral {
+			// Whether the rest of the verification can run at all: every
+			// catalog check reads as the central role.
+			v.centralSwitch = member && canSet
 		}
 	}
 

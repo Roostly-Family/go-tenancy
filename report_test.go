@@ -45,8 +45,10 @@ func answers(tenant, central, public, restrictive int, total int64) []rowResult 
 }
 
 // faultyVerify scripts Verify over five tables, each with its own fault,
-// under a server below the floor and roles that fail four of their own
-// checks:
+// under a server below the floor and roles that fail three of their own
+// checks: the tenant role is not granted, the central role has BYPASSRLS
+// and reaches the tenant role. The login can switch into the central
+// role, or the tables would never be read.
 //
 //   - ghost does not exist, and peek is a view;
 //   - events is a partitioned table with neither flag, whose tenant role
@@ -60,7 +62,7 @@ func faultyVerify() (*fakeTx, []string) {
 	rows := []rowResult{
 		{values: []any{"app_user", false, false, "app_user", 160000}}, // PostgreSQL 16.0: below the floor
 		{values: []any{false, false, "tenant_app"}},                   // the tenant role is not granted
-		{values: []any{true, false, "tenant_admin"}},                  // the central role, without the SET option
+		{values: []any{true, true, "tenant_admin"}},                   // the central role: a member, may switch into it
 		{values: []any{false, false, "tenant_app"}},                   // the tenant role stands under the policies
 		{values: []any{false, true, "tenant_admin"}},                  // the central role has BYPASSRLS
 		{values: []any{true}},                                         // and reaches the tenant role
@@ -160,6 +162,17 @@ func faultyProbes() [][]rowResult {
 	return runs
 }
 
+// noCentralSwitch scripts a healthy server and healthy roles, except
+// that the login cannot switch into the central role: notGranted leaves
+// the login out of the role, and without it the membership is there
+// without the SET option. The answers end with the roles: a run that
+// asks for more finds no answer scripted.
+func noCentralSwitch(notGranted bool) *fakeTx {
+	rows := healthyRows()[:6]
+	rows[2] = rowResult{values: []any{!notGranted, false, "tenant_admin"}}
+	return &fakeTx{rows: rows}
+}
+
 // TestVerifyErrorText: one run with nearly every fault Verify can report,
 // and the error whole — every finding on its own line, in the order the
 // checks ran, exactly as it was before findings were structured.
@@ -209,6 +222,58 @@ func TestVerifyAllErrorTextWithOneRoleForBoth(t *testing.T) {
 		t.Fatalf("VerifyAll returned %q, want %q", err, oneRoleErrorText)
 	}
 	requireSpent(t, fake)
+}
+
+// TestVerifyStopsWhenTheLoginCannotSwitchIntoTheCentralRole: the roles
+// are read before any switch, so the fault that stops the run is
+// reported with its fix, where the switch itself answered with its
+// refusal. Nothing else is read, since every other check runs as the
+// central role.
+func TestVerifyStopsWhenTheLoginCannotSwitchIntoTheCentralRole(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		notGranted bool
+		text       string
+		check      Check
+	}{
+		{"not granted", true, noCentralGrantText, CheckRoleMembership},
+		{"granted without the SET option", false, noCentralSetText, CheckRoleSetOption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The other checks on the roles passed, and are recorded: a
+			// fault takes the place of its pass.
+			findings := len(rolePasses())
+			if tc.notGranted {
+				findings-- // the right to switch is not judged of a non-member
+			}
+
+			fake := noCentralSwitch(tc.notGranted)
+			pool := &fakePool{tx: fake}
+			err := New(pool, Config{}).Verify(t.Context(), "widgets")
+			if err == nil || err.Error() != tc.text {
+				t.Fatalf("Verify returned %q, want %q", err, tc.text)
+			}
+			if got := scopes(t, pool); len(got) != 1 || got[0] != nil {
+				t.Fatalf("Verify sent %d batches, want the one that reads the roles, with no scope", len(got))
+			}
+			requireSpent(t, fake)
+
+			fake = noCentralSwitch(tc.notGranted)
+			pool = &fakePool{tx: fake}
+			report, err := New(pool, Config{}).VerifyAllWithReport(t.Context(), VerifyOptions{})
+			if report == nil {
+				t.Fatalf("VerifyAllWithReport returned no report with %v", err)
+			}
+			requireReported(t, report, err, tc.text, []Finding{fault(tc.check, "", RoleCentral, OutcomeFail)})
+			if len(report.Findings) != findings {
+				t.Fatalf("the report holds %d findings, want the %d checks on the roles", len(report.Findings), findings)
+			}
+			if got := scopes(t, pool); len(got) != 1 || got[0] != nil {
+				t.Fatalf("VerifyAll sent %d batches, want the one that reads the roles, with no scope", len(got))
+			}
+			requireSpent(t, fake)
+		})
+	}
 }
 
 // pass is a finding for a check that held.
@@ -402,7 +467,6 @@ func verifyFaults() []Finding {
 	return []Finding{
 		fault(CheckServerFloor, "", "", OutcomeFail),
 		fault(CheckRoleMembership, "", RoleTenant, OutcomeFail),
-		fault(CheckRoleSetOption, "", RoleCentral, OutcomeFail),
 		fault(CheckRoleBypassRLS, "", RoleCentral, OutcomeFail),
 		fault(CheckTenantInheritsCentral, "", RoleTenant, OutcomeFail),
 		fault(CheckTableExists, "ghost", "", OutcomeFail),
