@@ -91,13 +91,27 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 
 	// The count only decides whether the probes run, so it is no check of
 	// the schema: it is reported when it fails, and then as a check that
-	// could not decide.
+	// could not decide. It is also the one read here that touches a
+	// table, and the central role may hold no SELECT on it. A failed read
+	// aborts the transaction, which would cost every finding, the ones
+	// before it and the ones after. So the count runs inside a savepoint,
+	// and a failure rolls back to that alone. A count that succeeds
+	// leaves its savepoint for the commit to release.
+	if _, err := v.tx.Exec(ctx, "SAVEPOINT "+countSavepoint); err != nil {
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
 	var total int64
 	if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&total); err != nil {
+		if _, rollbackErr := v.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+countSavepoint); rollbackErr != nil {
+			return 0, fmt.Errorf("tenancy: verify: table %q: the count failed (%v) and the rollback to its savepoint failed: %w", t.name, err, rollbackErr)
+		}
 		v.errored(CheckRowCount, t.name, "", fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
 	}
 	return total, nil
 }
+
+// countSavepoint is the savepoint each table's row count runs inside.
+const countSavepoint = "tenancy_verify_count"
 
 // checkPartitions requires ENABLE and FORCE ROW LEVEL SECURITY on every
 // partition of a partitioned table, at every level. The flags on the table

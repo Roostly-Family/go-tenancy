@@ -142,6 +142,11 @@ type fakeTx struct {
 	// the same reason as above.
 	queries    []queryResult
 	queryCalls []queryCall
+
+	// execs scripts Exec in call order, one error per call. An Exec with
+	// none left succeeds. execSQL records what each asked.
+	execs   []error
+	execSQL []string
 }
 
 // queryResult is one scripted answer to Query: the rows it returns, or
@@ -290,6 +295,16 @@ func (f *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, er
 		return nil, res.err
 	}
 	return &fakeRows{res: res, next: -1}, nil
+}
+
+func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	f.execSQL = append(f.execSQL, sql)
+	if len(f.execs) > 0 {
+		err := f.execs[0]
+		f.execs = f.execs[1:]
+		return pgconn.CommandTag{}, err
+	}
+	return pgconn.NewCommandTag("SAVEPOINT"), nil
 }
 
 func (f *fakeTx) Commit(context.Context) error {
