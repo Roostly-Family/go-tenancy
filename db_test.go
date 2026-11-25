@@ -132,6 +132,10 @@ type fakeTx struct {
 	// expect fails loudly instead of passing silently.
 	rows   []rowResult
 	rowSQL []string
+	// rowArgs holds the arguments of each QueryRow, in call order: a
+	// value the package binds is not in its SQL, so only the arguments
+	// show which value it asked for.
+	rowArgs [][]any
 
 	// queries scripts Query in call order, and queryCalls records what
 	// was asked. Exhausted, a query fails with errScriptExhausted for
@@ -264,8 +268,9 @@ func scanScripted(dest []any, values []any) error {
 	return nil
 }
 
-func (f *fakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+func (f *fakeTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	f.rowSQL = append(f.rowSQL, sql)
+	f.rowArgs = append(f.rowArgs, args)
 	if len(f.rows) == 0 {
 		return fakeRow{rowResult{err: errScriptExhausted}}
 	}
