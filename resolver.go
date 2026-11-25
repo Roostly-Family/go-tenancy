@@ -94,11 +94,14 @@ func Cookie(name string) Resolver {
 // Subdomain resolves the tenant from the first label of the request host
 // below domain: host "acme.example.com" with domain "example.com" resolves
 // to "acme". Hostnames are case-insensitive, so the result is lowercased.
-// The bare domain and deeper hosts decline with ("", nil).
+// A host resolves only when it is exactly one label followed by the domain:
+// the bare domain, deeper hosts, and any host outside the domain — a
+// dotless one such as "localhost" included — decline with ("", nil).
 //
-// Because the tenant is bound to DNS, a Subdomain resolver needs no
-// membership validation of its own — the host already proves which tenant
-// the client is addressing.
+// The host proves which tenant the client is addressing, not that the
+// client may act there: the Host header is the client's own. Wrap Subdomain
+// in Validating like any other resolver unless the session is scoped to
+// the host or the sign-in already checks membership.
 func Subdomain(domain string) Resolver {
 	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
@@ -107,8 +110,11 @@ func Subdomain(domain string) Resolver {
 			host = h
 		}
 		host = strings.ToLower(strings.TrimSuffix(host, ".")) // trailing dot of an FQDN
-		sub := strings.TrimSuffix(host, "."+domain)
-		if sub == "" || sub == domain || strings.Contains(sub, ".") {
+		// CutSuffix, not TrimSuffix: TrimSuffix hands back a host that is
+		// not under the domain unchanged, and a dotless one such as
+		// "localhost" would then resolve to itself.
+		sub, ok := strings.CutSuffix(host, "."+domain)
+		if !ok || sub == "" || sub == domain || strings.Contains(sub, ".") {
 			return "", nil
 		}
 		return TenantID(sub), nil
