@@ -203,9 +203,12 @@ if err := db.VerifyAll(ctx, tenancy.VerifyOptions{
 ```
 make test          # full suite; each test binary starts a throwaway PostgreSQL
 make fuzz          # search 30s for a tenant ID that escapes its scope
+make apidiff       # fail on an incompatible API change since the latest tag
 ```
 
 `make test` needs Docker. Each test binary starts its own `postgres:17-alpine` through [testcontainers-go](https://golang.testcontainers.org/). This package's binary stops its container when it exits, and a binary built on `tenancytest` leaves that to the testcontainers reaper, which removes it after the process ends, so nothing persists between runs and CI takes the same path as a local one. Without a reachable Docker daemon the suite fails rather than skipping: a skipped isolation proof reads as a passed one. To run against a server instead, set `TEST_DATABASE_URL` to a DSN the suite may create roles and databases on. The suite's core is the isolation proof: cross-tenant reads, updates, and inserts are blocked; a reused connection inherits nothing; concurrent tenants on shared connections never see each other's rows; the bare login role sees nothing; and a missing tenant fails loudly. The whole leak suite also runs **through PgBouncer in transaction pooling mode**, the topology where session-level state cannot survive — proving the transaction-scoped discipline rather than asserting it. Tenant IDs are client-controlled data, so the suite also proves they are inert: injection payloads, near-misses of another tenant's ID, unicode, and 10KB values each see exactly their own rows — and `make fuzz` turns that proof into a search, with Go's fuzzer generating IDs and every one held to the same property.
+
+`make apidiff` is the compatibility gate, and CI runs it on every push to `main` and every pull request. It compares what a consumer can import with the latest release tag and fails on a change that can stop code written against that tag from compiling: an exported name removed or given another type, a package removed. A new package, name or method passes. A method added to an interface does not, because a type that implemented it may no longer — unless the interface is sealed by an unexported method, which leaves only its own package able to implement it. Nothing inside an internal package or a command is compared, because no consumer can import it. [apidiff](https://pkg.go.dev/golang.org/x/exp/apidiff) makes the judgment.
 
 ### Your application
 
