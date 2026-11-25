@@ -244,19 +244,27 @@ func BenchmarkTxQueries(b *testing.B) {
 	}
 }
 
-// BenchmarkTxQueriesStickyRole isolates the plan-cache invalidation cost of
-// switching roles every transaction.
+// BenchmarkTxQueriesStickyRole is the control for switching roles every
+// transaction: it pins every pool connection to the tenant role for its
+// session, so the scope statement's set_config('role', ...) changes
+// nothing, and the transactions differ from BenchmarkTxQueries in that
+// alone.
 //
-// Postgres discards cached plans when the current role changes — and a
-// tenanted transaction changes it twice (in on scope, back on commit).
-// This control pins every pool connection to the tenant role for its
-// session, so the scope statement's set_config('role', ...) is a no-op:
-// identical query plans, identical round trips, no invalidation.
+// The control was built to price plan invalidation, and there is none
+// here to price. Postgres compares a cached plan's role with the role
+// executing it — in plancache.c (REL_17_STABLE) a plan is revalidated
+// when plansource->rewriteRoleId differs from GetUserId() (line 637) and
+// redone when plan->planRoleId does (line 849) — and nothing is keyed to
+// the role having changed in between. A statement planned under
+// tenant_app and run again under tenant_app in a later transaction keeps
+// its plan, though the connection returned to the login role after the
+// first. Only a statement that runs under both the tenant and the
+// central role is redone.
 //
-// Measured: indistinguishable from BenchmarkTxQueries/n=50 — the
-// invalidation cost of the per-transaction role switch is effectively
-// zero, and no optimization is warranted. The control stays so the claim
-// can be re-verified against future Postgres releases.
+// Measured: indistinguishable from BenchmarkTxQueries/n=50 — the cost of
+// the per-transaction role switch is effectively zero, and no
+// optimization is warranted. The control stays so the claim can be
+// re-verified against future Postgres releases.
 func BenchmarkTxQueriesStickyRole(b *testing.B) {
 	db, pool := benchDB(b)
 	pinPoolRole(b, pool, "tenant_app")
