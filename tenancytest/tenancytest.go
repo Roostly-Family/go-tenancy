@@ -264,11 +264,19 @@ func (r errRow) Scan(...any) error { return r.err }
 // and provisioning the reference roles on first use. Role DDL runs under
 // the server-wide catalog lock (cataloglock.Lock), so processes sharing a
 // server never race on it.
+//
+// A throwaway container is shared by every test in the process, so it is
+// never terminated here: no single test may stop it while others still
+// use it, and testing.TB has no hook for the end of the process. The
+// testcontainers reaper removes the container once the process has
+// exited — unless Ryuk is disabled (TESTCONTAINERS_RYUK_DISABLED=true), in
+// which case the container outlives the run.
 func ensureServer(tb testing.TB) string {
 	tb.Helper()
 
 	startOnce.Do(func() {
-		// A throwaway container is reaped when the process exits.
+		// The terminate function is dropped on purpose; the doc comment
+		// says why, and what removes the container instead.
 		serverDSN, _, startErr = resolveServer(context.Background(), os.Getenv("TEST_DATABASE_URL"))
 		if startErr == nil {
 			startErr = provisionRoles(context.Background(), serverDSN)
