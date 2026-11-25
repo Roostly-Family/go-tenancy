@@ -51,8 +51,10 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 		return err
 	}
 
-	exempt, problems := sharedTables(rels, shared)
-	v.problems = append(v.problems, problems...)
+	exempt, entries := sharedTables(rels, shared)
+	for _, entry := range entries {
+		v.verdict(CheckSharedEntry, entry.name, "", entry.problem)
+	}
 
 	byOID := make(map[uint32]relation, len(rels))
 	for _, r := range rels {
@@ -108,10 +110,10 @@ func (v *verifier) checkCatalog(ctx context.Context, schemas, shared []string) e
 // for, so the only safe reading is none.
 func (v *verifier) checkMaterializedViews(rels []relation) {
 	for _, r := range rels {
-		if r.kind != "m" || !r.readable {
+		if r.kind != "m" {
 			continue
 		}
-		v.problems = append(v.problems, fmt.Errorf(
+		v.verdict(CheckMatviewGrant, r.qualified, RoleTenant, when(r.readable,
 			"tenancy: verify: materialized view %q is readable by the tenant role; it stores a snapshot taken under its owner's rights, which no policy filters (REVOKE SELECT ON %s FROM %s)",
 			r.qualified, r.qualified, v.cfg.TenantRole))
 	}
@@ -153,9 +155,16 @@ func (v *verifier) checkViews(ctx context.Context, schemas []string, rels []rela
 	// the walk through what it is built on.
 	var suspect []relation
 	for _, r := range rels {
-		if r.kind == "v" && r.readable && !securityInvoker(r.options) {
-			suspect = append(suspect, r)
+		if r.kind != "v" || !r.readable {
+			// A view the tenant role cannot read hands its rows to no
+			// tenant: it is not judged.
+			continue
 		}
+		if securityInvoker(r.options) {
+			v.pass(CheckViewInvoker, r.qualified, RoleTenant)
+			continue
+		}
+		suspect = append(suspect, r)
 	}
 	if len(suspect) == 0 {
 		return nil
@@ -166,12 +175,9 @@ func (v *verifier) checkViews(ctx context.Context, schemas []string, rels []rela
 		return err
 	}
 	for _, view := range suspect {
-		for _, dep := range reaches[view.oid] {
-			if tenant[dep] {
-				v.problems = append(v.problems, fmt.Errorf("tenancy: verify: view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (ALTER VIEW %s SET (security_invoker = true))", view.qualified, view.qualified))
-				break
-			}
-		}
+		v.verdict(CheckViewInvoker, view.qualified, RoleTenant, when(slices.ContainsFunc(reaches[view.oid], func(dep uint32) bool { return tenant[dep] }),
+			"tenancy: verify: view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (ALTER VIEW %s SET (security_invoker = true))",
+			view.qualified, view.qualified))
 	}
 	return nil
 }
@@ -234,9 +240,7 @@ func (v *verifier) existingSchemas(ctx context.Context, names []string) ([]strin
 		found[name] = true
 	}
 	for _, name := range names {
-		if !found[name] {
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: schema %q does not exist", name))
-		}
+		v.verdict(CheckSchemaExists, name, "", when(!found[name], "tenancy: verify: schema %q does not exist", name))
 	}
 	return existing, nil
 }
@@ -284,11 +288,20 @@ func rootOf(r relation, rels map[uint32]relation) relation {
 	return r
 }
 
+// sharedEntry is how one entry of Shared classified: the tables it
+// matches, and the finding when it exempts none or matches tables in more
+// than one schema.
+type sharedEntry struct {
+	name    string
+	matched []uint32
+	problem error // nil when the entry exempts the tables it matches
+}
+
 // sharedTables returns the relations that shared exempts from the tenant
-// checks, and the entries that exempt nothing.
-func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
+// checks, and each entry with what came of it.
+func sharedTables(rels []relation, shared []string) (map[uint32]bool, []sharedEntry) {
 	exempt := make(map[uint32]bool)
-	var problems []error
+	var entries []sharedEntry
 	for _, entry := range shared {
 		schema, plain := splitName(entry)
 
@@ -305,16 +318,18 @@ func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
 			schemas[r.schema] = true
 		}
 
+		e := sharedEntry{name: entry, matched: matched}
 		switch {
 		case len(matched) == 0:
-			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared but matches no table in the verified schemas", entry))
+			e.problem = fmt.Errorf("tenancy: verify: %q is listed as shared but matches no table in the verified schemas", entry)
 		case len(schemas) > 1:
-			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared and names a table in %d schemas (%s); qualify it as schema.table", entry, len(schemas), strings.Join(slices.Sorted(maps.Keys(schemas)), ", ")))
+			e.problem = fmt.Errorf("tenancy: verify: %q is listed as shared and names a table in %d schemas (%s); qualify it as schema.table", entry, len(schemas), strings.Join(slices.Sorted(maps.Keys(schemas)), ", "))
 		default:
 			for _, oid := range matched {
 				exempt[oid] = true
 			}
 		}
+		entries = append(entries, e)
 	}
-	return exempt, problems
+	return exempt, entries
 }

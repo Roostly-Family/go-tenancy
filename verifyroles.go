@@ -71,7 +71,8 @@ func serverRelease(version int) string {
 // BYPASSRLS, and able to switch into both configured roles. It then
 // verifies the configured roles themselves: neither superuser nor
 // BYPASSRLS, and the tenant role without the privileges of the central
-// one.
+// one. Each answer is recorded as the outcome of its check, for the
+// report.
 func (v *verifier) checkLogin(ctx context.Context) error {
 	// Catalog checks read session_user, which SET ROLE cannot change:
 	// is_superuser would report the switched-into role instead. The
@@ -87,17 +88,11 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 	// A server below the floor is reported, not stopped for: the rest of
 	// the catalog is no less true, and an operator upgrading anyway wants
 	// every other finding in the same report.
-	if finding := serverFloorFinding(version); finding != nil {
-		v.problems = append(v.problems, finding)
-	}
+	v.verdict(CheckServerFloor, "", "", serverFloorFinding(version))
 	v.login = roleName{name: sessionUser, quoted: quoted}
 	v.roles = map[string]roleInfo{sessionUser: {quoted: quoted, above: super || bypass}}
-	if super {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is a superuser, which bypasses every row-level security policy; connect as a non-superuser role", sessionUser))
-	}
-	if bypass {
-		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy", sessionUser))
-	}
+	v.verdict(CheckRoleSuperuser, "", RoleLogin, when(super, "tenancy: verify: role %q is a superuser, which bypasses every row-level security policy; connect as a non-superuser role", sessionUser))
+	v.verdict(CheckRoleBypassRLS, "", RoleLogin, when(bypass, "tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy", sessionUser))
 
 	// A transaction switches into a role with set_config('role'), which
 	// the server answers by the rule it applies to SET ROLE. From
@@ -111,36 +106,33 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 	if version >= firstVersionWithSetOption {
 		switchPrivilege = "SET"
 	}
-	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+	for _, role := range v.switchedInto() {
 		var member, canSet bool
 		var quotedRole string
-		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, $2), quote_ident($1::name)`, role, switchPrivilege).Scan(&member, &canSet, &quotedRole); err != nil {
+		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, $2), quote_ident($1::name)`, role.name, switchPrivilege).Scan(&member, &canSet, &quotedRole); err != nil {
 			return fmt.Errorf("tenancy: verify: %w", err)
 		}
-		switch {
-		case !member:
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is not granted to %q; SET ROLE will fail at runtime", role, sessionUser))
-		case !canSet:
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is granted to %q without the SET option; SET ROLE will fail at runtime (GRANT %s TO %s WITH SET TRUE)", role, sessionUser, quotedRole, v.login.quoted))
+		v.verdict(CheckRoleMembership, "", role.position, when(!member, "tenancy: verify: role %q is not granted to %q; SET ROLE will fail at runtime", role.name, sessionUser))
+		if member {
+			// The right to switch is judged of a member only: of a role
+			// the login does not hold, it would be the same fault said
+			// twice.
+			v.verdict(CheckRoleSetOption, "", role.position, when(!canSet, "tenancy: verify: role %q is granted to %q without the SET option; SET ROLE will fail at runtime (GRANT %s TO %s WITH SET TRUE)", role.name, sessionUser, quotedRole, v.login.quoted))
 		}
 	}
 
 	// A transaction runs as the role it switches into, and the server
 	// then decides what a policy lets through as that role. An attribute
 	// on it is worth what it would be on the login role: every row.
-	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+	for _, role := range v.switchedInto() {
 		var super, bypass bool
 		var quoted string
-		if err := v.tx.QueryRow(ctx, `SELECT rolsuper, rolbypassrls, quote_ident(rolname) FROM pg_roles WHERE rolname = $1`, role).Scan(&super, &bypass, &quoted); err != nil {
+		if err := v.tx.QueryRow(ctx, `SELECT rolsuper, rolbypassrls, quote_ident(rolname) FROM pg_roles WHERE rolname = $1`, role.name).Scan(&super, &bypass, &quoted); err != nil {
 			return fmt.Errorf("tenancy: verify: %w", err)
 		}
-		v.roles[role] = roleInfo{quoted: quoted, above: super || bypass}
-		if super {
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q is a superuser, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOSUPERUSER)", role, quoted))
-		}
-		if bypass {
-			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOBYPASSRLS)", role, quoted))
-		}
+		v.roles[role.name] = roleInfo{quoted: quoted, above: super || bypass}
+		v.verdict(CheckRoleSuperuser, "", role.position, when(super, "tenancy: verify: role %q is a superuser, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOSUPERUSER)", role.name, quoted))
+		v.verdict(CheckRoleBypassRLS, "", role.position, when(bypass, "tenancy: verify: role %q has BYPASSRLS, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOBYPASSRLS)", role.name, quoted))
 	}
 
 	// A policy applies to a role that holds the privileges of the role it
@@ -153,7 +145,9 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 		return fmt.Errorf("tenancy: verify: %w", err)
 	}
 	if reaches {
-		v.problems = append(v.problems, v.centralReachesTenant())
+		v.fail(CheckTenantInheritsCentral, "", RoleTenant, v.centralReachesTenant())
+	} else {
+		v.pass(CheckTenantInheritsCentral, "", RoleTenant)
 	}
 	return nil
 }
@@ -183,4 +177,18 @@ type roleName struct {
 type roleInfo struct {
 	quoted string
 	above  bool
+}
+
+// actingRole is one of the roles the application acts as: by name, and by
+// its place in a report.
+type actingRole struct {
+	name     string
+	position Role
+}
+
+// switchedInto are the two roles the transactions switch into — the
+// tenant role and the central role, in that order — as the checks walk
+// them.
+func (v *verifier) switchedInto() []actingRole {
+	return []actingRole{{v.cfg.TenantRole, RoleTenant}, {v.cfg.CentralRole, RoleCentral}}
 }
