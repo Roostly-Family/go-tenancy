@@ -285,6 +285,16 @@ Rollback mode runs on a single connection (sequential tests only) and ignores tr
 - **Never connect as a superuser or `BYPASSRLS` role**, and keep migrations on a separate role from the service login. `Verify` and `VerifyAll` check all of this at startup.
 - **RLS fails silently by design.** Cross-tenant reads and updates return zero rows without error; cross-tenant *inserts* raise `42501`. Return the same response for every tenant lookup failure so identifiers cannot be probed.
 
+### The schema
+
+Row-level security is one part of the isolation. The rest is in the schema, and five rules hold it. [`examples/schema`](./examples/schema) is a migration that applies each, with a test beside it that shows what happens without it.
+
+- **A foreign key between tenant tables carries `tenant_id` on both sides.** A foreign key's check bypasses row-level security. With the key on `id` alone, tenant A can hang a row off tenant B's parent, and can tell which ids exist by which inserts fail. `FOREIGN KEY (tenant_id, parent_id) REFERENCES parent (tenant_id, id)` refuses that row; the parent needs `UNIQUE (tenant_id, id)` for it. The same key keeps `ON DELETE CASCADE` inside the tenant: behind a key on `id` alone, B deleting its own parent deletes A's row too.
+- **A unique constraint includes `tenant_id`.** Its check bypasses row-level security as well. `UNIQUE (email)` refuses B an email A holds, which also tells B that A holds it. `UNIQUE (tenant_id, email)` lets both.
+- **The tenant role is granted neither `TRUNCATE` nor `REFERENCES`.** Neither is subject to row-level security. The grants in [Database setup](#database-setup) leave both out on purpose. `VerifyAll` reports a `TRUNCATE` grant; `REFERENCES` it does not check.
+- **Views, partitions and materialized views follow rules of their own.** A view the tenant role can read over tenant tables is a `security_invoker` view. Every partition carries `ENABLE` and `FORCE ROW LEVEL SECURITY` of its own. The tenant role holds no `SELECT` on a materialized view. `VerifyAll` checks each.
+- **A table is protected only by what its migration adds.** The schema-wide grants make every new table readable by the tenant role at once. It is a tenant table once its migration adds `ENABLE`, `FORCE` and the policies, and `VerifyAll` names one that was forgotten.
+
 ## Performance
 
 `make bench` runs the suite once; `make bench-stat` runs it ten times and pairs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) for statistically sound comparisons:
@@ -322,6 +332,8 @@ Benchmarks run against a pre-warmed pool (`MinConns` set), so they measure trans
 ## A complete example
 
 [`examples/tasklist`](./examples/tasklist) is a full multi-tenant service in one directory: the reference schema as a migration, a **fake-SSO login handshake** (OIDC-shaped authorize/token exchange with a signed id token, minting a signed session cookie), the tenant picker for users in multiple tenants, membership-checked middleware, a repository whose methods *require* `tenancy.Tx`, central administration, and a `ForEachTenant` job — all tested end-to-end through `tenancytest`: the SSO handshake, tenant-switch isolation, cross-tenant 404s, forged-session and forged-tenant cookies, live membership changes, and the empty-picker edge. Start a Postgres and `go run` it; the header comment has the curl walkthrough.
+
+[`examples/schema`](./examples/schema) is the other example: the five schema rules under [Security notes](#the-schema) as one migration, with a test per rule and no service code. Start a Postgres and `go run` it to see the schema in place.
 
 ## Design notes
 
