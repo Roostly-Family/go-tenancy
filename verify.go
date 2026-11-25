@@ -20,7 +20,7 @@ const defaultSchema = "public"
 // the first release whose pg_has_role accepts 'SET'; before it the server
 // rejects the string. Nothing is lost by asking for membership instead
 // there: no grant can withhold SET ROLE before 16. Confirmed on 15.20,
-// 16.0, 16.16, 17.12 and 18.6, and in the manuals of 15 and 16.
+// 16.0, 16.16, 17.12, 18.6 and 19.0, and in the manuals of 15 and 16.
 const firstVersionWithSetOption = 160000
 
 // Verify checks that the database actually enforces tenancy, and reports
