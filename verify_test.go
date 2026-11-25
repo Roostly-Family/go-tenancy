@@ -20,7 +20,7 @@ func healthyRows() []rowResult {
 		{values: []any{false, false, "tenant_app"}},                   // the tenant role: rolsuper, rolbypassrls, the name as SQL needs it
 		{values: []any{false, false, "tenant_admin"}},                 // the central role: the same
 		{values: []any{false}},                                        // the central role's privileges do not reach the tenant role
-		{values: tableRead("r")},                                      // relkind, row security, forced, the owner, what each role holds
+		{values: tableRead("r", "public")},                            // relkind, its schema, row security, forced, the owner, what each role holds
 		{values: []any{1}},                                            // policies for the tenant role
 		{values: []any{1}},                                            // policies for the central role
 		{values: []any{0}},                                            // policies bound to PUBLIC
@@ -44,15 +44,19 @@ func heldColumns(owner string, h roleHolds) []any {
 		h.login.truncate, h.login.owns}
 }
 
-// tableHeld scripts the read of a table with both flags set, owned by
-// owner, on which the roles hold h.
-func tableHeld(kind, owner string, h roleHolds) []any {
-	return append([]any{kind, true, true}, heldColumns(owner, h)...)
+// tableHeld scripts the read of a table of kind in schema with both flags
+// set, owned by owner, on which the roles hold h. The schema is the one
+// the lookup resolved the name to, which is what scopes the questions
+// about the table's policies.
+func tableHeld(kind, schema, owner string, h roleHolds) []any {
+	return append([]any{kind, schema, true, true}, heldColumns(owner, h)...)
 }
 
-// tableRead scripts the read of a table that is protected and that the
-// roles hold nothing on.
-func tableRead(kind string) []any { return tableHeld(kind, "postgres", roleHolds{}) }
+// tableRead scripts the read of a table in schema that is protected and
+// that the roles hold nothing on.
+func tableRead(kind, schema string) []any {
+	return tableHeld(kind, schema, "postgres", roleHolds{})
+}
 
 // partitionHeld scripts one partition of a partition walk: its name, both
 // flags set, and what the roles hold on it.
@@ -175,24 +179,39 @@ func onServer(version int) []rowResult {
 
 // TestVerifyMembershipFollowsServerVersion: pg_has_role accepts 'SET' from
 // PostgreSQL 16 and rejects the string before it, so the privilege asked
-// for the right to switch into a role follows server_version_num. Each
-// configured role is asked alike, and membership is asked on every version.
+// for the right to switch into a role follows server_version_num. It is
+// bound, as everything else is: the SQL reads alike on every version, and
+// the argument says which privilege was asked for. Each configured role is
+// asked alike, and membership is asked on every version.
 func TestVerifyMembershipFollowsServerVersion(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		version int
-		asksSet bool // the right to switch is read as SET, not as membership again
+		name      string
+		version   int
+		privilege string // what the right to switch into a role is asked as
+		below     bool   // the server is below the floor, which Verify reports as well
 	}{
-		{"PostgreSQL 15", 150020, false},
-		{"the last number before 16", 159999, false},
-		{"PostgreSQL 16.0", 160000, true},
-		{"PostgreSQL 17", 170012, true},
+		{"PostgreSQL 15", 150020, "MEMBER", false},
+		{"the last number before 16", 159999, "MEMBER", false},
+		{"PostgreSQL 16.0", 160000, "SET", true},
+		{"PostgreSQL 17", 170012, "SET", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeTx{rows: onServer(tc.version)}
 			db := New(&fakePool{tx: fake}, Config{})
 
-			if err := db.Verify(t.Context(), "widgets"); err != nil {
+			err := db.Verify(t.Context(), "widgets")
+			switch {
+			case tc.below:
+				// The first release of 16 asks for SET and is still below
+				// the floor. Both are true of it, and only the floor is a
+				// problem: a clean schema reports that alone.
+				if err == nil || !strings.Contains(err.Error(), "older than 16.5, the release that fixed CVE-2024-10976") {
+					t.Fatalf("Verify on PostgreSQL 16.0: got %v, want the server reported as below the floor", err)
+				}
+				if got := strings.Count(err.Error(), "tenancy: verify: "); got != 1 {
+					t.Fatalf("Verify on PostgreSQL 16.0 reported %d findings, want the floor alone: %v", got, err)
+				}
+			case err != nil:
 				t.Fatalf("Verify on a healthy schema: %v", err)
 			}
 			// The login lookup, then one read per configured role, then
@@ -201,15 +220,116 @@ func TestVerifyMembershipFollowsServerVersion(t *testing.T) {
 				t.Fatalf("Verify made %d row reads, want 12", len(fake.rowSQL))
 			}
 			for i, role := range []string{DefaultTenantRole, DefaultCentralRole} {
-				sql := fake.rowSQL[1+i]
-				if !strings.Contains(sql, `'MEMBER'`) || strings.Contains(sql, `'SET'`) != tc.asksSet {
-					t.Fatalf("the membership of %q was read as %q, want the right to switch asked as SET: %v", role, sql, tc.asksSet)
+				// Membership is asked for its own sake, in the SQL.
+				if sql := fake.rowSQL[1+i]; !strings.Contains(sql, `'MEMBER'`) || strings.Contains(sql, `'SET'`) {
+					t.Fatalf("the membership of %q was read as %q, want the right to switch bound rather than written into the SQL", role, sql)
+				}
+				if want := []any{role, tc.privilege}; !reflect.DeepEqual(fake.rowArgs[1+i], want) {
+					t.Fatalf("the right to switch into %q was asked for as %v, want %v", role, fake.rowArgs[1+i], want)
 				}
 			}
 			if len(fake.rows) != 0 {
 				t.Fatalf("Verify left %d answers unread", len(fake.rows))
 			}
 		})
+	}
+}
+
+// TestVerifyRejectsAServerBelowTheFloor: before the fixes for
+// CVE-2024-10976 a plan cached under one role could keep that role's policies
+// when it ran under another, and this package switches roles in every
+// transaction. Verify reports a server older than the fixed release of its
+// branch, PostgreSQL 11 and older included, once — and the run goes on,
+// so the rest is reported in the same error. Both sides of every boundary
+// are injected as server_version_num.
+func TestVerifyRejectsAServerBelowTheFloor(t *testing.T) {
+	// How each finding says why it matters, and the upgrade it names.
+	const why = `: on it a query planned under one role and reused under another can keep the first role's policies; this package switches roles in every transaction on connections that cache plans, so a tenant transaction can run under the central policies and read every row (upgrade to `
+	for _, tc := range []struct {
+		name    string
+		version int
+		want    string // the finding, when the server is below the floor
+	}{
+		{"PostgreSQL 9.6.24", 90624, `the server is PostgreSQL 9.6.24, and no release of its major version fixes CVE-2024-10976` + why + `12.21 or newer, the oldest release that has the fix)`},
+		{"PostgreSQL 11.22", 110022, `the server is PostgreSQL 11.22, and no release of its major version fixes CVE-2024-10976` + why + `12.21 or newer, the oldest release that has the fix)`},
+		{"PostgreSQL 12.20", 120020, `the server is PostgreSQL 12.20, older than 12.21, the release that fixed CVE-2024-10976` + why + `12.21 or newer)`},
+		{"PostgreSQL 12.21", 120021, ""},
+		{"PostgreSQL 13.16", 130016, `the server is PostgreSQL 13.16, older than 13.17, the release that fixed CVE-2024-10976` + why + `13.17 or newer)`},
+		{"PostgreSQL 13.17", 130017, ""},
+		{"PostgreSQL 14.13", 140013, `the server is PostgreSQL 14.13, older than 14.14, the release that fixed CVE-2024-10976` + why + `14.14 or newer)`},
+		{"PostgreSQL 14.14", 140014, ""},
+		{"PostgreSQL 15.8", 150008, `the server is PostgreSQL 15.8, older than 15.9, the release that fixed CVE-2024-10976` + why + `15.9 or newer)`},
+		{"PostgreSQL 15.9", 150009, ""},
+		{"PostgreSQL 16.4", 160004, `the server is PostgreSQL 16.4, older than 16.5, the release that fixed CVE-2024-10976` + why + `16.5 or newer)`},
+		{"PostgreSQL 16.5", 160005, ""},
+		{"PostgreSQL 17.0", 170000, `the server is PostgreSQL 17.0, older than 17.1, the release that fixed CVE-2024-10976` + why + `17.1 or newer)`},
+		{"PostgreSQL 17.1", 170001, ""},
+		{"PostgreSQL 18.0", 180000, ""},
+		{"PostgreSQL 19.0", 190000, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A fault on the table rides along: a server below the floor
+			// must not end the run before the tables are read.
+			const tableFault = `table "widgets" has no restrictive policy for the login role "app_user"`
+			rows := onServer(tc.version)
+			rows[10] = rowResult{values: []any{0}}
+			fake := &fakeTx{rows: rows}
+			db := New(&fakePool{tx: fake}, Config{})
+
+			err := db.Verify(t.Context(), "widgets")
+			if err == nil || !strings.Contains(err.Error(), tableFault) {
+				t.Fatalf("Verify returned %v, want the table's fault reported whatever the server version", err)
+			}
+			switch got := strings.Count(err.Error(), "CVE-2024-10976"); {
+			case tc.want == "" && got != 0:
+				t.Fatalf("Verify reported a server above the floor %d times: %v", got, err)
+			case tc.want != "" && got != 1:
+				t.Fatalf("Verify reported the server below the floor %d times, want once: %v", got, err)
+			}
+			// The finding is whole and stands on its own: nothing runs on
+			// after it on the same line.
+			if tc.want != "" && !strings.Contains(err.Error(), "tenancy: verify: "+tc.want+"\n") {
+				t.Fatalf("Verify returned %q, want it to carry the whole finding: %q", err, tc.want)
+			}
+			// The whole script was read: the run went on to the table.
+			if len(fake.rows) != 0 {
+				t.Fatalf("Verify left %d answers unread", len(fake.rows))
+			}
+		})
+	}
+}
+
+// TestVerifyAsksAboutThePoliciesOfTheResolvedSchema: a plain name is
+// looked up as given, and the schema the lookup resolves it to is what
+// scopes every question about the table's policies. The table read here
+// answers a schema the name never carried.
+func TestVerifyAsksAboutThePoliciesOfTheResolvedSchema(t *testing.T) {
+	rows := quietTable()
+	rows[6] = rowResult{values: tableHeld("r", "billing", "postgres", roleHolds{})}
+	fake := &fakeTx{rows: rows}
+	db := New(&fakePool{tx: fake}, Config{})
+
+	if err := db.Verify(t.Context(), "widgets"); err != nil {
+		t.Fatalf("Verify on a healthy schema: %v", err)
+	}
+	// The lookup is given the name as Verify was, with the two configured
+	// roles, then each question about the policies names the table and the
+	// schema the lookup resolved it to: the two configured roles, PUBLIC,
+	// and the restrictive policies for the login role.
+	want := [][]any{
+		{"widgets", DefaultTenantRole, DefaultCentralRole},
+		{"widgets", DefaultTenantRole, "billing"},
+		{"widgets", DefaultCentralRole, "billing"},
+		{"widgets", "billing"},
+		{"widgets", "billing"},
+	}
+	for i, want := range want {
+		if got := fake.rowArgs[6+i]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("read %d asked for %v, want %v", 7+i, got, want)
+		}
+	}
+	if len(fake.rows) != 0 {
+		t.Fatalf("Verify left %d answers unread", len(fake.rows))
 	}
 }
 
@@ -256,7 +376,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
 				r[0] = rowResult{values: []any{"app_user", true, false, "app_user", 170012}}
-				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{
+				r[6] = rowResult{values: tableHeld("r", "public", "postgres", roleHolds{
 					tenant: holds{truncate: true},
 					login:  holds{truncate: true, owns: true},
 				})}
@@ -274,7 +394,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
 				r[3] = rowResult{values: []any{true, false, "tenant_app"}}
-				r[6] = rowResult{values: tableHeld("r", "tenant_app", roleHolds{
+				r[6] = rowResult{values: tableHeld("r", "public", "tenant_app", roleHolds{
 					tenant:  holds{truncate: true, owns: true},
 					central: holds{truncate: true},
 				})}
@@ -350,7 +470,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "the tenant role can TRUNCATE the table",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{tenant: holds{truncate: true}})}
+				r[6] = rowResult{values: tableHeld("r", "public", "postgres", roleHolds{tenant: holds{truncate: true}})}
 			},
 			want: []string{`role "tenant_app" can TRUNCATE widgets` + truncates + `tenant_app)`},
 		},
@@ -358,7 +478,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "the central role can TRUNCATE the table",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{central: holds{truncate: true}})}
+				r[6] = rowResult{values: tableHeld("r", "public", "postgres", roleHolds{central: holds{truncate: true}})}
 			},
 			want: []string{`role "tenant_admin" can TRUNCATE widgets` + truncates + `tenant_admin)`},
 		},
@@ -366,7 +486,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "the login role can TRUNCATE the table",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[6] = rowResult{values: tableHeld("r", "postgres", roleHolds{login: holds{truncate: true}})}
+				r[6] = rowResult{values: tableHeld("r", "public", "postgres", roleHolds{login: holds{truncate: true}})}
 			},
 			want: []string{`role "app_user" can TRUNCATE widgets` + truncates + `app_user)`},
 		},
@@ -374,7 +494,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "the tenant role owns the table",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[6] = rowResult{values: tableHeld("r", "tenant_app", roleHolds{tenant: holds{truncate: true, owns: true}})}
+				r[6] = rowResult{values: tableHeld("r", "public", "tenant_app", roleHolds{tenant: holds{truncate: true, owns: true}})}
 			},
 			want: []string{`role "tenant_app" owns widgets, and an owner can switch its protection off (ALTER TABLE widgets OWNER TO a role that runs no request code)`},
 		},
@@ -382,7 +502,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			name: "the login role holds the privileges of the owner",
 			cfg:  Config{},
 			breaks: func(r []rowResult) {
-				r[6] = rowResult{values: tableHeld("r", "migrator", roleHolds{login: holds{truncate: true, owns: true}})}
+				r[6] = rowResult{values: tableHeld("r", "public", "migrator", roleHolds{login: holds{truncate: true, owns: true}})}
 			},
 			want: []string{`role "app_user" holds the privileges of the owner of widgets, "migrator", and an owner can switch its protection off (REVOKE migrator FROM app_user)`},
 		},
@@ -411,7 +531,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 				r[3] = rowResult{values: []any{false, false, "app_user"}}
 				r[4] = rowResult{values: []any{false, false, "app_user"}}
 				r[5] = rowResult{values: []any{true}}
-				r[6] = rowResult{values: tableHeld("r", "app_user", roleHolds{
+				r[6] = rowResult{values: tableHeld("r", "public", "app_user", roleHolds{
 					tenant:  holds{truncate: true, owns: true},
 					central: holds{truncate: true, owns: true},
 					login:   holds{truncate: true, owns: true},
@@ -457,7 +577,7 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 // own, what the roles hold on it. A grant on one and the ownership of
 // another are reported against the partitions, with what ends them.
 func TestVerifyChecksPrivilegesOnPartitions(t *testing.T) {
-	rows := append(healthyRows()[:6:6], rowResult{values: tableRead("p")})
+	rows := append(healthyRows()[:6:6], rowResult{values: tableRead("p", "public")})
 	rows = append(rows, healthyRows()[7:12]...)
 	rows[11] = rowResult{values: []any{int64(0)}}
 	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{

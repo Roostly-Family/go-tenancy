@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,13 +24,67 @@ const defaultSchema = "public"
 // 16.0, 16.16, 17.12, 18.6 and 19.0, and in the manuals of 15 and 16.
 const firstVersionWithSetOption = 160000
 
+// cve202410976FixedMinor maps each PostgreSQL major version that received
+// a fix for CVE-2024-10976 to the first minor release that carries it.
+// On an older release a query planned under one role can keep that role's
+// policies when it is reused under another — "a common user and query is
+// planned initially and then re-used across multiple SET ROLEs", in the
+// advisory's words — which is how this package's statements run: one
+// login role, the tenant role in one transaction and the central role in
+// the next, and a statement cache on each connection.
+var cve202410976FixedMinor = map[int]int{12: 21, 13: 17, 14: 14, 15: 9, 16: 5, 17: 1}
+
+// The oldest major version with a fixed release, and the newest whose
+// floor is listed: PostgreSQL 11 and older never received the fix, and
+// every major version after 17 begins above 17.1.
+var (
+	fixedMajors      = slices.Sorted(maps.Keys(cve202410976FixedMinor))
+	oldestFixedMajor = fixedMajors[0]
+	newestFixedMajor = fixedMajors[len(fixedMajors)-1]
+)
+
+// serverFloorFinding is the finding for a server whose server_version_num
+// is version when it is older than the release that fixed CVE-2024-10976
+// on its branch, and nil for a server that carries the fix. The floors
+// are data, one per major version that has one: a server below the oldest
+// of them is told to upgrade to the oldest fixed release, and a major
+// version newer than every listed one is above every floor.
+func serverFloorFinding(version int) error {
+	const why = `: on it a query planned under one role and reused under another can keep the first role's policies; this package switches roles in every transaction on connections that cache plans, so a tenant transaction can run under the central policies and read every row (upgrade to `
+	major, minor := version/10000, version%10000
+	fixed, hasFix := cve202410976FixedMinor[major]
+	switch {
+	case hasFix && minor >= fixed, major > newestFixedMajor:
+		return nil
+	case hasFix:
+		return fmt.Errorf("tenancy: verify: the server is PostgreSQL %s, older than %s, the release that fixed CVE-2024-10976%s%s or newer)",
+			serverRelease(version), serverRelease(major*10000+fixed), why, serverRelease(major*10000+fixed))
+	default:
+		oldest := oldestFixedMajor*10000 + cve202410976FixedMinor[oldestFixedMajor]
+		return fmt.Errorf("tenancy: verify: the server is PostgreSQL %s, and no release of its major version fixes CVE-2024-10976%s%s or newer, the oldest release that has the fix)",
+			serverRelease(version), why, serverRelease(oldest))
+	}
+}
+
+// serverRelease names the release a server_version_num stands for: two
+// numbers from PostgreSQL 10 on, and three before, when the second number
+// was part of the major version.
+func serverRelease(version int) string {
+	major, minor := version/10000, version%10000
+	if major < 10 {
+		return fmt.Sprintf("%d.%d.%d", major, minor/100, minor%100)
+	}
+	return fmt.Sprintf("%d.%d", major, minor)
+}
+
 // Verify checks that the database actually enforces tenancy, and reports
 // every problem it finds in a single error. Run it at startup or from a
 // health check: it turns the silent failure modes of row-level security
 // into loud ones — a superuser or BYPASSRLS connection, a table without
 // ENABLE or FORCE ROW LEVEL SECURITY, a policy bound to PUBLIC, roles that
-// were never granted to the login user, or a policy expression that does
-// not read the configured session setting.
+// were never granted to the login user, a policy expression that does
+// not read the configured session setting, or a server release that
+// predates the CVE-2024-10976 fixes.
 //
 // For each named table (plain or schema-qualified) it checks that the table
 // exists, that row-level security is enabled and forced — on a partitioned
@@ -49,6 +104,10 @@ const firstVersionWithSetOption = 160000
 // on the table — no policy filters it — nor own it or hold the privileges
 // of its owner, which can switch its protection off.
 // On a partitioned table the last two are required of every partition too.
+// The server itself must carry the fixes for CVE-2024-10976 — 17.1, 16.5,
+// 15.9, 14.14, 13.17 or 12.21 — since every transaction here switches
+// roles on a connection that caches plans; PostgreSQL 11 and older, which
+// never received the fix, are reported as well.
 // Finally, for tables that contain rows it proves the wiring end to end:
 // under the tenant role with an existing tenant's identifier set, the
 // visible row count must equal the central count, and with an unknown
@@ -149,7 +208,8 @@ type VerifyOptions struct {
 // hold no SELECT on any materialized view in Schemas, whatever it is
 // built on. The finding names the REVOKE.
 //
-// The roles are checked as Verify checks them. Beyond that, every
+// The roles are checked as Verify checks them, and the server must carry
+// the fixes for CVE-2024-10976 just as it must there. Beyond that, every
 // relation in Schemas must leave the login role and both configured roles
 // with nothing its policies do not allow: none may hold TRUNCATE on it,
 // own it, or hold the privileges of its owner. That reaches the shared
@@ -234,6 +294,12 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 		return fmt.Errorf("tenancy: verify: %w", err)
 	}
 	v.serverVersionNum = version
+	// A server below the floor is reported, not stopped for: the rest of
+	// the catalog is no less true, and an operator upgrading anyway wants
+	// every other finding in the same report.
+	if finding := serverFloorFinding(version); finding != nil {
+		v.problems = append(v.problems, finding)
+	}
 	v.login = roleName{name: sessionUser, quoted: quoted}
 	v.roles = map[string]roleInfo{sessionUser: {quoted: quoted, above: super || bypass}}
 	if super {
@@ -251,14 +317,14 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 	// asks there. Before 16 no grant can withhold the switch, membership
 	// being the right to SET ROLE, and the server rejects the string
 	// 'SET': MEMBER answers both.
-	switchPrivilege := `'MEMBER'`
+	switchPrivilege := "MEMBER"
 	if version >= firstVersionWithSetOption {
-		switchPrivilege = `'SET'`
+		switchPrivilege = "SET"
 	}
 	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
 		var member, canSet bool
 		var quotedRole string
-		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, `+switchPrivilege+`), quote_ident($1::name)`, role).Scan(&member, &canSet, &quotedRole); err != nil {
+		if err := v.tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, $2), quote_ident($1::name)`, role, switchPrivilege).Scan(&member, &canSet, &quotedRole); err != nil {
 			return fmt.Errorf("tenancy: verify: %w", err)
 		}
 		switch {
@@ -414,29 +480,35 @@ func (v *verifier) checkPrivileges(relation string, owner roleName, h roleHolds)
 	}
 }
 
-// tableRef is one table as the checks address it. The fields are
-// separate because a name read from the catalog is not a string to parse
-// again: schema and plain locate the table's policies, ident is the SQL
-// identifier its rows are counted through, lookup is what to_regclass
-// resolves, and name is how findings refer to it.
+// tableRef is one table as the checks address it. The fields are separate
+// because a name read from the catalog is not a string to parse again:
+// plain matches the table's policies once the lookup has said which
+// schema they are in, ident is the SQL identifier its rows are counted
+// through, lookup is what to_regclass resolves, and name is how findings
+// refer to it.
 type tableRef struct {
 	name   string
-	schema string // "" when the lookup decides
 	plain  string
 	ident  string
 	lookup string
 }
 
+// splitName splits a table argument at its last dot into the schema it
+// names and the plain table name; a plain name has an empty schema.
+func splitName(name string) (schema, plain string) {
+	schema, plain = "", name
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		schema, plain = name[:dot], name[dot+1:]
+	}
+	return schema, plain
+}
+
 // parseTable reads a table argument the way Verify always has: plain or
 // schema-qualified, split at the last dot.
 func parseTable(table string) tableRef {
-	schema, plain := "", table
-	if dot := strings.LastIndex(table, "."); dot >= 0 {
-		schema, plain = table[:dot], table[dot+1:]
-	}
+	_, plain := splitName(table)
 	return tableRef{
 		name:   table,
-		schema: schema,
 		plain:  plain,
 		ident:  pgx.Identifier(strings.Split(table, ".")).Sanitize(),
 		lookup: table,
@@ -448,15 +520,17 @@ func parseTable(table string) tableRef {
 // failed: the caller stops there, because a check that could not run must
 // never read as a check that passed.
 func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
-	var kind string
+	var kind, schema string
 	var rls, forced bool
 	var owner roleName
 	var held roleHolds
 	err := scanRoleColumns(v.tx.QueryRow(ctx, `
-		SELECT c.relkind, c.relrowsecurity, c.relforcerowsecurity, `+roleColumns+`
-		FROM pg_class c WHERE c.oid = to_regclass($1)`,
+		SELECT c.relkind, n.nspname, c.relrowsecurity, c.relforcerowsecurity, `+roleColumns+`
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = to_regclass($1)`,
 		t.lookup, v.cfg.TenantRole, v.cfg.CentralRole),
-		[]any{&kind, &rls, &forced}, &owner, &held)
+		[]any{&kind, &schema, &rls, &forced}, &owner, &held)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q does not exist", t.name))
@@ -482,15 +556,15 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 		}
 	}
 
+	// The policies are read where the table is, in the schema the lookup
+	// resolved it to, for a plain name as for a qualified one. By table
+	// name alone a same-named table in any other schema answered for this
+	// one: its policies passed a table that had none, and its faults were
+	// reported against a table that was in order.
 	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
 		var n int
-		q := `SELECT count(*) FROM pg_policies WHERE tablename = $1 AND $2::name = ANY(roles)`
-		args := []any{t.plain, role}
-		if t.schema != "" {
-			q = `SELECT count(*) FROM pg_policies WHERE schemaname = $3 AND tablename = $1 AND $2::name = ANY(roles)`
-			args = append(args, t.schema)
-		}
-		if err := v.tx.QueryRow(ctx, q, args...).Scan(&n); err != nil {
+		if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname = $3 AND tablename = $1 AND $2::name = ANY(roles)`,
+			t.plain, role, schema).Scan(&n); err != nil {
 			return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 		}
 		if n == 0 {
@@ -499,12 +573,8 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	}
 
 	var public int
-	q := `SELECT count(*) FROM pg_policies WHERE tablename = $1 AND 'public' = ANY(roles)`
-	args := []any{t.plain}
-	if t.schema != "" {
-		q = `SELECT count(*) FROM pg_policies WHERE schemaname = $2 AND tablename = $1 AND 'public' = ANY(roles)`
-		args = append(args, t.schema)
-	}
+	q := `SELECT count(*) FROM pg_policies WHERE schemaname = $2 AND tablename = $1 AND 'public' = ANY(roles)`
+	args := []any{t.plain, schema}
 	if err := v.tx.QueryRow(ctx, q, args...).Scan(&public); err != nil {
 		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 	}
@@ -521,17 +591,10 @@ func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
 	// applies it.
 	var restrictive int
 	q = `SELECT count(*) FROM pg_policies p
-		WHERE p.tablename = $1 AND p.permissive = 'RESTRICTIVE'
+		WHERE p.schemaname = $2 AND p.tablename = $1 AND p.permissive = 'RESTRICTIVE'
 		  AND EXISTS (SELECT 1 FROM unnest(p.roles) AS policy_role(name)
 		              WHERE policy_role.name = 'public' OR pg_has_role(session_user, policy_role.name, 'USAGE'))`
-	args = []any{t.plain}
-	if t.schema != "" {
-		q = `SELECT count(*) FROM pg_policies p
-			WHERE p.schemaname = $2 AND p.tablename = $1 AND p.permissive = 'RESTRICTIVE'
-			  AND EXISTS (SELECT 1 FROM unnest(p.roles) AS policy_role(name)
-			              WHERE policy_role.name = 'public' OR pg_has_role(session_user, policy_role.name, 'USAGE'))`
-		args = append(args, t.schema)
-	}
+	args = []any{t.plain, schema}
 	if err := v.tx.QueryRow(ctx, q, args...).Scan(&restrictive); err != nil {
 		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
 	}
@@ -681,7 +744,7 @@ func (r relation) isTable() bool { return r.kind == "r" || r.kind == "p" }
 
 // ref is the table as the checks address it.
 func (r relation) ref() tableRef {
-	return tableRef{name: r.qualified, schema: r.schema, plain: r.name, ident: r.qualified, lookup: r.qualified}
+	return tableRef{name: r.qualified, plain: r.name, ident: r.qualified, lookup: r.qualified}
 }
 
 // checkCatalog verifies every table in schemas — each is listed in shared
@@ -939,10 +1002,7 @@ func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
 	exempt := make(map[uint32]bool)
 	var problems []error
 	for _, entry := range shared {
-		schema, plain := "", entry
-		if dot := strings.LastIndex(entry, "."); dot >= 0 {
-			schema, plain = entry[:dot], entry[dot+1:]
-		}
+		schema, plain := splitName(entry)
 
 		var matched []uint32
 		schemas := map[string]bool{}
@@ -961,7 +1021,7 @@ func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
 		case len(matched) == 0:
 			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared but matches no table in the verified schemas", entry))
 		case len(schemas) > 1:
-			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared and names a table in %d schemas (%s); qualify it as schema.table", entry, len(schemas), strings.Join(sortedKeys(schemas), ", ")))
+			problems = append(problems, fmt.Errorf("tenancy: verify: %q is listed as shared and names a table in %d schemas (%s); qualify it as schema.table", entry, len(schemas), strings.Join(slices.Sorted(maps.Keys(schemas)), ", ")))
 		default:
 			for _, oid := range matched {
 				exempt[oid] = true
@@ -969,16 +1029,6 @@ func sharedTables(rels []relation, shared []string) (map[uint32]bool, []error) {
 		}
 	}
 	return exempt, problems
-}
-
-// sortedKeys returns the map's keys in order.
-func sortedKeys(m map[string]bool) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 // queryAll collects one value per row of query, scanning each with scan.

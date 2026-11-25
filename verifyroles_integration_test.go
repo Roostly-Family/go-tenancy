@@ -125,6 +125,20 @@ func createScratchTable(t *testing.T, r scratchRoles, schema, table string) {
 	}, r.tableDDL(schema, table)...))
 }
 
+// scratchPolicy is the one statement of a scratch table's DDL that
+// creates the policy named name, so that a test can drop the policy and
+// put back exactly what it dropped.
+func scratchPolicy(t *testing.T, r scratchRoles, schema, table, name string) string {
+	t.Helper()
+	for _, stmt := range r.tableDDL(schema, table) {
+		if strings.Contains(stmt, `CREATE POLICY `+name+` ON `) {
+			return stmt
+		}
+	}
+	t.Fatalf("no policy %s in the DDL of %s.%s", name, schema, table)
+	return ""
+}
+
 // insertThrough is insertRow for any DB: the insert runs as the tenant
 // itself and passes the table's policies, or fails loudly.
 func insertThrough(t *testing.T, d *tenancy.DB, table string, tenant tenancy.TenantID, name string) {
@@ -792,5 +806,186 @@ func TestVerifyRejectsATableWithoutTheBareLoginDeny(t *testing.T) {
 	}
 	if err := db.VerifyAll(t.Context(), opts); err != nil {
 		t.Fatalf("VerifyAll on a deny written for a group the login belongs to: %v", err)
+	}
+}
+
+// TestVerifyReadsPoliciesInTheResolvedSchema: a plain table name is
+// resolved through the login's search_path, and the policies were then
+// read by table name alone, in every schema at once. A same-named table
+// elsewhere that carried the policy the resolved table lacked satisfied
+// the check: Verify passed on the bare name while the table it named
+// failed open. The schema-qualified name was always answered rightly, and
+// so was VerifyAll. Each case confirms the exposure, requires the finding
+// under the bare name as under the qualified one, and requires the fix to
+// clear it.
+func TestVerifyReadsPoliciesInTheResolvedSchema(t *testing.T) {
+	requireDB(t)
+
+	for _, tc := range []struct {
+		name   string
+		policy string // dropped from the table the bare name resolves to; the other table keeps it
+		// reads measures the exposure: what the role at risk sees of the
+		// table the bare name resolves to.
+		reads           func(t *testing.T, roles scratchRoles, d *tenancy.DB, schema string, tenant tenancy.TenantID) int64
+		exposed, closed int64 // what it reads without the policy, and with it back
+		// finding is how the finding reads from " has" on, written for
+		// the roles of this case.
+		finding func(roles scratchRoles) string
+	}{
+		{
+			// No deny for the bare login on the resolved table: code that
+			// skips the role switch reads every row of it.
+			name:   "without the bare-login deny",
+			policy: "bare_login_deny",
+			reads: func(t *testing.T, roles scratchRoles, _ *tenancy.DB, _ string, _ tenancy.TenantID) int64 {
+				return bareSees(t, roles.pool, "widgets")
+			},
+			exposed: 2,
+			closed:  0,
+			finding: func(r scratchRoles) string {
+				return ` has no restrictive policy for the login role "` + r.login + `": a query that skips the role switch matches`
+			},
+		},
+		{
+			// No tenant policy on the resolved table: the tenant role sees
+			// nothing of it, and the finding that says so was answered by
+			// the other table's policy.
+			name:   "without the tenant policy",
+			policy: "tenant_isolation",
+			reads: func(t *testing.T, _ scratchRoles, d *tenancy.DB, schema string, tenant tenancy.TenantID) int64 {
+				n, err := countAs(t, d, tenant, schema+".widgets")
+				if err != nil {
+					t.Fatalf("the tenant role reading %s.widgets: %v", schema, err)
+				}
+				return n
+			},
+			exposed: 0,
+			closed:  1,
+			finding: func(r scratchRoles) string {
+				return ` has no policy for role "` + r.tenant + `", so the role sees nothing (CREATE POLICY ... TO ` + r.tenant + `)`
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := "verify_scope_" + tc.policy
+			roles := newScratchRoles(t, prefix)
+			a, b := prefix+"_a", prefix+"_b"
+			newSchema(t, a)
+			newSchema(t, b)
+			createScratchTable(t, roles, a, "widgets")
+			createScratchTable(t, roles, b, "widgets")
+			// The login's search_path settles which table a bare name is,
+			// for Verify and for code that bypasses the package alike. The
+			// setting goes with the role, and the role with the test.
+			execSchema(t, nil, []string{`ALTER ROLE ` + roles.q(roles.login) + ` SET search_path TO ` + a})
+
+			d := tenancy.New(roles.pool, roles.cfg)
+			tenant, other := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+			for _, schema := range []string{a, b} {
+				insertThrough(t, d, schema+".widgets", tenant, "a1")
+				insertThrough(t, d, schema+".widgets", other, "b1")
+			}
+			// A bare name is the table in a, on the login's connections.
+			var resolves string
+			if err := roles.pool.QueryRow(t.Context(), `SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1)`, "widgets").Scan(&resolves); err != nil || resolves != a {
+				t.Fatalf("the bare name widgets resolves to schema %q (err %v), want %s", resolves, err, a)
+			}
+
+			resolved, elsewhere := a+".widgets", b+".widgets"
+			opts := tenancy.VerifyOptions{Schemas: []string{a}}
+			for _, name := range []string{"widgets", resolved, elsewhere} {
+				if err := d.Verify(t.Context(), name); err != nil {
+					t.Fatalf("Verify on %s before the fault: %v", name, err)
+				}
+			}
+
+			// The fault: the policy leaves the table the bare name resolves
+			// to, and stays on the other one.
+			execSchema(t, nil, []string{`DROP POLICY ` + tc.policy + ` ON ` + resolved})
+			if got := tc.reads(t, roles, d, a, tenant); got != tc.exposed {
+				t.Fatalf("with %s dropped the role at risk reads %d rows, want %d: the exposure this test is about", tc.policy, got, tc.exposed)
+			}
+
+			// Every way of naming the table reports it, the bare name
+			// included.
+			if err := d.Verify(t.Context(), "widgets"); err == nil || !strings.Contains(err.Error(), `table "widgets"`+tc.finding(roles)) {
+				t.Fatalf("Verify on the bare name must report the missing %s, got %v", tc.policy, err)
+			}
+			if err := d.Verify(t.Context(), resolved); err == nil || !strings.Contains(err.Error(), `table "`+resolved+`"`+tc.finding(roles)) {
+				t.Fatalf("Verify on the qualified name must report the missing %s, got %v", tc.policy, err)
+			}
+			if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), `table "`+resolved+`"`+tc.finding(roles)) {
+				t.Fatalf("VerifyAll must report the missing %s, got %v", tc.policy, err)
+			}
+			// The other table keeps every policy, and is not reported.
+			if err := d.Verify(t.Context(), elsewhere); err != nil {
+				t.Fatalf("Verify on %s, which keeps every policy: %v", elsewhere, err)
+			}
+
+			// The fix clears it.
+			execSchema(t, nil, []string{scratchPolicy(t, roles, a, "widgets", tc.policy)})
+			if got := tc.reads(t, roles, d, a, tenant); got != tc.closed {
+				t.Fatalf("with %s back the role at risk reads %d rows, want %d", tc.policy, got, tc.closed)
+			}
+			for _, name := range []string{"widgets", resolved, elsewhere} {
+				if err := d.Verify(t.Context(), name); err != nil {
+					t.Fatalf("Verify on %s after the fix: %v", name, err)
+				}
+			}
+			if err := d.VerifyAll(t.Context(), opts); err != nil {
+				t.Fatalf("VerifyAll after the fix: %v", err)
+			}
+		})
+	}
+}
+
+// TestVerifyDoesNotReportAnotherSchemasPolicies is the same lookup seen
+// from the other side. By table name alone, a policy bound TO PUBLIC on
+// the same-named table elsewhere was counted against the table a bare
+// name resolved to, which carried none: Verify failed a table that was in
+// order and prescribed a fix for a policy it did not have. The table that
+// does have it is reported when it is named.
+func TestVerifyDoesNotReportAnotherSchemasPolicies(t *testing.T) {
+	requireDB(t)
+	roles := newScratchRoles(t, "verify_scope_public")
+	a, b := "verify_scope_public_a", "verify_scope_public_b"
+	newSchema(t, a)
+	newSchema(t, b)
+	createScratchTable(t, roles, a, "widgets")
+	createScratchTable(t, roles, b, "widgets")
+	// The bare name is the table in a, as in the test above.
+	execSchema(t, nil, []string{`ALTER ROLE ` + roles.q(roles.login) + ` SET search_path TO ` + a})
+
+	d := tenancy.New(roles.pool, roles.cfg)
+	tenant, other := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	for _, schema := range []string{a, b} {
+		insertThrough(t, d, schema+".widgets", tenant, "a1")
+		insertThrough(t, d, schema+".widgets", other, "b1")
+	}
+
+	// The fault, on the table the bare name does not resolve to: a policy
+	// bound TO PUBLIC applies to every role, the tenant role included.
+	execSchema(t,
+		[]string{`DROP POLICY IF EXISTS anyone ON ` + b + `.widgets`},
+		[]string{`CREATE POLICY anyone ON ` + b + `.widgets TO PUBLIC USING (true)`})
+	if got, err := countAs(t, d, tenant, b+".widgets"); err != nil || got != 2 {
+		t.Fatalf("tenant a reads %d rows of %s.widgets through a policy bound TO PUBLIC (err %v), want 2: the exposure this test is about", got, b, err)
+	}
+	if err := d.Verify(t.Context(), b+".widgets"); err == nil || !strings.Contains(err.Error(), `table "`+b+`.widgets" has a policy bound TO PUBLIC`) {
+		t.Fatalf("Verify must report the policy bound TO PUBLIC on the table that carries it, got %v", err)
+	}
+	if err := d.Verify(t.Context(), "widgets"); err != nil {
+		t.Fatalf("Verify on the bare name must pass, since %s.widgets carries no policy bound TO PUBLIC, got %v", a, err)
+	}
+
+	// The fix clears it.
+	execSchema(t, nil, []string{`DROP POLICY anyone ON ` + b + `.widgets`})
+	if got, err := countAs(t, d, tenant, b+".widgets"); err != nil || got != 1 {
+		t.Fatalf("tenant a reads %d rows of %s.widgets after the fix (err %v), want 1", got, b, err)
+	}
+	for _, name := range []string{"widgets", a + ".widgets", b + ".widgets"} {
+		if err := d.Verify(t.Context(), name); err != nil {
+			t.Fatalf("Verify on %s after the fix: %v", name, err)
+		}
 	}
 }

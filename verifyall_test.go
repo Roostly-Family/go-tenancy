@@ -258,10 +258,10 @@ func TestVerifyAllChecksPartitionsWithTheirTable(t *testing.T) {
 	// table — the parent's, then the standalone partition's — then four
 	// probes for each, since both hold rows. The partition that belongs
 	// to the parent gets no reads of its own.
-	oneTable := []rowResult{{values: tableRead("r")}}
+	oneTable := []rowResult{{values: tableRead("r", "public")}}
 	oneTable = append(oneTable, healthyAllRows()[7:12]...)
 	probes := healthyAllRows()[12:]
-	rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p")})
+	rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p", "public")})
 	rows = append(rows, oneTable[1:]...)
 	rows = append(rows, oneTable...)
 	rows = append(rows, probes...)
@@ -514,7 +514,7 @@ func TestVerifyAllChecksSharedTablesAndViewsForPrivileges(t *testing.T) {
 func TestVerifyChecksPartitions(t *testing.T) {
 	// The role checks, the parent's lookup with both flags set, then
 	// its five remaining answers on an empty table.
-	rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p")})
+	rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p", "public")})
 	rows = append(rows, healthyAllRows()[7:12]...)
 	rows[11] = rowResult{values: []any{int64(0)}}
 	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{
@@ -556,7 +556,7 @@ func TestVerifyPropagatesPartitionWalkFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// The role checks and the lookup, then the five answers a
 			// run that wrongly carried on would consume.
-			rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p")})
+			rows := append(healthyAllRows()[:6:6], rowResult{values: tableRead("p", "public")})
 			rows = append(rows, healthyAllRows()[7:12]...)
 			walk := queryResult{rows: [][]any{partitionHeld("public.events_a", "postgres", roleHolds{})}}
 			tc.breaks(&walk)
