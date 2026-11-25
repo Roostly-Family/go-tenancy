@@ -41,8 +41,10 @@ var ErrNoTenant = errors.New("tenancy: no tenant in context")
 
 type ctxKey struct{}
 
-// WithTenant returns a copy of ctx that carries id. The zero value is
-// ignored: an empty TenantID is treated as no tenant at all.
+// WithTenant returns a copy of ctx that carries id. The zero value is not
+// ignored: an empty TenantID is stored like any other and replaces any
+// tenant already on ctx, so FromContext then reads no tenant (ErrNoTenant)
+// rather than falling back to the outer one.
 func WithTenant(ctx context.Context, id TenantID) context.Context {
 	return context.WithValue(ctx, ctxKey{}, id)
 }

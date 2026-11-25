@@ -44,6 +44,16 @@ func TestFromContextEmptyTenantIsAbsent(t *testing.T) {
 	}
 }
 
+func TestWithTenantEmptyShadowsOuterTenant(t *testing.T) {
+	// The zero value is stored, not skipped: it shadows the outer tenant,
+	// so the context reads as no tenant instead of falling back to "acme".
+	ctx := WithTenant(WithTenant(context.Background(), "acme"), "")
+	_, err := FromContext(ctx)
+	if !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("got %v, want ErrNoTenant: an empty tenant must shadow the outer one", err)
+	}
+}
+
 func TestConfigWithDefaults(t *testing.T) {
 	got := Config{}.withDefaults()
 	want := Config{Setting: DefaultSetting, TenantRole: DefaultTenantRole, CentralRole: DefaultCentralRole}
