@@ -1,0 +1,217 @@
+package tenancy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// checkTable runs the catalog checks for one table and returns its row
+// count, 0 when there are none to count. The error is a read that
+// failed: the caller stops there, because a check that could not run must
+// never read as a check that passed.
+func (v *verifier) checkTable(ctx context.Context, t tableRef) (int64, error) {
+	var kind, schema string
+	var rls, forced bool
+	var owner roleName
+	var held roleHolds
+	err := scanRoleColumns(v.tx.QueryRow(ctx, `
+		SELECT c.relkind, n.nspname, c.relrowsecurity, c.relforcerowsecurity, `+roleColumns+`
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = to_regclass($1)`,
+		t.lookup, v.cfg.TenantRole, v.cfg.CentralRole),
+		[]any{&kind, &schema, &rls, &forced}, &owner, &held)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q does not exist", t.name))
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
+
+	if kind != "r" && kind != "p" {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: %q is not a table", t.name))
+		return 0, nil
+	}
+	v.checkPrivileges(t.name, owner, held)
+	if !rls {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", t.name, t.name))
+	}
+	if !forced {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", t.name, t.name))
+	}
+	if kind == "p" {
+		if err := v.checkPartitions(ctx, t); err != nil {
+			return 0, err
+		}
+	}
+
+	// The policies are read where the table is, in the schema the lookup
+	// resolved it to, for a plain name as for a qualified one. By table
+	// name alone a same-named table in any other schema answered for this
+	// one: its policies passed a table that had none, and its faults were
+	// reported against a table that was in order.
+	for _, role := range []string{v.cfg.TenantRole, v.cfg.CentralRole} {
+		var n int
+		if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname = $3 AND tablename = $1 AND $2::name = ANY(roles)`,
+			t.plain, role, schema).Scan(&n); err != nil {
+			return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+		}
+		if n == 0 {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.name, role, role))
+		}
+	}
+
+	var public int
+	q := `SELECT count(*) FROM pg_policies WHERE schemaname = $2 AND tablename = $1 AND 'public' = ANY(roles)`
+	args := []any{t.plain, schema}
+	if err := v.tx.QueryRow(ctx, q, args...).Scan(&public); err != nil {
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
+	if public > 0 {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has a policy bound TO PUBLIC, which applies to every role and defeats tenant isolation", t.name))
+	}
+
+	// The deny for the bare login. With the default INHERIT the login
+	// matches the permissive policies through its memberships, so the
+	// restrictive policy written for it is all that leaves a query which
+	// skips the role switch nothing; dropped, the table fails open. A
+	// policy applies to a role through membership, so one written for a
+	// role the login inherits, or for PUBLIC, is read the way the server
+	// applies it.
+	var restrictive int
+	q = `SELECT count(*) FROM pg_policies p
+		WHERE p.schemaname = $2 AND p.tablename = $1 AND p.permissive = 'RESTRICTIVE'
+		  AND EXISTS (SELECT 1 FROM unnest(p.roles) AS policy_role(name)
+		              WHERE policy_role.name = 'public' OR pg_has_role(session_user, policy_role.name, 'USAGE'))`
+	args = []any{t.plain, schema}
+	if err := v.tx.QueryRow(ctx, q, args...).Scan(&restrictive); err != nil {
+		return 0, fmt.Errorf("tenancy: verify: table %q: %w", t.name, err)
+	}
+	if restrictive == 0 {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: table %q has no restrictive policy for the login role %q: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON %s AS RESTRICTIVE TO %s USING (false))", t.name, v.login.name, t.name, v.login.quoted))
+	}
+
+	var total int64
+	if err := v.tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&total); err != nil {
+		v.problems = append(v.problems, fmt.Errorf("tenancy: verify: counting rows in table %q: %w", t.name, err))
+	}
+	return total, nil
+}
+
+// checkPartitions requires ENABLE and FORCE ROW LEVEL SECURITY on every
+// partition of a partitioned table, at every level. The flags on the table
+// do not reach its partitions, and a partition has only its own to answer
+// with: queried by name, one without them hands every tenant every row in
+// it. Under the reference grants the tenant role can name it — GRANT ...
+// ON ALL TABLES IN SCHEMA and the default privileges both reach
+// partitions.
+//
+// The partitions are not checked as tables of their own. What a tenant
+// reads through the table is the table's business; the flags are what
+// keep a partition from answering a query that names it. Being nameable
+// is also why each partition is asked, on its own, what the roles hold on
+// it: a grant on one partition lets it be truncated by name.
+func (v *verifier) checkPartitions(ctx context.Context, t tableRef) error {
+	type partition struct {
+		name        string
+		rls, forced bool
+		owner       roleName
+		held        roleHolds
+	}
+	// pg_inherits lists each partition under its table, a partition that
+	// is partitioned again included, so a recursive walk reaches every
+	// level. UNION keeps a cycle from looping.
+	partitions, err := queryAll(ctx, v.tx, `
+		WITH RECURSIVE parts AS (
+			SELECT inhrelid FROM pg_inherits WHERE inhparent = to_regclass($1)
+			UNION
+			SELECT i.inhrelid FROM pg_inherits i JOIN parts p ON i.inhparent = p.inhrelid
+		)
+		SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname),
+		       c.relrowsecurity,
+		       c.relforcerowsecurity,
+		       `+roleColumns+`
+		FROM parts
+		JOIN pg_class c ON c.oid = parts.inhrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		ORDER BY 1`,
+		func(rows pgx.Rows) (partition, error) {
+			var p partition
+			err := scanRoleColumns(rows, []any{&p.name, &p.rls, &p.forced}, &p.owner, &p.held)
+			return p, err
+		}, t.lookup, v.cfg.TenantRole, v.cfg.CentralRole)
+	if err != nil {
+		return err
+	}
+	for _, p := range partitions {
+		v.checkPrivileges(p.name, p.owner, p.held)
+		if !p.rls {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not enabled on partition %q of table %q (ALTER TABLE %s ENABLE ROW LEVEL SECURITY)", p.name, t.name, p.name))
+		}
+		if !p.forced {
+			v.problems = append(v.problems, fmt.Errorf("tenancy: verify: row level security is not forced on partition %q of table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", p.name, t.name, p.name))
+		}
+	}
+	return nil
+}
+
+// probeTable proves the wiring end to end on a table that holds rows:
+// under the tenant role, an existing tenant sees exactly its own rows and
+// an unknown tenant sees none.
+func (db *DB) probeTable(ctx context.Context, t tableRef, sentinel TenantID) []error {
+	var problems []error
+
+	var probeTenant string
+	err := db.Central(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT tenant_id FROM `+t.ident+` LIMIT 1`).Scan(&probeTenant)
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42703" {
+			problems = append(problems, fmt.Errorf("tenancy: verify: table %q has no tenant_id column; Verify assumes the reference schema", t.name))
+		} else {
+			problems = append(problems, fmt.Errorf("tenancy: verify: table %q: reading a probe tenant: %w", t.name, err))
+		}
+		return problems
+	}
+
+	var centralCount int64
+	if err := db.Central(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident+` WHERE tenant_id = $1`, probeTenant).Scan(&centralCount)
+	}); err != nil {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: counting the probe tenant: %w", t.name, err))
+		return problems
+	}
+
+	// Positive probe: the real tenant must see exactly its own rows.
+	// A policy expression that reads a different session setting
+	// filters everything out and fails here.
+	var seen int64
+	if err := db.begin(ctx, pgx.TxOptions{}, TenantID(probeTenant), db.cfg.TenantRole, func(tx Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&seen)
+	}); err != nil {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: probing as the tenant role: %w", t.name, err))
+		return problems
+	}
+	if seen != centralCount {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: the tenant role sees %d of %d rows for an existing tenant; the policy does not match the configured setting %q", t.name, seen, centralCount, db.cfg.Setting))
+	}
+
+	// Negative probe: an unknown tenant must see nothing.
+	var leaked int64
+	if err := db.begin(ctx, pgx.TxOptions{}, sentinel, db.cfg.TenantRole, func(tx Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident).Scan(&leaked)
+	}); err != nil {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: probing as an unknown tenant: %w", t.name, err))
+		return problems
+	}
+	if leaked != 0 {
+		problems = append(problems, fmt.Errorf("tenancy: verify: table %q: the tenant role sees %d rows for an unknown tenant", t.name, leaked))
+	}
+	return problems
+}
