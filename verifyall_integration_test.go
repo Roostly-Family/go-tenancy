@@ -17,86 +17,6 @@ import (
 // adds is readable by the tenant role from birth — which is what makes a
 // table nobody names a leak rather than a dead table.
 
-// newSchema creates an empty schema and drops it when the test ends.
-func newSchema(t *testing.T, name string) {
-	t.Helper()
-	id := pgx.Identifier{name}.Sanitize()
-	execSchema(t,
-		[]string{`DROP SCHEMA IF EXISTS ` + id + ` CASCADE`},
-		[]string{
-			`DROP SCHEMA IF EXISTS ` + id + ` CASCADE`,
-			`CREATE SCHEMA ` + id,
-		})
-}
-
-// referenceGrants gives a schema the README's grants: USAGE, the
-// schema-wide GRANT and the default privileges. From then on every table,
-// view or partition the superuser creates in it is readable by tenant_app
-// and tenant_admin from birth, exactly as in the reference deployment.
-func referenceGrants(t *testing.T, name string) {
-	t.Helper()
-	id := pgx.Identifier{name}.Sanitize()
-	execSchema(t, nil, []string{
-		`GRANT USAGE ON SCHEMA ` + id + ` TO tenant_app, tenant_admin`,
-		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_app`,
-		`GRANT SELECT ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_admin`,
-		`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app`,
-		`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT ON TABLES TO tenant_admin`,
-	})
-}
-
-// scratchSchema creates a schema under the reference grants: newSchema,
-// then referenceGrants.
-func scratchSchema(t *testing.T, name string) {
-	t.Helper()
-	newSchema(t, name)
-	referenceGrants(t, name)
-}
-
-// tenantTableDDL protects a table the way the README does: ENABLE, FORCE,
-// the tenant and central policies, and the restrictive deny for the bare
-// login. table is the bare name, quoted where SQL needs it.
-func tenantTableDDL(schema, table string) []string {
-	q := pgx.Identifier{schema, table}.Sanitize()
-	return []string{
-		`ALTER TABLE ` + q + ` ENABLE ROW LEVEL SECURITY`,
-		`ALTER TABLE ` + q + ` FORCE ROW LEVEL SECURITY`,
-		`CREATE POLICY tenant_isolation ON ` + q + ` TO tenant_app
-			USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-			WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-		`CREATE POLICY central_access ON ` + q + ` TO tenant_admin USING (true)`,
-		`CREATE POLICY bare_login_deny ON ` + q + ` AS RESTRICTIVE TO app_user USING (false)`,
-	}
-}
-
-// createTable makes a tenant table with the reference columns and
-// protects it.
-func createTable(t *testing.T, schema, table string) {
-	t.Helper()
-	execSchema(t, nil, append([]string{
-		`CREATE TABLE ` + pgx.Identifier{schema, table}.Sanitize() + ` (
-			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-			tenant_id text NOT NULL,
-			name text NOT NULL
-		)`,
-	}, tenantTableDDL(schema, table)...))
-}
-
-// insertRow inserts one row for tenant into schema.table as the tenant
-// itself, through the package: the insert passes the table's policies or
-// fails loudly.
-func insertRow(t *testing.T, schema, table string, tenant tenancy.TenantID, name string) {
-	t.Helper()
-	if err := db.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
-		_, err := tx.Exec(t.Context(),
-			`INSERT INTO `+pgx.Identifier{schema, table}.Sanitize()+` (tenant_id, name) VALUES ($1, $2)`,
-			string(tenant), name)
-		return err
-	}); err != nil {
-		t.Fatalf("insert into %s as tenant %q: %v", table, tenant, err)
-	}
-}
-
 // tenantSees counts the rows in relation as the tenant role, scoped to
 // tenant. The error is the caller's to assert on: a relation the tenant
 // role cannot read fails with a privilege error, which is a result too.
@@ -273,34 +193,6 @@ func TestVerifyAllDefaultsToPublicSchema(t *testing.T) {
 func createPartitionedTable(t *testing.T, schema, table string, partitions map[string][]string) {
 	t.Helper()
 	createPartitionedTableWith(t, schema, table, partitions, tenantTableDDL)
-}
-
-// createPartitionedTableWith is createPartitionedTable with the
-// statements that protect the parent given by the caller: the reference
-// ones, or ones written for other roles.
-func createPartitionedTableWith(t *testing.T, schema, table string, partitions map[string][]string, protect func(schema, table string) []string) {
-	t.Helper()
-	parent := pgx.Identifier{schema, table}.Sanitize()
-	stmts := []string{
-		`CREATE TABLE ` + parent + ` (
-			id bigint GENERATED ALWAYS AS IDENTITY,
-			tenant_id text NOT NULL,
-			name text NOT NULL,
-			PRIMARY KEY (tenant_id, id)
-		) PARTITION BY LIST (tenant_id)`,
-	}
-	for name, tenants := range partitions {
-		bound := `DEFAULT`
-		if len(tenants) > 0 {
-			quoted := make([]string, len(tenants))
-			for i, tenant := range tenants {
-				quoted[i] = `'` + tenant + `'`
-			}
-			bound = `FOR VALUES IN (` + strings.Join(quoted, ", ") + `)`
-		}
-		stmts = append(stmts, `CREATE TABLE `+pgx.Identifier{schema, name}.Sanitize()+` PARTITION OF `+parent+` `+bound)
-	}
-	execSchema(t, nil, append(stmts, protect(schema, table)...))
 }
 
 // TestVerifyAllRequiresSecurityInvokerOnViews is the audit's case. A view
