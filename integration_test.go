@@ -32,80 +32,194 @@ func tenantCount(ctx context.Context, t *testing.T, id tenancy.TenantID) int64 {
 	return n
 }
 
+// scopedRun runs fn in a transaction the database scopes to the tenant ctx
+// carries, and finishes that transaction as its caller expects it
+// finished: committed when fn returns nil, rolled back otherwise.
+type scopedRun func(ctx context.Context, fn func(tenancy.Tx) error) error
+
+// scopedWays are the two ways into a tenant-scoped transaction. Every leak
+// assertion runs through both: the isolation is the database's, and must
+// not depend on which code began the transaction.
+var scopedWays = []struct {
+	name string
+	run  scopedRun
+}{
+	{"Tx", runWithTx},
+	{"Scope", runWithScope},
+}
+
+// runWithTx is the package's own way: DB.Tx begins, scopes and finishes
+// the transaction.
+func runWithTx(ctx context.Context, fn func(tenancy.Tx) error) error {
+	return db.Tx(ctx, fn)
+}
+
+// runWithScope is the way of an adapter that owns its transaction: begin
+// it on the pool, scope it with DB.Scope, and commit or roll it back by
+// hand.
+func runWithScope(ctx context.Context, fn func(tenancy.Tx) error) error {
+	tx, err := appPool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin a transaction to scope: %w", err)
+	}
+	defer tx.Rollback(ctx) // a no-op once the transaction is committed
+	stx, err := db.Scope(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := fn(stx); err != nil {
+		return err
+	}
+	return stx.Commit(ctx)
+}
+
+// bothWays runs assert once per way into a tenant-scoped transaction, each
+// as a subtest named for the way.
+func bothWays(t *testing.T, assert func(t *testing.T, run scopedRun)) {
+	t.Helper()
+	for _, way := range scopedWays {
+		t.Run(way.name, func(t *testing.T) {
+			assert(t, way.run)
+		})
+	}
+}
+
+// seenBy counts the widgets tenant id sees, through run: the same
+// statement tenantCount runs, in a transaction begun either way.
+func seenBy(ctx context.Context, t *testing.T, run scopedRun, id tenancy.TenantID) int64 {
+	t.Helper()
+	var n int64
+	err := run(tenancy.WithTenant(ctx, id), func(tx tenancy.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n)
+	})
+	if err != nil {
+		t.Fatalf("count widgets for %q: %v", id, err)
+	}
+	return n
+}
+
 func TestTenantSeesOnlyOwnRows(t *testing.T) {
 	requireDB(t)
-	ctx := t.Context()
 
-	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
-	insertWidget(ctx, t, a, "a1")
-	insertWidget(ctx, t, a, "a2")
-	insertWidget(ctx, t, b, "b1")
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		ctx := t.Context()
 
-	if got := tenantCount(ctx, t, a); got != 2 {
-		t.Fatalf("tenant a sees %d widgets, want 2", got)
-	}
-	if got := tenantCount(ctx, t, b); got != 1 {
-		t.Fatalf("tenant b sees %d widgets, want 1", got)
-	}
+		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+		insertWidget(ctx, t, a, "a1")
+		insertWidget(ctx, t, a, "a2")
+		insertWidget(ctx, t, b, "b1")
+
+		if got := seenBy(ctx, t, run, a); got != 2 {
+			t.Fatalf("tenant a sees %d widgets, want 2", got)
+		}
+		if got := seenBy(ctx, t, run, b); got != 1 {
+			t.Fatalf("tenant b sees %d widgets, want 1", got)
+		}
+
+		// What each one sees is its own: no row of the other's is in it.
+		for _, tc := range []struct{ self, other tenancy.TenantID }{{a, b}, {b, a}} {
+			var foreign int64
+			err := run(tenancy.WithTenant(ctx, tc.self), func(tx tenancy.Tx) error {
+				return tx.QueryRow(ctx, `SELECT count(*) FROM widgets WHERE tenant_id = $1`, string(tc.other)).Scan(&foreign)
+			})
+			if err != nil {
+				t.Fatalf("count tenant %q's rows as tenant %q: %v", tc.other, tc.self, err)
+			}
+			if foreign != 0 {
+				t.Fatalf("tenant %q sees %d rows of tenant %q, want 0", tc.self, foreign, tc.other)
+			}
+		}
+	})
 }
 
 func TestCrossTenantReadReturnsNoRows(t *testing.T) {
 	requireDB(t)
-	ctx := t.Context()
 
-	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
-	pk := insertWidget(ctx, t, a, "a1")
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		ctx := t.Context()
 
-	err := db.Tx(tenancy.WithTenant(ctx, b), func(tx tenancy.Tx) error {
-		var name string
-		return tx.QueryRow(ctx, `SELECT name FROM widgets WHERE id = $1`, pk).Scan(&name)
+		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+		pk := insertWidget(ctx, t, a, "a1")
+		pkB := insertWidget(ctx, t, b, "b1")
+
+		err := run(tenancy.WithTenant(ctx, b), func(tx tenancy.Tx) error {
+			// Its own row is there to be read: b is scoped, not shut out
+			// of the table, which is what the missing row below means.
+			var own string
+			if err := tx.QueryRow(ctx, `SELECT name FROM widgets WHERE id = $1`, pkB).Scan(&own); err != nil || own != "b1" {
+				return fmt.Errorf("tenant b reads its own row as %q (%v), want b1", own, err)
+			}
+			var name string
+			return tx.QueryRow(ctx, `SELECT name FROM widgets WHERE id = $1`, pk).Scan(&name)
+		})
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("cross-tenant read: got %v, want pgx.ErrNoRows (the row must not exist for tenant b)", err)
+		}
 	})
-	if !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("cross-tenant read: got %v, want pgx.ErrNoRows (the row must not exist for tenant b)", err)
-	}
 }
 
 func TestCrossTenantUpdateAffectsZeroRows(t *testing.T) {
 	requireDB(t)
-	ctx := t.Context()
 
-	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
-	pk := insertWidget(ctx, t, a, "a1")
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		ctx := t.Context()
 
-	var tag pgconn.CommandTag
-	err := db.Tx(tenancy.WithTenant(ctx, b), func(tx tenancy.Tx) error {
-		var err error
-		tag, err = tx.Exec(ctx, `UPDATE widgets SET name = 'stolen' WHERE id = $1`, pk)
-		return err
+		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+		pk := insertWidget(ctx, t, a, "a1")
+		pkB := insertWidget(ctx, t, b, "b1")
+
+		var tag, own pgconn.CommandTag
+		err := run(tenancy.WithTenant(ctx, b), func(tx tenancy.Tx) error {
+			var err error
+			// Its own row it can update: the zero below is isolation, not
+			// a transaction shut out of the table.
+			if own, err = tx.Exec(ctx, `UPDATE widgets SET name = 'b1-renamed' WHERE id = $1`, pkB); err != nil {
+				return err
+			}
+			tag, err = tx.Exec(ctx, `UPDATE widgets SET name = 'stolen' WHERE id = $1`, pk)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("cross-tenant update: %v", err)
+		}
+		if own.RowsAffected() != 1 {
+			t.Fatalf("tenant b updated %d of its own rows, want 1: the transaction is not scoped to b", own.RowsAffected())
+		}
+		if tag.RowsAffected() != 0 {
+			t.Fatalf("cross-tenant update touched %d rows, want 0", tag.RowsAffected())
+		}
+		if centralCount(ctx, t, a) != 1 {
+			t.Fatal("row disappeared: a cross-tenant update must not delete or alter another tenant's row")
+		}
 	})
-	if err != nil {
-		t.Fatalf("cross-tenant update: %v", err)
-	}
-	if tag.RowsAffected() != 0 {
-		t.Fatalf("cross-tenant update touched %d rows, want 0", tag.RowsAffected())
-	}
-	if centralCount(ctx, t, a) != 1 {
-		t.Fatal("row disappeared: a cross-tenant update must not delete or alter another tenant's row")
-	}
 }
 
 func TestCrossTenantInsertIsRejected(t *testing.T) {
 	requireDB(t)
-	ctx := t.Context()
 
-	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		ctx := t.Context()
 
-	err := db.Tx(tenancy.WithTenant(ctx, b), func(tx tenancy.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'forged')`, string(a))
-		return err
+		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+
+		err := run(tenancy.WithTenant(ctx, b), func(tx tenancy.Tx) error {
+			// Its own row goes in first: the 42501 below is the tenant
+			// policy refusing the forged tenant, not a transaction shut
+			// out of the table altogether.
+			if _, err := tx.Exec(ctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'own')`, string(b)); err != nil {
+				return fmt.Errorf("tenant b inserting its own row: %v", err)
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'forged')`, string(a))
+			return err
+		})
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("cross-tenant insert: got %v, want RLS policy violation 42501", err)
+		}
+		if centralCount(ctx, t, a) != 0 {
+			t.Fatal("a forged row landed in tenant a's data")
+		}
 	})
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
-		t.Fatalf("cross-tenant insert: got %v, want RLS policy violation 42501", err)
-	}
-	if centralCount(ctx, t, a) != 0 {
-		t.Fatal("a forged row landed in tenant a's data")
-	}
 }
 
 // TestHostileTenantIDIsInert proves that client-controlled tenant IDs are
@@ -116,77 +230,85 @@ func TestCrossTenantInsertIsRejected(t *testing.T) {
 // under exactly that byte sequence — nothing is parsed, nothing executes.
 func TestHostileTenantIDIsInert(t *testing.T) {
 	requireDB(t)
-	ctx := t.Context()
 
-	victim := uniqueTenant(t, "victim")
-	insertWidget(ctx, t, victim, "secret")
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		ctx := t.Context()
 
-	// The classic injection payload as the tenant ID itself.
-	hostile := tenancy.TenantID(`Robert'); DROP TABLE widgets;--'`)
-	insertWidget(ctx, t, hostile, "mine")
+		victim := uniqueTenant(t, "victim")
+		insertWidget(ctx, t, victim, "secret")
 
-	// The hostile tenant sees exactly its own row: the payload is data.
-	if got := tenantCount(ctx, t, hostile); got != 1 {
-		t.Fatalf("injection-payload tenant sees %d widgets, want exactly its own 1", got)
-	}
-	if got := tenantCount(ctx, t, victim); got != 1 {
-		t.Fatalf("victim sees %d widgets, want 1", got)
-	}
-
-	// Near-miss IDs — the victim's name wrapped in quotes or whitespace —
-	// match nothing: the comparison is exact, there is no parsing.
-	for _, near := range []string{
-		`"` + string(victim) + `"`,
-		`'` + string(victim) + `'`,
-		" " + string(victim),
-		string(victim) + " ",
-	} {
-		if got := tenantCount(ctx, t, tenancy.TenantID(near)); got != 0 {
-			t.Fatalf("near-miss tenant %q sees %d widgets, want 0", near, got)
+		// The classic injection payload as the tenant ID itself. It is a
+		// fixed ID, so a row the other way left under it would pass for its
+		// own: start from none.
+		hostile := tenancy.TenantID(`Robert'); DROP TABLE widgets;--'`)
+		if _, err := superPool.Exec(ctx, `DELETE FROM widgets WHERE tenant_id = $1`, string(hostile)); err != nil {
+			t.Fatalf("clear the payload tenant's rows: %v", err)
 		}
-	}
+		insertWidget(ctx, t, hostile, "mine")
 
-	// Pathological shapes: unicode and a 10KB ID.
-	for _, weird := range []tenancy.TenantID{
-		"tenant-租户-🙂",
-		tenancy.TenantID(strings.Repeat("x", 10_000)),
-	} {
-		if got := tenantCount(ctx, t, weird); got != 0 {
-			t.Fatalf("unicode or oversized tenant ID sees %d widgets, want 0", got)
+		// The hostile tenant sees exactly its own row: the payload is data.
+		if got := seenBy(ctx, t, run, hostile); got != 1 {
+			t.Fatalf("injection-payload tenant sees %d widgets, want exactly its own 1", got)
 		}
-	}
+		if got := seenBy(ctx, t, run, victim); got != 1 {
+			t.Fatalf("victim sees %d widgets, want 1", got)
+		}
 
-	// The payload executed as SQL would have dropped the table: it did not.
-	if centralCount(ctx, t, victim) != 1 || centralCount(ctx, t, hostile) != 1 {
-		t.Fatal("the widgets table did not survive the payload intact")
-	}
-
-	// The same payload through the client-facing surface: a raw header
-	// resolver with no validation. Defense in depth — hostile data stays
-	// inert even when nobody checked it.
-	handler := tenancy.Middleware(tenancy.Header("X-Tenant-ID"))(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			var seen int64
-			err := db.Tx(r.Context(), func(tx tenancy.Tx) error {
-				if tx.Tenant() != hostile {
-					t.Errorf("middleware resolved tenant %q, want the exact payload", tx.Tenant())
-				}
-				return tx.QueryRow(r.Context(), `SELECT count(*) FROM widgets`).Scan(&seen)
-			})
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
+		// Near-miss IDs — the victim's name wrapped in quotes or whitespace —
+		// match nothing: the comparison is exact, there is no parsing.
+		for _, near := range []string{
+			`"` + string(victim) + `"`,
+			`'` + string(victim) + `'`,
+			" " + string(victim),
+			string(victim) + " ",
+		} {
+			if got := seenBy(ctx, t, run, tenancy.TenantID(near)); got != 0 {
+				t.Fatalf("near-miss tenant %q sees %d widgets, want 0", near, got)
 			}
-			fmt.Fprint(w, seen)
-		}))
+		}
 
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	r.Header.Set("X-Tenant-ID", string(hostile))
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || w.Body.String() != "1" {
-		t.Fatalf("raw-header resolver: status %d body %q, want 200 and 1 (its own row only)", w.Code, w.Body.String())
-	}
+		// Pathological shapes: unicode and a 10KB ID.
+		for _, weird := range []tenancy.TenantID{
+			"tenant-租户-🙂",
+			tenancy.TenantID(strings.Repeat("x", 10_000)),
+		} {
+			if got := seenBy(ctx, t, run, weird); got != 0 {
+				t.Fatalf("unicode or oversized tenant ID sees %d widgets, want 0", got)
+			}
+		}
+
+		// The payload executed as SQL would have dropped the table: it did not.
+		if centralCount(ctx, t, victim) != 1 || centralCount(ctx, t, hostile) != 1 {
+			t.Fatal("the widgets table did not survive the payload intact")
+		}
+
+		// The same payload through the client-facing surface: a raw header
+		// resolver with no validation. Defense in depth — hostile data stays
+		// inert even when nobody checked it.
+		handler := tenancy.Middleware(tenancy.Header("X-Tenant-ID"))(http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				var seen int64
+				err := run(r.Context(), func(tx tenancy.Tx) error {
+					if tx.Tenant() != hostile {
+						t.Errorf("middleware resolved tenant %q, want the exact payload", tx.Tenant())
+					}
+					return tx.QueryRow(r.Context(), `SELECT count(*) FROM widgets`).Scan(&seen)
+				})
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				fmt.Fprint(w, seen)
+			}))
+
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("X-Tenant-ID", string(hostile))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Body.String() != "1" {
+			t.Fatalf("raw-header resolver: status %d body %q, want 200 and 1 (its own row only)", w.Code, w.Body.String())
+		}
+	})
 }
 
 func TestMissingTenantIsLoud(t *testing.T) {
@@ -244,34 +366,43 @@ func TestBareLoginRoleSeesNothing(t *testing.T) {
 
 func TestNoTenantInheritanceOnConnectionReuse(t *testing.T) {
 	requireDB(t)
-	ctx := t.Context()
 
-	a := uniqueTenant(t, "a")
-	for i := 0; i < 5; i++ {
-		insertWidget(ctx, t, a, fmt.Sprintf("a%d", i))
-	}
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		ctx := t.Context()
 
-	// After several tenant transactions, a connection from the same pool
-	// with the tenant role but no tenant setting must see nothing: the
-	// tenant died with the transaction that set it.
-	tx, err := appPool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SET LOCAL ROLE tenant_app`); err != nil {
-		t.Fatalf("set role: %v", err)
-	}
-	var n int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n); err != nil {
-		t.Fatalf("query: %v", err)
-	}
-	if n != 0 {
-		t.Fatalf("a reused connection inherited tenant %q: saw %d rows", a, n)
-	}
-	if got := centralCount(ctx, t, a); got != 5 {
-		t.Fatalf("central count = %d, want 5: rows must all belong to their own tenant", got)
-	}
+		a := uniqueTenant(t, "a")
+		for i := 0; i < 5; i++ {
+			err := run(tenancy.WithTenant(ctx, a), func(tx tenancy.Tx) error {
+				_, err := tx.Exec(ctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, $2)`, string(a), fmt.Sprintf("a%d", i))
+				return err
+			})
+			if err != nil {
+				t.Fatalf("insert widget for %q: %v", a, err)
+			}
+		}
+
+		// After several tenant transactions, a connection from the same pool
+		// with the tenant role but no tenant setting must see nothing: the
+		// tenant died with the transaction that set it.
+		tx, err := appPool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `SET LOCAL ROLE tenant_app`); err != nil {
+			t.Fatalf("set role: %v", err)
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("a reused connection inherited tenant %q: saw %d rows", a, n)
+		}
+		if got := centralCount(ctx, t, a); got != 5 {
+			t.Fatalf("central count = %d, want 5: rows must all belong to their own tenant", got)
+		}
+	})
 }
 
 func TestCentralSeesAllTenants(t *testing.T) {
@@ -395,62 +526,64 @@ func TestConcurrentTenantsDoNotLeak(t *testing.T) {
 	const goroutinesPerTenant = 8
 	const insertsPerGoroutine = 5
 
-	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
-	other := map[tenancy.TenantID]tenancy.TenantID{a: b, b: a}
+	bothWays(t, func(t *testing.T, run scopedRun) {
+		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
+		other := map[tenancy.TenantID]tenancy.TenantID{a: b, b: a}
 
-	var wg sync.WaitGroup
-	errCh := make(chan error, 2*goroutinesPerTenant)
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2*goroutinesPerTenant)
 
-	for i := 0; i < goroutinesPerTenant; i++ {
-		for _, ten := range []tenancy.TenantID{a, b} {
-			ten := ten
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ctx := tenancy.WithTenant(context.Background(), ten)
-				for j := 0; j < insertsPerGoroutine; j++ {
-					err := db.Tx(ctx, func(tx tenancy.Tx) error {
-						if _, err := tx.Exec(ctx,
-							`INSERT INTO widgets (tenant_id, name) VALUES ($1, $2)`,
-							string(ten), fmt.Sprintf("w%d", j)); err != nil {
-							return err
+		for i := 0; i < goroutinesPerTenant; i++ {
+			for _, ten := range []tenancy.TenantID{a, b} {
+				ten := ten
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx := tenancy.WithTenant(context.Background(), ten)
+					for j := 0; j < insertsPerGoroutine; j++ {
+						err := run(ctx, func(tx tenancy.Tx) error {
+							if _, err := tx.Exec(ctx,
+								`INSERT INTO widgets (tenant_id, name) VALUES ($1, $2)`,
+								string(ten), fmt.Sprintf("w%d", j)); err != nil {
+								return err
+							}
+							// The leak detector: the other tenant's rows must be
+							// invisible even while both tenants insert
+							// concurrently on shared connections.
+							var otherRows int
+							if err := tx.QueryRow(ctx,
+								`SELECT count(*) FROM widgets WHERE tenant_id = $1`,
+								string(other[ten])).Scan(&otherRows); err != nil {
+								return err
+							}
+							if otherRows != 0 {
+								return fmt.Errorf("LEAK: tenant %q saw %d rows of tenant %q", ten, otherRows, other[ten])
+							}
+							return nil
+						})
+						if err != nil {
+							errCh <- fmt.Errorf("tenant %q: %w", ten, err)
+							return
 						}
-						// The leak detector: the other tenant's rows must
-						// be invisible even while both tenants insert
-						// concurrently on shared connections.
-						var otherRows int
-						if err := tx.QueryRow(ctx,
-							`SELECT count(*) FROM widgets WHERE tenant_id = $1`,
-							string(other[ten])).Scan(&otherRows); err != nil {
-							return err
-						}
-						if otherRows != 0 {
-							return fmt.Errorf("LEAK: tenant %q saw %d rows of tenant %q", ten, otherRows, other[ten])
-						}
-						return nil
-					})
-					if err != nil {
-						errCh <- fmt.Errorf("tenant %q: %w", ten, err)
-						return
 					}
-				}
-			}()
+				}()
+			}
 		}
-	}
 
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Error(err)
-	}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Error(err)
+		}
 
-	want := int64(goroutinesPerTenant * insertsPerGoroutine)
-	if got := centralCount(t.Context(), t, a); got != want {
-		t.Fatalf("tenant a ended with %d widgets, want %d", got, want)
-	}
-	if got := centralCount(t.Context(), t, b); got != want {
-		t.Fatalf("tenant b ended with %d widgets, want %d", got, want)
-	}
+		want := int64(goroutinesPerTenant * insertsPerGoroutine)
+		if got := centralCount(t.Context(), t, a); got != want {
+			t.Fatalf("tenant a ended with %d widgets, want %d", got, want)
+		}
+		if got := centralCount(t.Context(), t, b); got != want {
+			t.Fatalf("tenant b ended with %d widgets, want %d", got, want)
+		}
+	})
 }
 
 func TestMiddlewareEndToEnd(t *testing.T) {
