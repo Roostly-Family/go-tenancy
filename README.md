@@ -431,6 +431,17 @@ func newHarness(t *testing.T) *tenancytest.DB {
 
 `Build` runs in whichever process asks first, under a lock, so test binaries that share a server through `TEST_DATABASE_URL` build the template once between them. The template stays on the server under its `Name`. A copy has every table, row, policy and grant `Build` left, and nothing PostgreSQL keeps outside a database, such as roles.
 
+`Verify` is the read half of the isolation proof: it counts rows. `AssertIsolated` is the write half, for a table of your own: one tenant cannot insert a row for another, update or delete another's row, take one over with an upsert, or load rows with `COPY FROM`. Name the table, the tenant whose row is attacked, the tenant that attacks it, and the values of every other column an insert needs; the primary key and the column list come from the catalog. Everything it writes is rolled back.
+
+```go
+tenancytest.AssertIsolated(t, h, "invoices", "acme", "globex", map[string]any{
+    "customer_id": 7,
+    "number":      "INV-001",
+})
+```
+
+A table it cannot prove — one with no primary key, or rows the central role cannot count — is reported, and never reads as isolated.
+
 Rollback mode runs on a single connection (sequential tests only) and ignores transaction options; concurrency and pool-behavior tests use the harness's real pool. Importing `tenancytest` pulls in testcontainers-go, so keep it in test files. Set `TEST_DATABASE_URL` to reuse an existing server instead of starting a container (the DSN needs privileges to create roles and databases).
 
 ## Security notes
