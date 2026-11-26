@@ -109,6 +109,20 @@ func snippetBackground(ctx context.Context, db *tenancy.DB, job Job) error {
 	return err
 }
 
+func snippetScope(ctx context.Context, pool *pgxpool.Pool, db *tenancy.DB) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)           // no-op once committed
+	scoped, err := db.Scope(ctx, tx) // reads the tenant from ctx
+	if err != nil {
+		return err
+	}
+	_ = scoped
+	return nil
+}
+
 func snippetCentral(ctx context.Context, db *tenancy.DB, userID string) ([]string, error) {
 	var tenants []string
 	err := db.Central(ctx, func(tx pgx.Tx) error {

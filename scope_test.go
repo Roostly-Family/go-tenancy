@@ -482,3 +482,70 @@ func TestScopeFailureLeavesTheRollbackToCaller(t *testing.T) {
 		t.Fatalf("the pool created %d connections, want 1: the failed Scope cost a connection", got)
 	}
 }
+
+type scopeCommitSpyTx struct {
+	scopeSpyTx
+	committed  int
+	rolledBack int
+}
+
+func (tx *scopeCommitSpyTx) Commit(context.Context) error {
+	tx.committed++
+	return nil
+}
+
+func (tx *scopeCommitSpyTx) Rollback(context.Context) error {
+	tx.rolledBack++
+	return nil
+}
+
+func TestScopeForwardsCommitRollbackAndAppliesSettings(t *testing.T) {
+	ctx := tenancy.WithTenant(context.Background(), "acme")
+
+	pool := &scopeSpyPool{}
+	db := tenancy.New(pool, tenancy.Config{}, tenancy.WithSettings(func(context.Context) []tenancy.Setting {
+		return []tenancy.Setting{{Name: "app.user_id", Value: "u1"}}
+	}))
+
+	tx := &scopeCommitSpyTx{}
+	stx, err := db.Scope(ctx, tx)
+	if err != nil {
+		t.Fatalf("Scope with settings: %v", err)
+	}
+	if len(tx.statements) != 1 {
+		t.Fatalf("Scope sent %d statements, want 1", len(tx.statements))
+	}
+	wantSQL := "SELECT set_config('role', $1, true), set_config($2, $3, true), set_config($4, $5, true)"
+	wantArgs := []any{tenancy.DefaultTenantRole, tenancy.DefaultSetting, "acme", "app.user_id", "u1"}
+	if tx.statements[0].sql != wantSQL || !reflect.DeepEqual(tx.statements[0].args, wantArgs) {
+		t.Fatalf("Scope sent %q %v, want %q %v", tx.statements[0].sql, tx.statements[0].args, wantSQL, wantArgs)
+	}
+	if tx.committed != 0 || tx.rolledBack != 0 {
+		t.Fatalf("Scope committed=%d rolledBack=%d, want 0 and 0", tx.committed, tx.rolledBack)
+	}
+	if err := stx.Commit(ctx); err != nil {
+		t.Fatalf("stx.Commit: %v", err)
+	}
+	if err := stx.Rollback(ctx); err != nil {
+		t.Fatalf("stx.Rollback: %v", err)
+	}
+	if tx.committed != 1 || tx.rolledBack != 1 {
+		t.Fatalf("forwarded committed=%d rolledBack=%d, want 1 and 1", tx.committed, tx.rolledBack)
+	}
+
+	// Invalid setting fails before tx is touched.
+	badDB := tenancy.New(pool, tenancy.Config{}, tenancy.WithSettings(func(context.Context) []tenancy.Setting {
+		return []tenancy.Setting{{Name: "role", Value: "postgres"}}
+	}))
+	badTx := &scopeSpyTx{}
+	stx, err = badDB.Scope(ctx, badTx)
+	if err == nil {
+		t.Fatal("Scope with invalid setting returned nil, want error")
+	}
+	if len(badTx.statements) != 0 {
+		t.Fatalf("Scope with invalid setting touched tx: %v", badTx.statements)
+	}
+	if stx != (tenancy.Tx{}) {
+		t.Fatalf("Scope with invalid setting returned %+v, want zero Tx", stx)
+	}
+}

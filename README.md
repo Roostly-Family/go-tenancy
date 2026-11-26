@@ -216,6 +216,24 @@ err := db.Tx(ctx, func(tx tenancy.Tx) error {
 })
 ```
 
+### A transaction of your own
+
+Code that owns its `pgx.Tx` — a queue adapter's transaction manager, a unit of work that spans several repositories — applies the same scope by hand:
+
+```go
+tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)           // no-op once committed
+scoped, err := db.Scope(ctx, tx) // reads the tenant from ctx
+if err != nil {
+	return err
+}
+```
+
+`Scope` hands back a `tenancy.Tx`, so the repositories that require one take it unchanged. It never commits or rolls back, also when it fails: the transaction is then aborted and the rollback is yours. Call it before the first statement, since it cannot reach one that has already run. The scope is a round trip of its own, one more than `db.Tx` takes.
+
 ### Central: cross-tenant queries, explicitly
 
 ```go
@@ -487,6 +505,7 @@ What each benchmark measures:
 | `TxQueries/{1,10,50}` | how the fixed scope overhead amortizes across queries in one transaction |
 | `TxQueriesStickyRole` | the role-switch control (see findings) |
 | `TxQueryFloor` | begin, scope and the query in one batch, then commit — the two-round-trip floor, hand-rolled; what is still on the table |
+| `Scope/{Empty,Query}` | scoping a transaction the caller began; `Scope/Query` against `RawTxQuery` is the round trip the batched begin saves |
 | `TenReads/{sequenced,batched}` | the application-level batching win |
 | `BatchQuery` | the read of `TxQuery` through `DB.Batch`: scope and query in one pipeline, one round trip |
 
