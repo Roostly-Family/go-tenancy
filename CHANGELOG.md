@@ -70,6 +70,11 @@ API; each break is listed under its release, with what to change.
   suite on PostgreSQL 15 to 19, the supported releases. Verify still judges
   older servers, down to the CVE-2024-10976 floor.
 
+- Indirect dependencies `github.com/klauspost/compress` (to v1.20.2) and
+  `go.opentelemetry.io/otel` (to v1.47.0) move past GO-2026-6865 and
+  GO-2026-6974, which govulncheck found reachable through the examples.
+  CI now runs govulncheck, and Dependabot proposes updates weekly.
+
 ### Fixed
 
 - Verify passed a second permissive policy `USING (true)`, a `WITH CHECK

@@ -2,7 +2,9 @@ BENCHTIME ?= 1s
 FUZZTIME ?= 30s
 FUZZMINIMIZETIME ?= 5s
 
-.PHONY: test test-unit bench bench-stat fuzz lint apidiff fmt tidy
+.PHONY: test test-unit bench bench-stat fuzz lint apidiff vulncheck fmt tidy
+
+GOVULNCHECK_VERSION ?= v1.10.0
 
 test: ## Run the full suite (each test binary starts a throwaway PostgreSQL; needs Docker)
 	go test -race -count=1 ./...
@@ -28,6 +30,9 @@ lint: ## go vet plus a gofmt drift check
 
 apidiff: ## Fail on an incompatible API change against the latest tag
 	@scripts/apidiff.sh
+
+vulncheck: ## Fail on a known vulnerability the code calls (queries vuln.go.dev)
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 fmt: ## Format all Go sources
 	gofmt -w .

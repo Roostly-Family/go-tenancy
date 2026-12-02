@@ -70,6 +70,20 @@ jobs:
       - run: make fuzz FUZZTIME=15s FUZZMINIMIZETIME=3s
         if: matrix.postgres == '19'
 
+  # Known vulnerabilities in the code the module and its examples call,
+  # from the Go vulnerability database. A finding fails the job; one in a
+  # dependency the code never calls is reported and does not.
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - run: go mod download
+      - run: make vulncheck
+
   # The compatibility gate: an incompatible change to what a consumer can
   # import, measured from the latest tag, fails here. Its own job, so it is
   # a check a branch can require on its own and does not wait for the suite.
