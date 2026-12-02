@@ -25,11 +25,11 @@ jobs:
         go: [floor, stable]
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: matrix.go == 'floor'
         with:
           go-version-file: go.mod
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: matrix.go == 'stable'
         with:
           go-version: stable
@@ -54,7 +54,7 @@ jobs:
       TENANCYTEST_IMAGE: postgres:${{ matrix.postgres }}-alpine
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: go mod download
@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
       - run: go mod download
@@ -99,7 +99,7 @@ jobs:
       # The newest Go, not go.mod's floor: the gate builds the tagged tree
       # too, and a tag may ask for a newer Go than the floor (v0.1.0 asks
       # for 1.27.3).
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
       - run: go mod download
