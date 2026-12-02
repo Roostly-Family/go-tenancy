@@ -18,9 +18,7 @@ const benchTenant = "bench-tenant"
 // up front so the benchmarks measure transactions, not handshakes.
 func benchDB(b *testing.B) (*tenancy.DB, *pgxpool.Pool) {
 	b.Helper()
-	if !dbAvailable {
-		b.Skip("no test database available: set TEST_DATABASE_URL or start Docker")
-	}
+	requireDB(b)
 	cfg, err := pgxpool.ParseConfig(appDSN)
 	if err != nil {
 		b.Fatalf("parse app DSN: %v", err)

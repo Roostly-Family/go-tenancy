@@ -208,6 +208,7 @@ func createPartitionedTable(t *testing.T, schema, table string, partitions map[s
 // afterwards is covered by the default privileges.
 func TestVerifyAllRequiresSecurityInvokerOnViews(t *testing.T) {
 	requireDB(t)
+	requireServer(t, 150000, "security_invoker views")
 	ctx := t.Context()
 	const schema = "verify_views"
 	newSchema(t, schema)
@@ -313,6 +314,7 @@ func TestVerifyAllLeavesViewsOverSharedTablesAlone(t *testing.T) {
 // tenants' rows.
 func TestVerifyAllRejectsMaterializedViewsTheTenantRoleReads(t *testing.T) {
 	requireDB(t)
+	requireServer(t, 150000, "the fixture has a security_invoker view")
 	const schema = "verify_matviews"
 	scratchSchema(t, schema)
 	createTable(t, schema, "invoices")

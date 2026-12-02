@@ -24,7 +24,7 @@ import (
 func newTestServer(t *testing.T) (*httptest.Server, *tenancytest.DB) {
 	t.Helper()
 	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -298,7 +298,7 @@ func TestStatsAndReminders(t *testing.T) {
 // once the deny for the bare login is dropped.
 func TestStartupCheckPassesOnTheExample(t *testing.T) {
 	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -469,7 +469,7 @@ func listFindings(findings []tenancy.Finding) string {
 // and the probes on the new tables. A shape broken is named.
 func TestStartupCheckOnTheNewShapes(t *testing.T) {
 	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -479,7 +479,7 @@ func TestStartupCheckOnTheNewShapes(t *testing.T) {
 
 	// With rows present, the migration runs again unhindered: the
 	// example restarts freely on the database an earlier boot left.
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate again over the database the first run left: %v", err)
 	}
 
@@ -549,7 +549,7 @@ func TestStartupCheckOnTheNewShapes(t *testing.T) {
 // own rows.
 func TestNewShapesKeepTenantsApart(t *testing.T) {
 	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -612,7 +612,7 @@ func TestNewShapesKeepTenantsApart(t *testing.T) {
 
 func TestStoreRollbackBubble(t *testing.T) {
 	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {

@@ -5,9 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  # Lint and the unit tests: no database, so the fastest signal.
+  unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -15,21 +24,44 @@ jobs:
           go-version-file: go.mod
       - run: go mod download
       - run: make lint
+      - run: make test-unit
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # Verify reads the catalog differently by server release (the SET
+      # option from 16, security_invoker from 15), so every supported
+      # release runs the suite against a real server.
+      matrix:
+        postgres: ["13", "14", "15", "16", "17"]
+    env:
+      TENANCYTEST_IMAGE: postgres:${{ matrix.postgres }}-alpine
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go mod download
       # `make test` starts a throwaway PostgreSQL per test binary
       # (testcontainers-go), the same path as a local run.
       - run: make test
       # Keep the benchmarks compiling and running; full timing runs stay
       # local (make bench-stat) where the hardware is known.
       - run: make bench BENCHTIME=10x
+        if: matrix.postgres == '17'
       # A short fuzz session keeps the tenant-ID property under continuous
       # search; its seed corpus already runs in `make test`.
       - run: make fuzz FUZZTIME=15s FUZZMINIMIZETIME=3s
+        if: matrix.postgres == '17'
 
   # The compatibility gate: an incompatible change to what a consumer can
   # import, measured from the latest tag, fails here. Its own job, so it is
   # a check a branch can require on its own and does not wait for the suite.
   apidiff:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:

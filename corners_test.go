@@ -42,7 +42,7 @@ func TestUpsertCannotTouchInvisibleRows(t *testing.T) {
 				USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
 				WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
 			`CREATE POLICY central_access ON upsert_widgets TO tenant_admin USING (true)`,
-			`CREATE POLICY bare_login_deny ON upsert_widgets AS RESTRICTIVE TO app_user USING (false)`,
+			`CREATE POLICY bare_login_deny ON upsert_widgets AS RESTRICTIVE TO tenancytest_login USING (false)`,
 		})
 
 	a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")

@@ -23,7 +23,7 @@ import (
 func newSchema(t *testing.T) *tenancytest.DB {
 	t.Helper()
 	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return h
@@ -142,7 +142,7 @@ func TestCompositeForeignKey(t *testing.T) {
 		tenant_id text NOT NULL,
 		customer_id bigint NOT NULL REFERENCES customers (id),
 		number text NOT NULL
-	)`}, protection("plain_invoices")...)...)
+	)`}, protect("plain_invoices")...)...)
 	if err := as(t, h, tenantA, `INSERT INTO plain_invoices (tenant_id, customer_id, number) VALUES ($1, $2, 'P-1')`, string(tenantA), customerB); err != nil {
 		t.Fatalf("tenant a hanging an invoice off tenant b's customer: %v, want it to go through, the exposure this rule closes", err)
 	}
@@ -171,7 +171,7 @@ func TestOnDeleteCascade(t *testing.T) {
 		tenant_id text NOT NULL,
 		invoice_id bigint NOT NULL REFERENCES invoices (id) ON DELETE CASCADE,
 		description text NOT NULL
-	)`}, protection("plain_lines")...)...)
+	)`}, protect("plain_lines")...)...)
 	if err := as(t, h, tenantA, `INSERT INTO plain_lines (tenant_id, invoice_id, description) VALUES ($1, $2, 'a on b')`, string(tenantA), invoiceB); err != nil {
 		t.Fatalf("tenant a hanging a line off tenant b's invoice: %v, want it to go through, the exposure this rule closes", err)
 	}
@@ -210,7 +210,7 @@ func TestUniqueConstraintIncludesTheTenant(t *testing.T) {
 		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 		tenant_id text NOT NULL,
 		email text NOT NULL UNIQUE
-	)`}, protection("plain_customers")...)...)
+	)`}, protect("plain_customers")...)...)
 	if err := as(t, h, tenantA, `INSERT INTO plain_customers (tenant_id, email) VALUES ($1, 'sam@example.com')`, string(tenantA)); err != nil {
 		t.Fatalf("tenant a taking the email: %v", err)
 	}
@@ -348,11 +348,16 @@ func TestATableIsProtectedOnlyByItsMigration(t *testing.T) {
 	}
 
 	// The rule: what its migration had to add.
-	exec(t, h, protection("notes")...)
+	exec(t, h, protect("notes")...)
 	if err := h.DB.VerifyAll(t.Context(), tenancy.VerifyOptions{}); err != nil {
 		t.Fatalf("VerifyAll once the table is protected: %v", err)
 	}
 	if got := seen(t, h, tenantA, `SELECT count(*)::text FROM notes`); got != "1" {
 		t.Fatalf("tenant a sees %s notes once the table is protected, want 1", got)
 	}
+}
+
+// protect is tenancy.ProtectTableSQL for the harness's login.
+func protect(table string) []string {
+	return tenancy.ProtectTableSQL(tenancy.Config{}, tenancytest.Login, table)
 }

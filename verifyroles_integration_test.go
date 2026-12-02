@@ -21,7 +21,7 @@ import (
 // scratchRoles is a tenant role, a central role and a login that is a
 // member of both, apart from the reference ones. Roles are cluster-global
 // and every test on the server shares tenant_app, tenant_admin and
-// app_user, so a test that changes what a role is — its attributes, its
+// tenancytest_login, so a test that changes what a role is — its attributes, its
 // memberships — works on its own.
 type scratchRoles struct {
 	tenant, central, login string
@@ -156,8 +156,12 @@ func insertThrough(t *testing.T, d *tenancy.DB, table string, tenant tenancy.Ten
 func countAs(t *testing.T, d *tenancy.DB, tenant tenancy.TenantID, table string) (int64, error) {
 	t.Helper()
 	var n int64
+	// The simple protocol plans the count afresh each time: a statement
+	// cached on the connection can keep a plan made before the fault the
+	// test introduces, and on older servers a role's changed attributes
+	// do not invalidate it.
 	err := d.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
-		return tx.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&n)
+		return tx.QueryRow(t.Context(), `SELECT count(*) FROM `+table, pgx.QueryExecModeSimpleProtocol).Scan(&n)
 	})
 	return n, err
 }
@@ -303,6 +307,9 @@ func TestVerifyRejectsARoleThatInheritsTheCentralOne(t *testing.T) {
 		t.Fatalf("VerifyAll after the fix: %v", err)
 	}
 
+	if serverVersion(t) < 160000 {
+		return // the INHERIT option of a membership arrived in PostgreSQL 16
+	}
 	// A membership granted without INHERIT gives the tenant role none of
 	// the central role's privileges, so the central policy does not
 	// apply. That is a decision, pinned: only what a role can use without
@@ -324,6 +331,7 @@ func TestVerifyRejectsARoleThatInheritsTheCentralOne(t *testing.T) {
 // and passed; the service failed at its first transaction instead.
 func TestVerifyRejectsAMembershipWithoutSet(t *testing.T) {
 	requireDB(t)
+	requireServer(t, 160000, "the SET option of a membership")
 	roles, d, table := scratchTenantTable(t, "verify_set_option")
 	schema := strings.SplitN(table, ".", 2)[0]
 	// An empty table gives the end-to-end probes nothing to measure, so
@@ -646,6 +654,7 @@ func TestVerifyRejectsAnOwner(t *testing.T) {
 	})
 
 	t.Run("a member of the owner", func(t *testing.T) {
+		requireServer(t, 160000, "the INHERIT option of a membership")
 		roles, d, table := scratchTenantTable(t, "verify_owner_member")
 		schema := strings.SplitN(table, ".", 2)[0]
 		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
@@ -725,6 +734,7 @@ func TestVerifyRejectsAnOwner(t *testing.T) {
 	})
 
 	t.Run("a view", func(t *testing.T) {
+		requireServer(t, 150000, "security_invoker views")
 		// Ownership of a view gives no rows away: made a non-invoker
 		// view, it would run as its owner, the tenant role, which the
 		// policies still bind. It is reported all the same — the roles
@@ -744,48 +754,46 @@ func TestVerifyRejectsAnOwner(t *testing.T) {
 	})
 }
 
-// TestVerifyRejectsATableWithoutTheBareLoginDeny: with the default
-// INHERIT the bare login matches the permissive policies through its
-// memberships, and the restrictive policy written for it is the only
-// thing between a query that skips the role switch and every row. Dropping
-// it fails open, and nothing reported that. A deny written for a role the
-// login inherits does the same work, and passes.
+// TestVerifyRejectsATableWithoutTheBareLoginDeny: a login created with the
+// default INHERIT matches the permissive policies through its memberships,
+// and the restrictive policy written for it is the only thing between a
+// query that skips the role switch and every row. Dropping it fails open.
+// A deny written for a role the login inherits does the same work, and
+// passes. The reference login is NOINHERIT and reaches no table at all, so
+// the case is built on scratch roles, whose login inherits.
 func TestVerifyRejectsATableWithoutTheBareLoginDeny(t *testing.T) {
 	requireDB(t)
 	const schema = "verify_deny"
-	scratchSchema(t, schema)
-	createTable(t, schema, "widgets")
-	const table = schema + ".widgets"
+	roles, d, table := scratchTenantTable(t, schema)
 	opts := tenancy.VerifyOptions{Schemas: []string{schema}}
-	insertRow(t, schema, "widgets", uniqueTenant(t, "a"), "a1")
-	insertRow(t, schema, "widgets", uniqueTenant(t, "b"), "b1")
 
-	if got := bareSees(t, appPool, table); got != 0 {
+	if got := bareSees(t, roles.pool, table); got != 0 {
 		t.Fatalf("the bare login sees %d rows through the deny, want 0", got)
 	}
-	if err := db.VerifyAll(t.Context(), opts); err != nil {
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
 		t.Fatalf("VerifyAll before the fault: %v", err)
 	}
 
 	// The fault: the deny is dropped.
-	const fix = `(CREATE POLICY bare_login_deny ON verify_deny.widgets AS RESTRICTIVE TO app_user USING (false))`
+	deny := scratchPolicy(t, roles, schema, "widgets", "bare_login_deny")
 	execSchema(t, nil, []string{`DROP POLICY bare_login_deny ON ` + table})
-	if got := bareSees(t, appPool, table); got != 2 {
+	if got := bareSees(t, roles.pool, table); got != 2 {
 		t.Fatalf("the bare login sees %d rows without the deny, want 2: the exposure this test is about", got)
 	}
-	if err := db.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
+	const fix = `AS RESTRICTIVE TO verify_deny_login USING (false)`
+	if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
 		t.Fatalf("VerifyAll must report the missing deny with its fix, got %v", err)
 	}
-	if err := db.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+	if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
 		t.Fatalf("Verify must report the missing deny with its fix, got %v", err)
 	}
 
 	// The fix closes it again.
-	execSchema(t, nil, []string{`CREATE POLICY bare_login_deny ON ` + table + ` AS RESTRICTIVE TO app_user USING (false)`})
-	if got := bareSees(t, appPool, table); got != 0 {
+	execSchema(t, nil, []string{deny})
+	if got := bareSees(t, roles.pool, table); got != 0 {
 		t.Fatalf("the bare login sees %d rows after the fix, want 0", got)
 	}
-	if err := db.VerifyAll(t.Context(), opts); err != nil {
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
 		t.Fatalf("VerifyAll after the fix: %v", err)
 	}
 
@@ -797,14 +805,14 @@ func TestVerifyRejectsATableWithoutTheBareLoginDeny(t *testing.T) {
 		[]string{`DROP POLICY IF EXISTS group_deny ON ` + table, `DROP ROLE IF EXISTS ` + group},
 		[]string{
 			`CREATE ROLE ` + group + ` NOLOGIN`,
-			`GRANT ` + group + ` TO app_user`,
+			`GRANT ` + group + ` TO ` + roles.login,
 			`DROP POLICY bare_login_deny ON ` + table,
 			`CREATE POLICY group_deny ON ` + table + ` AS RESTRICTIVE TO ` + group + ` USING (false)`,
 		})
-	if got := bareSees(t, appPool, table); got != 0 {
+	if got := bareSees(t, roles.pool, table); got != 0 {
 		t.Fatalf("the bare login sees %d rows through a deny written for a group it belongs to, want 0", got)
 	}
-	if err := db.VerifyAll(t.Context(), opts); err != nil {
+	if err := d.VerifyAll(t.Context(), opts); err != nil {
 		t.Fatalf("VerifyAll on a deny written for a group the login belongs to: %v", err)
 	}
 }
@@ -997,6 +1005,7 @@ func TestVerifyDoesNotReportAnotherSchemasPolicies(t *testing.T) {
 // and the run stops there with what it found.
 func TestVerifyReportsACentralMembershipWithoutSet(t *testing.T) {
 	requireDB(t)
+	requireServer(t, 160000, "the SET option of a membership")
 	ctx := t.Context()
 	roles, d, table := scratchTenantTable(t, "verify_central_set")
 	schema := strings.SplitN(table, ".", 2)[0]

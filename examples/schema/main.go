@@ -20,10 +20,10 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Roostly-Family/go-tenancy"
 )
 
 // baseStatements are the schema before anything protects a table: the
@@ -31,22 +31,6 @@ import (
 // with its constraints, the view, the partitions and the materialized
 // view. Every statement can be run again.
 var baseStatements = []string{
-	// The roles (skip if the tenancytest harness or a previous run made
-	// them).
-	`DO $do$
-BEGIN
-	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tenant_app') THEN
-		CREATE ROLE tenant_app NOLOGIN;
-	END IF;
-	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tenant_admin') THEN
-		CREATE ROLE tenant_admin NOLOGIN;
-	END IF;
-	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
-		CREATE ROLE app_user LOGIN PASSWORD 'app_user';
-	END IF;
-END
-$do$`,
-	`GRANT tenant_app, tenant_admin TO app_user`,
 	`GRANT USAGE ON SCHEMA public TO tenant_app, tenant_admin`,
 	// TRUNCATE and REFERENCES are left out on purpose. Neither is subject
 	// to row-level security, so no grant here may add them.
@@ -129,48 +113,20 @@ var (
 
 // schema is the migration: the statements above, then what protects each
 // tenant table and each partition.
-func schema() []string {
-	statements := slices.Clone(baseStatements)
+func schema(login string) []string {
+	statements := append(tenancy.ReferenceRolesSQL(tenancy.Config{}, login), baseStatements...)
 	for _, table := range tenantTables {
-		statements = append(statements, protection(table)...)
+		statements = append(statements, tenancy.ProtectTableSQL(tenancy.Config{}, login, table)...)
 	}
 	for _, partition := range partitions {
-		statements = append(statements, forced(partition)...)
+		statements = append(statements, tenancy.ProtectPartitionSQL(partition)...)
 	}
 	return statements
 }
 
-// protection is what makes a table a tenant table: ENABLE and FORCE, the
-// policy for each role, and the deny for the bare login. The grants above
-// let the tenant role read every table in the schema from the moment it is
-// created, so a table is protected only once its migration adds these.
-func protection(table string) []string {
-	t := pgx.Identifier{table}.Sanitize()
-	return append(forced(table),
-		`DROP POLICY IF EXISTS tenant_isolation ON `+t,
-		`CREATE POLICY tenant_isolation ON `+t+` TO tenant_app
-			USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-			WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-		`DROP POLICY IF EXISTS central_access ON `+t,
-		`CREATE POLICY central_access ON `+t+` TO tenant_admin USING (true)`,
-		`DROP POLICY IF EXISTS bare_login_deny ON `+t,
-		`CREATE POLICY bare_login_deny ON `+t+` AS RESTRICTIVE TO app_user USING (false)`,
-	)
-}
-
-// forced is the pair of flags a partition needs on its own. A policy
-// written for the table it belongs to applies to it already.
-func forced(table string) []string {
-	t := pgx.Identifier{table}.Sanitize()
-	return []string{
-		`ALTER TABLE ` + t + ` ENABLE ROW LEVEL SECURITY`,
-		`ALTER TABLE ` + t + ` FORCE ROW LEVEL SECURITY`,
-	}
-}
-
 // migrate applies the schema through a pool that owns it.
-func migrate(ctx context.Context, super *pgxpool.Pool) error {
-	for _, stmt := range schema() {
+func migrate(ctx context.Context, super *pgxpool.Pool, login string) error {
+	for _, stmt := range schema(login) {
 		if _, err := super.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate %.60q...: %w", stmt, err)
 		}
@@ -189,8 +145,8 @@ func main() {
 		log.Fatalf("connect: %v", err)
 	}
 	defer super.Close()
-	if err := migrate(ctx, super); err != nil {
+	if err := migrate(ctx, super, "app_user"); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
-	fmt.Println("the schema of the README's security notes is in place:", len(schema()), "statements")
+	fmt.Println("the schema of the README's security notes is in place:", len(schema("app_user")), "statements")
 }

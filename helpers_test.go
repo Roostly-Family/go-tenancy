@@ -2,10 +2,12 @@ package tenancy_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Roostly-Family/go-tenancy"
 )
@@ -98,20 +100,11 @@ func scratchSchema(t *testing.T, name string) {
 	referenceGrants(t, name)
 }
 
-// tenantTableDDL protects a table the way the README does: ENABLE, FORCE,
-// the tenant and central policies, and the restrictive deny for the bare
-// login. table is the bare name, quoted where SQL needs it.
+// tenantTableDDL protects a table the way the README does, through
+// tenancy.ProtectTableSQL: ENABLE, FORCE, the tenant and central policies,
+// and the restrictive deny for the bare login.
 func tenantTableDDL(schema, table string) []string {
-	q := pgx.Identifier{schema, table}.Sanitize()
-	return []string{
-		`ALTER TABLE ` + q + ` ENABLE ROW LEVEL SECURITY`,
-		`ALTER TABLE ` + q + ` FORCE ROW LEVEL SECURITY`,
-		`CREATE POLICY tenant_isolation ON ` + q + ` TO tenant_app
-			USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-			WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-		`CREATE POLICY central_access ON ` + q + ` TO tenant_admin USING (true)`,
-		`CREATE POLICY bare_login_deny ON ` + q + ` AS RESTRICTIVE TO app_user USING (false)`,
-	}
+	return tenancy.ProtectTableSQL(tenancy.Config{}, loginRole, schema+"."+table)
 }
 
 // createTable makes a tenant table with the reference columns and
@@ -168,4 +161,34 @@ func createPartitionedTableWith(t *testing.T, schema, table string, partitions m
 		stmts = append(stmts, `CREATE TABLE `+pgx.Identifier{schema, name}.Sanitize()+` PARTITION OF `+parent+` `+bound)
 	}
 	execSchema(t, nil, append(stmts, protect(schema, table)...))
+}
+
+// requirePermissionDenied fails the test unless err is the server's
+// refusal for a missing privilege, SQLSTATE 42501.
+func requirePermissionDenied(t *testing.T, err error, what string) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("%s: got %v, want permission denied (42501)", what, err)
+	}
+}
+
+// serverVersion is the test server's server_version_num.
+func serverVersion(t *testing.T) int {
+	t.Helper()
+	var version int
+	if err := superPool.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatalf("reading the server's version: %v", err)
+	}
+	return version
+}
+
+// requireServer skips a test whose fixture needs a server feature that
+// arrived in version (a server_version_num): on an older server the
+// fixture cannot be built, so there is nothing to prove there.
+func requireServer(t *testing.T, version int, feature string) {
+	t.Helper()
+	if v := serverVersion(t); v < version {
+		t.Skipf("%s: needs PostgreSQL %d or newer, the server is %d.%d", feature, version/10000, v/10000, v%10000)
+	}
 }

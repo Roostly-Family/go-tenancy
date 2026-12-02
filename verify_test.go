@@ -411,14 +411,6 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 			want:   []string{`the central role "tenant_admin" reaches the tenant role "tenant_app", so the central policies apply inside every tenant transaction and a tenant reads every row (REVOKE tenant_admin FROM tenant_app)`},
 		},
 		{
-			name:   "one role serves as both",
-			cfg:    Config{TenantRole: "shared", CentralRole: "shared"},
-			breaks: func(r []rowResult) { r[5] = rowResult{values: []any{true}} },
-			want:   []string{`the tenant role and the central role are both "shared", so the central policies apply inside every tenant transaction and a tenant reads every row (configure a distinct role for each)`},
-			// There is no membership to revoke, so none is suggested.
-			absent: []string{"REVOKE"},
-		},
-		{
 			name:   "the tenant role is not granted",
 			cfg:    Config{},
 			breaks: func(r []rowResult) { r[1] = rowResult{values: []any{false, false, "tenant_app"}} },
@@ -526,25 +518,6 @@ func TestVerifyReportsRolesAndPrivileges(t *testing.T) {
 				r[10] = rowResult{values: []any{0}}
 			},
 			want: []string{`(CREATE POLICY bare_login_deny ON widgets AS RESTRICTIVE TO "Mixed.Case" USING (false))`},
-		},
-		{
-			name: "one name for all three roles",
-			// The role is the login, the tenant role and the central
-			// role at once: each fault is reported once, not three
-			// times.
-			cfg: Config{TenantRole: "app_user", CentralRole: "app_user"},
-			breaks: func(r []rowResult) {
-				r[3] = rowResult{values: []any{false, false, "app_user"}}
-				r[4] = rowResult{values: []any{false, false, "app_user"}}
-				r[5] = rowResult{values: []any{true}}
-				r[6] = rowResult{values: tableHeld("r", "public", "app_user", roleHolds{
-					tenant:  holds{truncate: true, owns: true},
-					central: holds{truncate: true, owns: true},
-					login:   holds{truncate: true, owns: true},
-				})}
-			},
-			want: []string{`role "app_user" can TRUNCATE widgets` + truncates + `app_user)`, `role "app_user" owns widgets`},
-			once: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

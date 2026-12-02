@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -62,6 +63,28 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// Validate reports a Config that cannot work, with every empty field read
+// as its default: a setting without a dot, which PostgreSQL either refuses
+// on every transaction or reads as one of its own parameters — role,
+// which the tenant identifier would then overwrite; and a
+// tenant role that is the central role, which would carry the central
+// policies into every tenant transaction. New panics on what Validate
+// reports, so a service that builds its Config from the environment can
+// call Validate first and fail with an error instead.
+func (c Config) Validate() error {
+	c = c.withDefaults()
+	var problems []error
+	if !strings.Contains(strings.Trim(c.Setting, "."), ".") {
+		// Every server parameter the scope could overwrite — role above
+		// all — is a name without a dot, so this rejects those as well.
+		problems = append(problems, fmt.Errorf("tenancy: config: setting %q needs a prefix and a dot, such as %q: PostgreSQL accepts no other custom parameter, and a name without one is a server parameter such as role", c.Setting, DefaultSetting))
+	}
+	if c.TenantRole == c.CentralRole {
+		problems = append(problems, fmt.Errorf("tenancy: config: the tenant role and the central role are both %q, so the central policies would apply inside every tenant transaction", c.TenantRole))
+	}
+	return errors.Join(problems...)
+}
+
 // DB runs tenant-scoped and central transactions against a Pool. Create it
 // once with New and share it: a DB holds no request state and is safe for
 // concurrent use.
@@ -71,11 +94,14 @@ type DB struct {
 }
 
 // New returns a DB that runs transactions on p with cfg applied. New never
-// opens a connection; it panics only when p is nil, which is a programming
-// error.
+// opens a connection; it panics when p is nil or cfg fails Validate, both
+// programming errors.
 func New(p Pool, cfg Config) *DB {
 	if p == nil {
 		panic("tenancy: New called with a nil Pool")
+	}
+	if err := cfg.Validate(); err != nil {
+		panic(err.Error())
 	}
 	return &DB{pool: p, cfg: cfg.withDefaults()}
 }

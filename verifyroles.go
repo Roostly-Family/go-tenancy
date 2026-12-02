@@ -165,11 +165,8 @@ func (v *verifier) checkLogin(ctx context.Context) error {
 // centralReachesTenant is the finding for a tenant role that holds the
 // central role's privileges, with what ends it.
 func (v *verifier) centralReachesTenant() error {
-	// One role for both leaves nothing to revoke — and nothing between a
-	// tenant transaction and the central policies.
-	if v.cfg.TenantRole == v.cfg.CentralRole {
-		return fmt.Errorf("tenancy: verify: the tenant role and the central role are both %q, so the central policies apply inside every tenant transaction and a tenant reads every row (configure a distinct role for each)", v.cfg.TenantRole)
-	}
+	// One role for both is refused by Config.Validate, so a membership
+	// is always what carries the central role into the tenant role.
 	return fmt.Errorf("tenancy: verify: the central role %q reaches the tenant role %q, so the central policies apply inside every tenant transaction and a tenant reads every row (REVOKE %s FROM %s)",
 		v.cfg.CentralRole, v.cfg.TenantRole, v.roles[v.cfg.CentralRole].quoted, v.roles[v.cfg.TenantRole].quoted)
 }

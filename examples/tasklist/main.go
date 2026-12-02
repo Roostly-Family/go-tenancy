@@ -61,7 +61,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("connect admin: %v", err)
 		}
-		if err := migrate(ctx, adminPool); err != nil {
+		if err := migrate(ctx, adminPool, "app_user"); err != nil {
 			log.Fatalf("migrate: %v", err)
 		}
 		if err := seedIfEmpty(ctx, adminPool); err != nil {

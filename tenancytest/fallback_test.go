@@ -13,6 +13,9 @@ import (
 // path directly, so it still runs when the variable is set (a developer
 // or CI pointing the suite at a shared server).
 func TestResolveServerBootsContainer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("boots PostgreSQL; skipped under -short")
+	}
 	ctx := t.Context()
 
 	t.Run("a given DSN is used as is", func(t *testing.T) {
@@ -42,13 +45,17 @@ func TestResolveServerBootsContainer(t *testing.T) {
 		// second run — every process sharing a server does it — is a
 		// no-op.
 		for _, run := range []string{"first", "second"} {
-			if err := provisionRoles(ctx, dsn); err != nil {
+			if err := provisionRoles(ctx, dsn, tenancy.Config{}); err != nil {
 				t.Fatalf("provision roles (%s run): %v", run, err)
 			}
 		}
 
 		// And the harness works on it end to end.
-		h := newDB(t, dsn)
+		h, closeDB, err := openDB(ctx, dsn, tenancy.Config{})
+		if err != nil {
+			t.Fatalf("open a harness database: %v", err)
+		}
+		t.Cleanup(closeDB)
 		err = h.Tx(tenancy.WithTenant(ctx, "fallback-tenant"), func(tx tenancy.Tx) error {
 			_, err := tx.Exec(ctx, `SELECT 1`)
 			return err

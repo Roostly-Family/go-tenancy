@@ -19,23 +19,18 @@ import (
 // The fuzz target's own copy of the reference schema, in its own schema
 // so that resetTables — which empties public at every process start —
 // cannot touch it while `go test -fuzz` worker processes are iterating.
-var fuzzSchemaStatements = []string{
-	`CREATE SCHEMA IF NOT EXISTS fuzz`,
-	`GRANT USAGE ON SCHEMA fuzz TO tenant_app, tenant_admin`,
-	`CREATE TABLE IF NOT EXISTS fuzz.widgets (
-		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-		tenant_id text NOT NULL,
-		name text NOT NULL
-	)`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON fuzz.widgets TO tenant_app`,
-	`GRANT SELECT ON fuzz.widgets TO tenant_admin`,
-	`ALTER TABLE fuzz.widgets ENABLE ROW LEVEL SECURITY`,
-	`ALTER TABLE fuzz.widgets FORCE ROW LEVEL SECURITY`,
-	`CREATE POLICY tenant_isolation ON fuzz.widgets TO tenant_app
-		USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-		WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-	`CREATE POLICY central_access ON fuzz.widgets TO tenant_admin USING (true)`,
-	`CREATE POLICY bare_login_deny ON fuzz.widgets AS RESTRICTIVE TO app_user USING (false)`,
+func fuzzSchemaStatements() []string {
+	return append([]string{
+		`CREATE SCHEMA IF NOT EXISTS fuzz`,
+		`GRANT USAGE ON SCHEMA fuzz TO tenant_app, tenant_admin`,
+		`CREATE TABLE IF NOT EXISTS fuzz.widgets (
+			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			tenant_id text NOT NULL,
+			name text NOT NULL
+		)`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON fuzz.widgets TO tenant_app`,
+		`GRANT SELECT ON fuzz.widgets TO tenant_admin`,
+	}, tenancy.ProtectTableSQL(tenancy.Config{}, loginRole, "fuzz.widgets")...)
 }
 
 // fuzzVictim owns one row that no fuzzed tenant may ever see.
@@ -145,7 +140,7 @@ func fuzzSchema(ctx context.Context) error {
 			return fmt.Errorf("probe fuzz schema: %w", err)
 		}
 		if !ready {
-			for _, stmt := range fuzzSchemaStatements {
+			for _, stmt := range fuzzSchemaStatements() {
 				if _, err := superPool.Exec(ctx, stmt); err != nil {
 					return fmt.Errorf("fuzz schema %.60q...: %w", stmt, err)
 				}

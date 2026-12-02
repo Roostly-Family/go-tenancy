@@ -2,10 +2,13 @@ BENCHTIME ?= 1s
 FUZZTIME ?= 30s
 FUZZMINIMIZETIME ?= 5s
 
-.PHONY: test bench bench-stat fuzz lint apidiff fmt tidy
+.PHONY: test test-unit bench bench-stat fuzz lint apidiff fmt tidy
 
 test: ## Run the full suite (each test binary starts a throwaway PostgreSQL; needs Docker)
 	go test -race -count=1 ./...
+
+test-unit: ## Run the unit tests only: no database, no Docker
+	go test -race -count=1 -short ./...
 
 bench: ## Run the performance suite once
 	go test -run '^$$' -bench . -benchmem -benchtime=$(BENCHTIME) ./...

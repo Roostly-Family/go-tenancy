@@ -211,19 +211,6 @@ func TestVerifyProbeErrorText(t *testing.T) {
 	}
 }
 
-// TestVerifyAllErrorTextWithOneRoleForBoth: the tenant role and the
-// central role are the same, and the finding says so without a revoke.
-func TestVerifyAllErrorTextWithOneRoleForBoth(t *testing.T) {
-	rows := healthyRows()[:6]
-	rows[5] = rowResult{values: []any{true}}
-	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{{"public"}}}, {rows: nil}}}
-	err := New(&fakePool{tx: fake}, Config{TenantRole: "shared", CentralRole: "shared"}).VerifyAll(t.Context(), VerifyOptions{})
-	if err == nil || err.Error() != oneRoleErrorText {
-		t.Fatalf("VerifyAll returned %q, want %q", err, oneRoleErrorText)
-	}
-	requireSpent(t, fake)
-}
-
 // TestVerifyStopsWhenTheLoginCannotSwitchIntoTheCentralRole: the roles
 // are read before any switch, so the fault that stops the run is
 // reported with its fix, where the switch itself answered with its
@@ -627,22 +614,6 @@ func TestReportProbeErrors(t *testing.T) {
 		if !errors.Is(err, errBoom) {
 			t.Fatalf("probe read %d: its cause is not reachable through %v", i, err)
 		}
-	}
-}
-
-// TestVerifyAllReportWithOneRoleForBoth: the finding is the tenant
-// role's, and the header shows both places filled by one name.
-func TestVerifyAllReportWithOneRoleForBoth(t *testing.T) {
-	rows := healthyRows()[:6]
-	rows[5] = rowResult{values: []any{true}}
-	fake := &fakeTx{rows: rows, queries: []queryResult{{rows: [][]any{{"public"}}}, {rows: nil}}}
-	report, err := New(&fakePool{tx: fake}, Config{TenantRole: "shared", CentralRole: "shared"}).VerifyAllWithReport(t.Context(), VerifyOptions{})
-	if report == nil {
-		t.Fatalf("VerifyAllWithReport returned no report with %v", err)
-	}
-	requireReported(t, report, err, oneRoleErrorText, []Finding{fault(CheckTenantInheritsCentral, "", RoleTenant, OutcomeFail)})
-	if report.TenantRole != "shared" || report.CentralRole != "shared" {
-		t.Fatalf("the header names %q and %q", report.TenantRole, report.CentralRole)
 	}
 }
 

@@ -59,8 +59,6 @@ var probeErrorTexts = [...]string{
 	`tenancy: verify: table "widgets": probing as an unknown tenant: boom`,
 }
 
-const oneRoleErrorText = `tenancy: verify: the tenant role and the central role are both "shared", so the central policies apply inside every tenant transaction and a tenant reads every row (configure a distinct role for each)`
-
 const noCentralGrantText = `tenancy: verify: role "tenant_admin" is not granted to "app_user"; SET ROLE will fail at runtime`
 
 const noCentralSetText = `tenancy: verify: role "tenant_admin" is granted to "app_user" without the SET option; SET ROLE will fail at runtime (GRANT tenant_admin TO app_user WITH SET TRUE)`

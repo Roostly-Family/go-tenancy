@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
-	"slices"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Roostly-Family/go-tenancy"
 )
 
 // The reference schema for the example: the roles, a tenants/members
@@ -23,22 +23,6 @@ import (
 // default privileges, so a table the tenant role can read is one that was
 // granted on purpose.
 var baseStatements = []string{
-	// Roles (skip if the tenancytest harness or a previous boot made them).
-	`DO $do$
-BEGIN
-	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tenant_app') THEN
-		CREATE ROLE tenant_app NOLOGIN;
-	END IF;
-	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tenant_admin') THEN
-		CREATE ROLE tenant_admin NOLOGIN;
-	END IF;
-	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
-		CREATE ROLE app_user LOGIN PASSWORD 'app_user';
-	END IF;
-END
-$do$`,
-	`GRANT tenant_app, tenant_admin TO app_user`,
-
 	// The control plane: central tables, readable through the central role.
 	`CREATE TABLE IF NOT EXISTS tenants (
 		id text PRIMARY KEY,
@@ -120,45 +104,15 @@ var (
 
 // schema is the migration: the statements above, then what protects each
 // tenant table and each partition.
-func schema() []string {
-	statements := slices.Clone(baseStatements)
+func schema(login string) []string {
+	statements := append(tenancy.ReferenceRolesSQL(tenancy.Config{}, login), baseStatements...)
 	for _, table := range tenantTables {
-		statements = append(statements, protection(table)...)
+		statements = append(statements, tenancy.ProtectTableSQL(tenancy.Config{}, login, table)...)
 	}
 	for _, partition := range partitions {
-		statements = append(statements, forced(partition)...)
+		statements = append(statements, tenancy.ProtectPartitionSQL(partition)...)
 	}
 	return statements
-}
-
-// protection is what makes a table a tenant table: row-level security
-// enabled and forced, the policy for each role, and the restrictive deny
-// that keeps the bare login role from seeing anything.
-func protection(table string) []string {
-	t := pgx.Identifier{table}.Sanitize()
-	return append(forced(table),
-		`DROP POLICY IF EXISTS tenant_isolation ON `+t,
-		`CREATE POLICY tenant_isolation ON `+t+` TO tenant_app
-		USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-		WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-		`DROP POLICY IF EXISTS central_access ON `+t,
-		`CREATE POLICY central_access ON `+t+` TO tenant_admin USING (true)`,
-		`DROP POLICY IF EXISTS bare_login_deny ON `+t,
-		`CREATE POLICY bare_login_deny ON `+t+` AS RESTRICTIVE TO app_user USING (false)`,
-	)
-}
-
-// forced is the pair of flags every tenant table carries, and every
-// partition on its own: ENABLE turns row-level security on, and FORCE
-// makes it apply to the table's owner too, who would otherwise stand
-// above it. On a partition the flags are its own; the table's do not
-// reach it.
-func forced(table string) []string {
-	t := pgx.Identifier{table}.Sanitize()
-	return []string{
-		`ALTER TABLE ` + t + ` ENABLE ROW LEVEL SECURITY`,
-		`ALTER TABLE ` + t + ` FORCE ROW LEVEL SECURITY`,
-	}
 }
 
 // seedStatements load demo data: two tenants and three users — alice
@@ -188,7 +142,7 @@ const catalogLockKey int64 = 0x474F54454E
 // database. That covers every instance of one application, which connect
 // to the same database; runners that connect to different databases must
 // agree on one to meet in.
-func migrate(ctx context.Context, super *pgxpool.Pool) error {
+func migrate(ctx context.Context, super *pgxpool.Pool, login string) error {
 	acq, err := super.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("migrate acquire: %w", err)
@@ -202,7 +156,7 @@ func migrate(ctx context.Context, super *pgxpool.Pool) error {
 		_, _ = acq.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", catalogLockKey)
 	}()
 
-	for _, stmt := range schema() {
+	for _, stmt := range schema(login) {
 		if _, err := acq.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate %.60q...: %w", stmt, err)
 		}
