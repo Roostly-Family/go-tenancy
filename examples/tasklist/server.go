@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Roostly-Family/go-tenancy"
@@ -22,16 +25,45 @@ import (
 //   - /tasks* are tenant-scoped: the signed session runs first, then
 //     tenancy.Middleware resolves the tenant cookie and Validating proves
 //     membership before any query runs.
-//   - /admin/stats and /internal/remind run centrally, across every tenant.
+//   - /admin/stats and /internal/remind run centrally, across every tenant,
+//     and only for operators: they read every tenant's rows.
 type server struct {
 	db    *tenancy.DB
 	store *TaskStore
 	sso   *sso
+	cfg   serverConfig
 }
 
-func newServer(db *tenancy.DB) *server {
-	return &server{db: db, store: &TaskStore{db: db}, sso: newSSO()}
+// serverConfig is what the server is told rather than what it reads from
+// a request.
+type serverConfig struct {
+	// BaseURL is where the service is reached, such as
+	// "https://tasks.example.com". The SSO redirect and token URLs are
+	// built from it, never from the request's Host header, and an https
+	// base URL makes every cookie Secure.
+	BaseURL string
+
+	// Operators may use the central routes, which read every tenant's
+	// rows. Anyone else gets the same 404 as for a route that does not
+	// exist.
+	Operators []string
 }
+
+// The cookies the service sets.
+const (
+	sessionCookieName = "user"
+	tenantCookieName  = "tenant"
+	stateCookieName   = "sso_state"
+	nonceCookieName   = "sso_nonce"
+)
+
+func newServer(db *tenancy.DB, store *TaskStore, sso *sso, cfg serverConfig) *server {
+	return &server{db: db, store: store, sso: sso, cfg: cfg}
+}
+
+// secure reports whether cookies carry the Secure flag: whenever the
+// service is reached over https.
+func (s *server) secure() bool { return strings.HasPrefix(s.cfg.BaseURL, "https://") }
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -48,19 +80,46 @@ func (s *server) routes() http.Handler {
 
 	// Tenant routes: the signed session runs first — Validating's
 	// membership check reads the identity it stored in the context.
-	tenant := func(next http.Handler) http.Handler {
-		return s.auth(tenancy.Middleware(
-			tenancy.Validating(tenancy.Cookie("tenant"), s.store.checkMembership),
-		)(next))
-	}
+	// A refusal is the uniform 404; a failed membership lookup is logged
+	// and answered with a 500, not passed off as a missing tenant.
+	resolveTenant := tenancy.MiddlewareWithOptions(tenancy.MiddlewareOptions{
+		OnError: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Printf("tasklist: resolving the tenant of %s %s: %v", r.Method, r.URL.Path, err)
+			http.Error(w, "server error", http.StatusInternalServerError)
+		},
+	}, tenancy.Validating(tenancy.Cookie(tenantCookieName), func(ctx context.Context, id tenancy.TenantID) error {
+		user, ok := userFrom(ctx)
+		if !ok {
+			return tenancy.ErrTenantDenied
+		}
+		return s.store.checkMembership(ctx, user, id)
+	}))
+	tenant := func(next http.Handler) http.Handler { return s.auth(resolveTenant(next)) }
 	mux.Handle("GET /tasks", tenant(http.HandlerFunc(s.handleListTasks)))
 	mux.Handle("POST /tasks", tenant(http.HandlerFunc(s.handleCreateTask)))
 	mux.Handle("POST /tasks/{id}/done", tenant(http.HandlerFunc(s.handleCompleteTask)))
 
-	mux.Handle("GET /admin/stats", s.auth(http.HandlerFunc(s.handleStats)))
-	mux.Handle("POST /internal/remind", s.auth(http.HandlerFunc(s.handleRemind)))
+	mux.Handle("GET /admin/stats", s.auth(s.requireOperator(http.HandlerFunc(s.handleStats))))
+	mux.Handle("POST /internal/remind", s.auth(s.requireOperator(http.HandlerFunc(s.handleRemind))))
 
-	return mux
+	// Every state-changing request must come from the service's own
+	// pages, or from a client that sends no browser fetch metadata: the
+	// cookies alone would otherwise let another site post on a signed-in
+	// user's behalf.
+	return http.NewCrossOriginProtection().Handler(mux)
+}
+
+// requireOperator lets operators through to the central routes; anyone
+// else gets the 404 a route that does not exist gets.
+func (s *server) requireOperator(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, _ := userFrom(r.Context())
+		if !slices.Contains(s.cfg.Operators, user) {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // auth verifies the signed session established by the SSO handshake and
@@ -99,16 +158,27 @@ func (s *server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	state := randomHex()
-	http.SetCookie(w, &http.Cookie{Name: "sso_state", Value: state, Path: "/", HttpOnly: true, MaxAge: 300})
+	state, nonce := randomHex(), randomHex()
+	s.setCookie(w, stateCookieName, state, 300)
+	s.setCookie(w, nonceCookieName, nonce, 300)
 
 	q := url.Values{
 		"client_id":    {s.sso.clientID},
 		"login_hint":   {hint},
-		"redirect_uri": {"http://" + r.Host + "/sso/callback"},
+		"redirect_uri": {s.cfg.BaseURL + "/sso/callback"},
 		"state":        {state},
+		"nonce":        {nonce},
 	}
-	http.Redirect(w, r, "/sso/authorize?"+q.Encode(), http.StatusFound)
+	http.Redirect(w, r, s.sso.issuer+"/sso/authorize?"+q.Encode(), http.StatusFound)
+}
+
+// setCookie sets one of the service's cookies: HttpOnly, SameSite=Lax,
+// Secure over https. A negative maxAge deletes it.
+func (s *server) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: name, Value: value, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: s.secure(), SameSite: http.SameSiteLaxMode,
+	})
 }
 
 // handleSSOCallback finishes the handshake: check the state, exchange the
@@ -121,22 +191,30 @@ func (s *server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	stateCookie, err := r.Cookie("sso_state")
+	stateCookie, err := r.Cookie(stateCookieName)
 	if err != nil || stateCookie.Value == "" || stateCookie.Value != state {
 		http.Error(w, "state mismatch", http.StatusBadRequest)
 		return
 	}
+	nonceCookie, err := r.Cookie(nonceCookieName)
+	if err != nil || nonceCookie.Value == "" {
+		http.Error(w, "state mismatch", http.StatusBadRequest)
+		return
+	}
+	// Both are single use.
+	s.setCookie(w, stateCookieName, "", -1)
+	s.setCookie(w, nonceCookieName, "", -1)
 
 	// The token exchange is an ordinary HTTP call to the IdP — here the
-	// embedded fake, reached over the same host.
+	// embedded fake, at the configured issuer.
 	form := url.Values{
 		"code":          {code},
 		"client_id":     {s.sso.clientID},
 		"client_secret": {s.sso.clientSecret},
-		"redirect_uri":  {"http://" + r.Host + "/sso/callback"},
+		"redirect_uri":  {s.cfg.BaseURL + "/sso/callback"},
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.PostForm("http://"+r.Host+"/sso/token", form)
+	resp, err := client.PostForm(s.sso.issuer+"/sso/token", form)
 	if err != nil {
 		http.Error(w, "token exchange failed", http.StatusBadGateway)
 		return
@@ -154,13 +232,13 @@ func (s *server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.sso.verifyIDToken(tokens.IDToken)
+	user, err := s.sso.verifyIDToken(tokens.IDToken, nonceCookie.Value)
 	if err != nil {
 		http.Error(w, "invalid id token", http.StatusUnauthorized)
 		return
 	}
 
-	http.SetCookie(w, s.sso.sessionCookie(user))
+	http.SetCookie(w, s.sso.sessionCookie(user, s.secure()))
 	http.Redirect(w, r, "/me", http.StatusFound)
 }
 
@@ -200,16 +278,25 @@ func (s *server) handleSelectTenant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "tenant", Value: tenant, Path: "/", HttpOnly: true})
+	s.setCookie(w, tenantCookieName, tenant, int(sessionTTL.Seconds()))
 	writeJSON(w, http.StatusOK, map[string]string{"tenant": tenant})
 }
 
-func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
-	var tasks []Task
-	err := s.db.Tx(r.Context(), func(tx tenancy.Tx) error {
+// inTx runs fn in a transaction scoped to the request's tenant and
+// returns what it returned.
+func inTx[T any](ctx context.Context, db *tenancy.DB, fn func(tenancy.Tx) (T, error)) (T, error) {
+	var out T
+	err := db.Tx(ctx, func(tx tenancy.Tx) error {
 		var err error
-		tasks, err = s.store.List(r.Context(), tx)
+		out, err = fn(tx)
 		return err
+	})
+	return out, err
+}
+
+func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	tasks, err := inTx(r.Context(), s.db, func(tx tenancy.Tx) ([]Task, error) {
+		return s.store.List(r.Context(), tx)
 	})
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)
@@ -226,11 +313,8 @@ func (s *server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	var task Task
-	err := s.db.Tx(r.Context(), func(tx tenancy.Tx) error {
-		var err error
-		task, err = s.store.Create(r.Context(), tx, body.Title)
-		return err
+	task, err := inTx(r.Context(), s.db, func(tx tenancy.Tx) (Task, error) {
+		return s.store.Create(r.Context(), tx, body.Title)
 	})
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)

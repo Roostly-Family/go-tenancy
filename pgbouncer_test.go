@@ -57,7 +57,7 @@ func TestTenantIsolationBehindPgBouncer(t *testing.T) {
 	// stub for auth_type=trust, which ignores passwords on the client side.
 	iniPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
 	ini := fmt.Sprintf(`[databases]
-%[1]s = host=host.docker.internal port=%[2]s user=app_user password=app_user
+%[1]s = host=host.docker.internal port=%[2]s user=tenancytest_login password=tenancytest_login
 
 [pgbouncer]
 listen_addr = 0.0.0.0
@@ -75,7 +75,7 @@ max_prepared_statements = 200
 		t.Fatalf("write pgbouncer.ini: %v", err)
 	}
 	userlistPath := filepath.Join(t.TempDir(), "userlist.txt")
-	if err := os.WriteFile(userlistPath, []byte(`"app_user" "app_user"`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(userlistPath, []byte(`"tenancytest_login" "tenancytest_login"`+"\n"), 0o644); err != nil {
 		t.Fatalf("write userlist.txt: %v", err)
 	}
 
@@ -114,7 +114,7 @@ max_prepared_statements = 200
 	if err != nil {
 		t.Fatalf("mapped port: %v", err)
 	}
-	pbDSN := fmt.Sprintf("postgres://app_user:app_user@localhost:%s/%s?sslmode=disable", mapped.Port(), dbName)
+	pbDSN := fmt.Sprintf("postgres://tenancytest_login:tenancytest_login@localhost:%s/%s?sslmode=disable", mapped.Port(), dbName)
 
 	pool := connectWithRetry(t, pbDSN, 15*time.Second)
 	bdb := tenancy.New(pool, tenancy.Config{})
@@ -151,14 +151,9 @@ max_prepared_statements = 200
 		}
 	}
 
-	// Bare queries through the pooler stay default-deny.
+	// Bare queries through the pooler stay refused.
 	var bare int
-	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM widgets`).Scan(&bare); err != nil {
-		t.Fatalf("bare pool query through pgbouncer: %v", err)
-	}
-	if bare != 0 {
-		t.Fatalf("bare query through pgbouncer saw %d rows, want 0", bare)
-	}
+	requirePermissionDenied(t, pool.QueryRow(context.Background(), `SELECT count(*) FROM widgets`).Scan(&bare), "bare pool query through pgbouncer")
 
 	// The leak detector under concurrent load on shared connections.
 	const goroutinesPerTenant = 6

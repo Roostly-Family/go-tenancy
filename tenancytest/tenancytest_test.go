@@ -12,33 +12,24 @@ import (
 )
 
 // itemsMigration is the reference-schema migration an application would
-// run through Super: one tenant table with RLS, the per-role policies, and
-// the restrictive bare-login deny.
-var itemsMigration = []string{
-	`CREATE TABLE items (
-		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-		tenant_id text NOT NULL,
-		name text NOT NULL
-	)`,
-	`CREATE INDEX items_tenant_idx ON items (tenant_id, id)`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON items TO tenant_app`,
-	`GRANT SELECT ON items TO tenant_admin`,
-	`ALTER TABLE items ENABLE ROW LEVEL SECURITY`,
-	`ALTER TABLE items FORCE ROW LEVEL SECURITY`,
-	`CREATE POLICY tenant_isolation ON items TO tenant_app
-		USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-		WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-	`CREATE POLICY central_access ON items TO tenant_admin USING (true)`,
-	`CREATE POLICY bare_login_deny ON items AS RESTRICTIVE TO app_user USING (false)`,
+// run through Super: one tenant table, its grants, and the protection
+// tenancy.ProtectTableSQL writes for it.
+func itemsMigration() []string {
+	return append([]string{
+		`CREATE TABLE items (
+			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			tenant_id text NOT NULL,
+			name text NOT NULL
+		)`,
+		`CREATE INDEX items_tenant_idx ON items (tenant_id, id)`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON items TO tenant_app`,
+		`GRANT SELECT ON items TO tenant_admin`,
+	}, tenancy.ProtectTableSQL(tenancy.Config{}, tenancytest.Login, "items")...)
 }
 
 func migrateItems(tb testing.TB, h *tenancytest.DB) {
 	tb.Helper()
-	for _, stmt := range itemsMigration {
-		if _, err := h.Super.Exec(context.Background(), stmt); err != nil {
-			tb.Fatalf("migration %.40q...: %v", stmt, err)
-		}
-	}
+	h.ExecSuper(tb, itemsMigration()...)
 }
 
 func TestNewProvidesWorkingHarness(t *testing.T) {
@@ -185,7 +176,7 @@ func TestRollbackKeepsTheFindingsWhenACountFails(t *testing.T) {
 	}
 	want := []string{
 		`row level security is not enabled on table "public.notes"`,
-		`counting rows in table "public.secret": ERROR: permission denied for table secret (SQLSTATE 42501)`,
+		`reading rows of table "public.secret": ERROR: permission denied for table secret (SQLSTATE 42501)`,
 	}
 	for _, inside := range []struct {
 		name  string
@@ -218,5 +209,43 @@ func TestFreshDatabasePerCall(t *testing.T) {
 		return tx.QueryRow(context.Background(), `SELECT count(*) FROM items`).Scan(&n)
 	}); err == nil {
 		t.Fatal("the second harness must not see the first's schema: every New is a fresh database")
+	}
+}
+
+// TestRollbackLeavesNoScopeBehind: a released savepoint keeps what
+// set_config(..., true) set inside it until the outer transaction ends.
+// Rollback mode restores the role and the setting before each release, so
+// a central transaction after a tenant one carries no tenant, and a
+// tenant transaction nested in a central one leaves the central role in
+// force when it ends — as separate transactions would in production.
+func TestRollbackLeavesNoScopeBehind(t *testing.T) {
+	h := tenancytest.New(t)
+	db := h.Rollback(t)
+	ctx := context.Background()
+
+	scope := func(tx pgx.Tx) (role, tenant string) {
+		t.Helper()
+		if err := tx.QueryRow(ctx, `SELECT current_user::text, COALESCE(current_setting('app.tenant_id', true), '')`).Scan(&role, &tenant); err != nil {
+			t.Fatalf("read the scope: %v", err)
+		}
+		return role, tenant
+	}
+
+	if err := db.Tx(tenancy.WithTenant(ctx, "acme"), func(tx tenancy.Tx) error { return nil }); err != nil {
+		t.Fatalf("tenant transaction: %v", err)
+	}
+	if err := db.Central(ctx, func(tx pgx.Tx) error {
+		if role, tenant := scope(tx); role != "tenant_admin" || tenant != "" {
+			t.Fatalf("a central transaction after a tenant one runs as %q with tenant %q, want tenant_admin and none", role, tenant)
+		}
+		if err := db.Tx(tenancy.WithTenant(ctx, "globex"), func(tx tenancy.Tx) error { return nil }); err != nil {
+			return err
+		}
+		if role, tenant := scope(tx); role != "tenant_admin" || tenant != "" {
+			t.Fatalf("after a nested tenant transaction the central one runs as %q with tenant %q, want tenant_admin and none", role, tenant)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("central transaction: %v", err)
 	}
 }

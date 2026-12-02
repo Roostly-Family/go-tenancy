@@ -119,9 +119,11 @@ func (br *fakeBatchResults) Tx() pgx.Tx {
 type fakeTx struct {
 	pgx.Tx
 
-	commitErr  error
-	committed  bool
-	rolledBack bool
+	commitErr error
+
+	rollbackHadDeadline bool // a rollback ran with a live, bounded context
+	committed           bool
+	rolledBack          bool
 
 	// ops, when set, records what happened to the transaction and to the
 	// batch that began it, in order, so tests can pin the sequencing.
@@ -315,7 +317,10 @@ func (f *fakeTx) Commit(context.Context) error {
 
 // Rollback is a no-op after a commit, as it is in pgx: the package defers
 // one to every transaction, including the ones that commit.
-func (f *fakeTx) Rollback(context.Context) error {
+func (f *fakeTx) Rollback(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); ok && ctx.Err() == nil {
+		f.rollbackHadDeadline = true
+	}
 	if f.committed {
 		return pgx.ErrTxClosed
 	}
@@ -365,7 +370,7 @@ func TestTxSetsScopeBeforeFn(t *testing.T) {
 	db := New(pool, Config{})
 
 	err := db.Tx(WithTenant(context.Background(), "acme"), func(tx Tx) error {
-		tx.Tx.(*fakeTx).log("fn")
+		tx.pgxTx.(*fakeTx).log("fn")
 		return nil
 	})
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -23,14 +24,20 @@ import (
 
 func newTestServer(t *testing.T) (*httptest.Server, *tenancytest.DB) {
 	t.Helper()
-	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	h := newHarness(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	ts := httptest.NewServer(newServer(h.DB).routes())
+	// The server is told its base URL, as in production, so it must be
+	// known before the server starts.
+	ts := httptest.NewUnstartedServer(nil)
+	base := "http://" + ts.Listener.Addr().String()
+	srv := newServer(h.DB, &TaskStore{db: h.DB}, newSSO(base), serverConfig{BaseURL: base, Operators: []string{"ops"}})
+	ts.Config.Handler = srv.routes()
+	ts.Start()
 	t.Cleanup(ts.Close)
 	return ts, h
 }
@@ -50,55 +57,83 @@ func client(t *testing.T) *http.Client {
 // selected afterwards.
 func login(t *testing.T, c *http.Client, ts *httptest.Server, user, tenant string) {
 	t.Helper()
-	resp, err := c.Get(ts.URL + "/sso/login?hint=" + user)
-	if err != nil {
-		t.Fatalf("sso login %s: %v", user, err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("sso login %s: landed with status %d (want /me, 200)", user, resp.StatusCode)
-	}
+	getJSON(t, c, ts.URL+"/sso/login?hint="+user, http.StatusOK, nil)
 	if tenant != "" {
-		resp := post(t, c, ts.URL+"/tenants/select?tenant="+tenant)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("select %s for %s: status %d", tenant, user, resp.StatusCode)
+		post(t, c, ts.URL+"/tenants/select?tenant="+tenant, http.StatusOK)
+	}
+}
+
+// do sends a request and fails the test unless it is answered with want.
+// The body is read and closed, and decoded into into when into is not
+// nil.
+func do(t *testing.T, c *http.Client, method, url string, body any, want int, into any) {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
 		}
+		reader = bytes.NewReader(b)
 	}
-}
-
-func post(t *testing.T, c *http.Client, url string) *http.Response {
-	t.Helper()
-	resp, err := c.Post(url, "", nil)
-	if err != nil {
-		t.Fatalf("POST %s: %v", url, err)
-	}
-	return resp
-}
-
-func postJSON(t *testing.T, c *http.Client, url string, body any) *http.Response {
-	t.Helper()
-	b, err := json.Marshal(body)
+	req, err := http.NewRequestWithContext(t.Context(), method, url, reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := c.Post(url, "application/json", bytes.NewReader(b))
-	if err != nil {
-		t.Fatalf("POST %s: %v", url, err)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	return resp
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("%s %s: reading the body: %v", method, url, err)
+	}
+	if resp.StatusCode != want {
+		t.Fatalf("%s %s: status %d, want %d (body %q)", method, url, resp.StatusCode, want, got)
+	}
+	if into != nil {
+		if err := json.Unmarshal(got, into); err != nil {
+			t.Fatalf("%s %s: decode: %v", method, url, err)
+		}
+	}
 }
 
-func getJSON(t *testing.T, c *http.Client, url string, into any) *http.Response {
+// withCookies sends a GET with exactly the cookies given, from a client
+// with no jar, and fails the test unless it is answered with want.
+func withCookies(t *testing.T, url, cookies string, want int) {
 	t.Helper()
-	resp, err := c.Get(url)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Cookie", cookies)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
-	if resp.StatusCode == http.StatusOK {
-		if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
-			t.Fatalf("GET %s: decode: %v", url, err)
-		}
+	resp.Body.Close()
+	if resp.StatusCode != want {
+		t.Fatalf("GET %s with cookies %q: status %d, want %d", url, cookies, resp.StatusCode, want)
 	}
-	return resp
+}
+
+func post(t *testing.T, c *http.Client, url string, want int) {
+	t.Helper()
+	do(t, c, http.MethodPost, url, nil, want, nil)
+}
+
+func postJSON(t *testing.T, c *http.Client, url string, body any, want int, into any) {
+	t.Helper()
+	do(t, c, http.MethodPost, url, body, want, into)
+}
+
+func getJSON(t *testing.T, c *http.Client, url string, want int, into any) {
+	t.Helper()
+	do(t, c, http.MethodGet, url, nil, want, into)
 }
 
 func TestPickerFlowAndIsolation(t *testing.T) {
@@ -107,55 +142,40 @@ func TestPickerFlowAndIsolation(t *testing.T) {
 	// The SSO handshake ends on /me: alice, signed in through the fake
 	// IdP, sees exactly the two tenants she belongs to.
 	alice := client(t)
-	resp, err := alice.Get(ts.URL + "/sso/login?hint=alice")
-	if err != nil {
-		t.Fatalf("sso login: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("sso login: landed with status %d (want /me, 200)", resp.StatusCode)
-	}
 	var me struct {
 		User    string   `json:"user"`
 		Tenants []Tenant `json:"tenants"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&me); err != nil {
-		t.Fatalf("decode /me: %v", err)
-	}
+	getJSON(t, alice, ts.URL+"/sso/login?hint=alice", http.StatusOK, &me)
 	if me.User != "alice" || len(me.Tenants) != 2 || me.Tenants[0].ID != "acme" || me.Tenants[1].ID != "globex" {
 		t.Fatalf("alice's /me = %+v, want acme and globex", me)
 	}
 
 	// Pick acme and create a task.
-	post(t, alice, ts.URL+"/tenants/select?tenant=acme")
+	post(t, alice, ts.URL+"/tenants/select?tenant=acme", http.StatusOK)
 	var task Task
-	resp = postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "write the docs"})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create: status %d", resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&task); err != nil {
-		t.Fatal(err)
-	}
+	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "write the docs"}, http.StatusCreated, &task)
 	if task.Tenant != "acme" || task.Title != "write the docs" || task.Done {
 		t.Fatalf("created task = %+v", task)
 	}
 
 	// Switch to globex: acme's task is invisible there, and a new task
 	// lands in globex.
-	post(t, alice, ts.URL+"/tenants/select?tenant=globex")
+	post(t, alice, ts.URL+"/tenants/select?tenant=globex", http.StatusOK)
 	var tasks []Task
-	getJSON(t, alice, ts.URL+"/tasks", &tasks)
+	getJSON(t, alice, ts.URL+"/tasks", http.StatusOK, &tasks)
 	if len(tasks) != 0 {
 		t.Fatalf("globex shows %d of acme's tasks: %+v", len(tasks), tasks)
 	}
-	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "ship the demo"})
-	getJSON(t, alice, ts.URL+"/tasks", &tasks)
+	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "ship the demo"}, http.StatusCreated, nil)
+	getJSON(t, alice, ts.URL+"/tasks", http.StatusOK, &tasks)
 	if len(tasks) != 1 || tasks[0].Title != "ship the demo" || tasks[0].Tenant != "globex" {
 		t.Fatalf("globex's tasks = %+v, want only its own", tasks)
 	}
 
 	// Back on acme: still exactly acme's task.
-	post(t, alice, ts.URL+"/tenants/select?tenant=acme")
-	getJSON(t, alice, ts.URL+"/tasks", &tasks)
+	post(t, alice, ts.URL+"/tenants/select?tenant=acme", http.StatusOK)
+	getJSON(t, alice, ts.URL+"/tasks", http.StatusOK, &tasks)
 	if len(tasks) != 1 || tasks[0].Title != "write the docs" {
 		t.Fatalf("acme's tasks = %+v, want only its own after switching back", tasks)
 	}
@@ -163,11 +183,9 @@ func TestPickerFlowAndIsolation(t *testing.T) {
 	// Bob is a member of acme only: globex answers 404 everywhere.
 	bob := client(t)
 	login(t, bob, ts, "bob", "")
-	if resp := post(t, bob, ts.URL+"/tenants/select?tenant=globex"); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("bob selecting globex: status %d, want 404", resp.StatusCode)
-	}
+	post(t, bob, ts.URL+"/tenants/select?tenant=globex", http.StatusNotFound)
 	login(t, bob, ts, "bob", "acme")
-	getJSON(t, bob, ts.URL+"/tasks", &tasks)
+	getJSON(t, bob, ts.URL+"/tasks", http.StatusOK, &tasks)
 	if len(tasks) != 1 {
 		t.Fatalf("bob sees %d of acme's tasks, want 1", len(tasks))
 	}
@@ -187,33 +205,11 @@ func TestPickerFlowAndIsolation(t *testing.T) {
 	if session == "" {
 		t.Fatal("no session cookie after login")
 	}
-	forged, err := http.NewRequest("GET", ts.URL+"/tasks", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	forged.Header.Set("Cookie", "user="+session+"; tenant=globex")
-	resp, err = http.DefaultClient.Do(forged)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("forged tenant cookie with a valid session: status %d, want the uniform 404", resp.StatusCode)
-	}
+	withCookies(t, ts.URL+"/tasks", "user="+session+"; tenant=globex", http.StatusNotFound)
 
 	// An unsigned session cookie never authenticates at all: the username
 	// is not mintable by the client.
-	forged, err = http.NewRequest("GET", ts.URL+"/tasks", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	forged.Header.Set("Cookie", "user=bob; tenant=acme")
-	resp, err = http.DefaultClient.Do(forged)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unsigned session cookie: status %d, want 401", resp.StatusCode)
-	}
+	withCookies(t, ts.URL+"/tasks", "user=bob; tenant=acme", http.StatusUnauthorized)
 }
 
 func TestCrossTenantCompleteIsNotFound(t *testing.T) {
@@ -224,30 +220,20 @@ func TestCrossTenantCompleteIsNotFound(t *testing.T) {
 	login(t, carol, ts, "carol", "globex")
 
 	var task Task
-	resp := postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "acme secret"})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create: status %d", resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&task); err != nil {
-		t.Fatal(err)
-	}
+	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "acme secret"}, http.StatusCreated, &task)
 
 	// Carol tries to complete acme's task: RLS makes it indistinguishable
 	// from a task that does not exist.
-	if resp := post(t, carol, fmt.Sprintf("%s/tasks/%d/done", ts.URL, task.ID)); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-tenant complete: status %d, want 404", resp.StatusCode)
-	}
+	post(t, carol, fmt.Sprintf("%s/tasks/%d/done", ts.URL, task.ID), http.StatusNotFound)
 
 	var tasks []Task
-	getJSON(t, alice, ts.URL+"/tasks", &tasks)
+	getJSON(t, alice, ts.URL+"/tasks", http.StatusOK, &tasks)
 	if len(tasks) != 1 || tasks[0].Done {
 		t.Fatalf("acme's task was altered cross-tenant: %+v", tasks)
 	}
 
 	// The owner completes it without trouble.
-	if resp := post(t, alice, fmt.Sprintf("%s/tasks/%d/done", ts.URL, task.ID)); resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("owner complete: status %d, want 204", resp.StatusCode)
-	}
+	post(t, alice, fmt.Sprintf("%s/tasks/%d/done", ts.URL, task.ID), http.StatusNoContent)
 }
 
 func TestStatsAndReminders(t *testing.T) {
@@ -258,16 +244,22 @@ func TestStatsAndReminders(t *testing.T) {
 	login(t, carol, ts, "carol", "globex")
 
 	var acmeTask Task
-	resp := postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "one"})
-	if err := json.NewDecoder(resp.Body).Decode(&acmeTask); err != nil {
-		t.Fatal(err)
+	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "one"}, http.StatusCreated, &acmeTask)
+	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "two"}, http.StatusCreated, nil)
+	post(t, alice, fmt.Sprintf("%s/tasks/%d/done", ts.URL, acmeTask.ID), http.StatusNoContent)
+	postJSON(t, carol, ts.URL+"/tasks", map[string]string{"title": "globex one"}, http.StatusCreated, nil)
+
+	// The central routes are the operator's; to anyone else they do not
+	// exist.
+	for _, c := range []*http.Client{alice, carol} {
+		getJSON(t, c, ts.URL+"/admin/stats", http.StatusNotFound, nil)
+		post(t, c, ts.URL+"/internal/remind", http.StatusNotFound)
 	}
-	postJSON(t, alice, ts.URL+"/tasks", map[string]string{"title": "two"})
-	post(t, alice, fmt.Sprintf("%s/tasks/%d/done", ts.URL, acmeTask.ID))
-	postJSON(t, carol, ts.URL+"/tasks", map[string]string{"title": "globex one"})
+	ops := client(t)
+	login(t, ops, ts, "ops", "")
 
 	var stats []TenantStats
-	getJSON(t, alice, ts.URL+"/admin/stats", &stats)
+	getJSON(t, ops, ts.URL+"/admin/stats", http.StatusOK, &stats)
 	if len(stats) != 2 {
 		t.Fatalf("stats = %+v, want both tenants", stats)
 	}
@@ -279,13 +271,7 @@ func TestStatsAndReminders(t *testing.T) {
 	}
 
 	var open map[string]int64
-	resp = post(t, alice, ts.URL+"/internal/remind")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("remind: status %d", resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&open); err != nil {
-		t.Fatal(err)
-	}
+	do(t, ops, http.MethodPost, ts.URL+"/internal/remind", nil, http.StatusOK, &open)
 	if open["acme"] != 1 || open["globex"] != 1 {
 		t.Fatalf("reminders = %v, want one open task per tenant", open)
 	}
@@ -297,8 +283,8 @@ func TestStatsAndReminders(t *testing.T) {
 // table no call names, where Verify(ctx, "tasks") passes, and refuses
 // once the deny for the bare login is dropped.
 func TestStartupCheckPassesOnTheExample(t *testing.T) {
-	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	h := newHarness(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -468,8 +454,8 @@ func listFindings(findings []tenancy.Finding) string {
 // shapes give it to run are in its report: the view's, each partition's,
 // and the probes on the new tables. A shape broken is named.
 func TestStartupCheckOnTheNewShapes(t *testing.T) {
-	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	h := newHarness(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -479,7 +465,7 @@ func TestStartupCheckOnTheNewShapes(t *testing.T) {
 
 	// With rows present, the migration runs again unhindered: the
 	// example restarts freely on the database an earlier boot left.
-	if err := migrate(t.Context(), h.Super); err != nil {
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate again over the database the first run left: %v", err)
 	}
 
@@ -548,8 +534,8 @@ func TestStartupCheckOnTheNewShapes(t *testing.T) {
 // the partitioned table and the composite key each keep a tenant to its
 // own rows.
 func TestNewShapesKeepTenantsApart(t *testing.T) {
-	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	h := newHarness(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -611,8 +597,8 @@ func TestNewShapesKeepTenantsApart(t *testing.T) {
 }
 
 func TestStoreRollbackBubble(t *testing.T) {
-	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	h := newHarness(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
@@ -667,13 +653,11 @@ func TestMembershipChangesAreLive(t *testing.T) {
 	var me struct {
 		Tenants []Tenant `json:"tenants"`
 	}
-	getJSON(t, carol, ts.URL+"/me", &me)
+	getJSON(t, carol, ts.URL+"/me", http.StatusOK, &me)
 	if len(me.Tenants) != 1 || me.Tenants[0].ID != "globex" {
 		t.Fatalf("carol's tenants = %+v, want only globex", me.Tenants)
 	}
-	if resp := post(t, carol, ts.URL+"/tenants/select?tenant=acme"); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("carol selecting acme before the invite: status %d, want 404", resp.StatusCode)
-	}
+	post(t, carol, ts.URL+"/tenants/select?tenant=acme", http.StatusNotFound)
 
 	// The invite: one central write by the control plane.
 	if _, err := h.Super.Exec(t.Context(),
@@ -681,15 +665,13 @@ func TestMembershipChangesAreLive(t *testing.T) {
 		t.Fatalf("invite: %v", err)
 	}
 
-	getJSON(t, carol, ts.URL+"/me", &me)
+	getJSON(t, carol, ts.URL+"/me", http.StatusOK, &me)
 	if len(me.Tenants) != 2 {
 		t.Fatalf("carol's tenants after the invite = %+v, want acme and globex", me.Tenants)
 	}
-	if resp := post(t, carol, ts.URL+"/tenants/select?tenant=acme"); resp.StatusCode != http.StatusOK {
-		t.Fatalf("carol selecting acme after the invite: status %d, want 200", resp.StatusCode)
-	}
+	post(t, carol, ts.URL+"/tenants/select?tenant=acme", http.StatusOK)
 	var tasks []Task
-	getJSON(t, carol, ts.URL+"/tasks", &tasks)
+	getJSON(t, carol, ts.URL+"/tasks", http.StatusOK, &tasks)
 	if len(tasks) != 0 {
 		t.Fatalf("carol sees %d of acme's tasks, want 0 (a new member starts with an empty view)", len(tasks))
 	}
@@ -706,15 +688,44 @@ func TestUserWithNoTenants(t *testing.T) {
 	var me struct {
 		Tenants []Tenant `json:"tenants"`
 	}
-	getJSON(t, dave, ts.URL+"/me", &me)
+	getJSON(t, dave, ts.URL+"/me", http.StatusOK, &me)
 	if len(me.Tenants) != 0 {
 		t.Fatalf("dave's tenants = %+v, want none", me.Tenants)
 	}
-	if resp := post(t, dave, ts.URL+"/tenants/select?tenant=acme"); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("dave selecting any tenant: status %d, want 404", resp.StatusCode)
+	post(t, dave, ts.URL+"/tenants/select?tenant=acme", http.StatusNotFound)
+	getJSON(t, dave, ts.URL+"/tasks", http.StatusNotFound, nil)
+}
+
+// newHarness is tenancytest.New for this example, whose schema creates a
+// security_invoker view: an option PostgreSQL 15 introduced. On an older
+// server the test is skipped with that reason, rather than failing in the
+// migration.
+func newHarness(t *testing.T) *tenancytest.DB {
+	t.Helper()
+	h := tenancytest.New(t)
+	var version int
+	if err := h.Super.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatalf("read the server version: %v", err)
 	}
-	resp := getJSON(t, dave, ts.URL+"/tasks", &[]Task{})
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("dave on tenant routes without a tenant: status %d, want 404", resp.StatusCode)
+	if version < 150000 {
+		t.Skipf("the example's schema needs PostgreSQL 15 or newer (security_invoker); the server is %d", version)
+	}
+	return h
+}
+
+// TestMigrationRunsAgain: the migration and the seed run again on a
+// database that has them, as at every start; the seed leaves a database
+// with tenants alone, so a member an operator removed stays removed.
+func TestMigrationRunsAgain(t *testing.T) {
+	_, h := newTestServer(t)
+	super(t, h, `DELETE FROM members WHERE user_id = 'bob'`)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
+		t.Fatalf("migrate again: %v", err)
+	}
+	if err := seedIfEmpty(t.Context(), h.Super); err != nil {
+		t.Fatalf("seed again: %v", err)
+	}
+	if got := central(t, h, `SELECT count(*)::text FROM members WHERE user_id = 'bob'`); got != "0" {
+		t.Fatalf("bob has %s memberships after the seed ran again, want 0", got)
 	}
 }

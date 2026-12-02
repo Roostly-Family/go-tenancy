@@ -9,12 +9,17 @@
 // request's tenant. The same discipline keeps the pattern correct behind
 // external poolers such as PgBouncer in transaction mode.
 //
-// The database schema is not managed by this package. Tables need a NOT NULL
-// tenant_id column, ENABLE and FORCE ROW LEVEL SECURITY, and policies that
-// compare tenant_id against the session setting. The repository README
-// contains the reference SQL, including the tenant_app / tenant_admin roles
-// the package switches between and a restrictive policy that keeps the bare
-// login role from seeing anything.
+// The database schema is not managed by this package, but its reference SQL
+// is: ReferenceRolesSQL creates the tenant_app / tenant_admin roles the
+// package switches between and a NOINHERIT login granted both,
+// ReferenceGrantsSQL grants them a schema, ProtectTableSQL makes a table a
+// tenant table — ENABLE and FORCE ROW LEVEL SECURITY, a policy per role and
+// a restrictive deny for the bare login — and SharedTableSQL narrows a table
+// that holds no tenant rows to reading. Call them from your migrations;
+// Verify and VerifyAll check what is in the database.
+//
+// New takes options: WithSettings adds settings to every transaction and
+// WithHooks runs code around it.
 //
 // Tenant identity travels in the context.Context of the request:
 // Middleware resolves it, WithTenant and FromContext move it, and Tx turns

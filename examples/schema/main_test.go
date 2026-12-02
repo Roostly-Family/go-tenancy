@@ -22,8 +22,8 @@ import (
 // roles. h.DB runs as the login role, app_user.
 func newSchema(t *testing.T) *tenancytest.DB {
 	t.Helper()
-	h := tenancytest.New(t)
-	if err := migrate(t.Context(), h.Super); err != nil {
+	h := newHarness(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return h
@@ -142,7 +142,7 @@ func TestCompositeForeignKey(t *testing.T) {
 		tenant_id text NOT NULL,
 		customer_id bigint NOT NULL REFERENCES customers (id),
 		number text NOT NULL
-	)`}, protection("plain_invoices")...)...)
+	)`}, protect("plain_invoices")...)...)
 	if err := as(t, h, tenantA, `INSERT INTO plain_invoices (tenant_id, customer_id, number) VALUES ($1, $2, 'P-1')`, string(tenantA), customerB); err != nil {
 		t.Fatalf("tenant a hanging an invoice off tenant b's customer: %v, want it to go through, the exposure this rule closes", err)
 	}
@@ -171,7 +171,7 @@ func TestOnDeleteCascade(t *testing.T) {
 		tenant_id text NOT NULL,
 		invoice_id bigint NOT NULL REFERENCES invoices (id) ON DELETE CASCADE,
 		description text NOT NULL
-	)`}, protection("plain_lines")...)...)
+	)`}, protect("plain_lines")...)...)
 	if err := as(t, h, tenantA, `INSERT INTO plain_lines (tenant_id, invoice_id, description) VALUES ($1, $2, 'a on b')`, string(tenantA), invoiceB); err != nil {
 		t.Fatalf("tenant a hanging a line off tenant b's invoice: %v, want it to go through, the exposure this rule closes", err)
 	}
@@ -210,7 +210,7 @@ func TestUniqueConstraintIncludesTheTenant(t *testing.T) {
 		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 		tenant_id text NOT NULL,
 		email text NOT NULL UNIQUE
-	)`}, protection("plain_customers")...)...)
+	)`}, protect("plain_customers")...)...)
 	if err := as(t, h, tenantA, `INSERT INTO plain_customers (tenant_id, email) VALUES ($1, 'sam@example.com')`, string(tenantA)); err != nil {
 		t.Fatalf("tenant a taking the email: %v", err)
 	}
@@ -348,11 +348,64 @@ func TestATableIsProtectedOnlyByItsMigration(t *testing.T) {
 	}
 
 	// The rule: what its migration had to add.
-	exec(t, h, protection("notes")...)
+	exec(t, h, protect("notes")...)
 	if err := h.DB.VerifyAll(t.Context(), tenancy.VerifyOptions{}); err != nil {
 		t.Fatalf("VerifyAll once the table is protected: %v", err)
 	}
 	if got := seen(t, h, tenantA, `SELECT count(*)::text FROM notes`); got != "1" {
 		t.Fatalf("tenant a sees %s notes once the table is protected, want 1", got)
 	}
+}
+
+// protect is tenancy.ProtectTableSQL for the harness's login.
+func protect(table string) []string {
+	return tenancy.ProtectTableSQL(tenancy.Config{}, tenancytest.Login, table)
+}
+
+// TestMigrationRunsAgain: every statement can be run again, so the
+// migration runs at every start, and the schema still passes.
+func TestMigrationRunsAgain(t *testing.T) {
+	h := newSchema(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
+		t.Fatalf("migrate again: %v", err)
+	}
+	if err := h.DB.VerifyAll(t.Context(), tenancy.VerifyOptions{}); err != nil {
+		t.Fatalf("VerifyAll after the second run: %v", err)
+	}
+}
+
+// TestTheBareLoginReadsNothing: the login is NOINHERIT, so outside the
+// package it holds none of the configured roles' grants: not a tenant
+// table, where the deny would also stop it, and not the materialized view,
+// which no policy guards and the central role may read.
+func TestTheBareLoginReadsNothing(t *testing.T) {
+	h := newSchema(t)
+	customer(t, h, "acme", "a@acme.test")
+	exec(t, h, `REFRESH MATERIALIZED VIEW invoice_totals`)
+	if central(t, h, `SELECT count(*)::text FROM invoice_totals`) == "" {
+		t.Fatal("the central role cannot read the materialized view")
+	}
+	for _, table := range []string{"customers", "invoice_totals", "events_2026"} {
+		_, err := h.Pool.Exec(t.Context(), `SELECT 1 FROM `+table)
+		if pgErr := (*pgconn.PgError)(nil); !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("the bare login reading %s: %v, want the refusal, 42501", table, err)
+		}
+	}
+}
+
+// newHarness is tenancytest.New for this example, whose schema creates a
+// security_invoker view: an option PostgreSQL 15 introduced. On an older
+// server the test is skipped with that reason, rather than failing in the
+// migration.
+func newHarness(t *testing.T) *tenancytest.DB {
+	t.Helper()
+	h := tenancytest.New(t)
+	var version int
+	if err := h.Super.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatalf("read the server version: %v", err)
+	}
+	if version < 150000 {
+		t.Skipf("the example's schema needs PostgreSQL 15 or newer (security_invoker); the server is %d", version)
+	}
+	return h
 }

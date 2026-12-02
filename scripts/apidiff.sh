@@ -19,6 +19,15 @@
 #
 # The tag must be in the repository: a shallow clone fails here rather than
 # pass.
+#
+# Before v1.0.0 a minor release may break the API, if it says so: when the
+# tag is v0.x.y, the first release heading of CHANGELOG.md is the next
+# minor — "## v0.(x+1).0", alone or followed by a space and anything, such
+# as a date — with a "Breaking changes" section under it, and every
+# incompatible change apidiff reports is named in that release's section in
+# backticks (`New`, `Tx.Tx`, or a removed package's import path), the
+# changes are printed and accepted. Anything else still fails, and a break
+# the CHANGELOG does not name is listed.
 
 set -eu
 
@@ -46,6 +55,7 @@ echo "apidiff: comparing with $tag"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+: >"$work/broken"
 mkdir "$work/old"
 git archive "$tag" | tar -x -f - -C "$work/old"
 
@@ -83,6 +93,9 @@ while IFS= read -r pkg; do
 	fi
 	if [ -s "$work/breaking" ]; then
 		failed=yes
+		# The name each incompatible change is about, for the CHANGELOG
+		# check: "- New: changed from ..." is about New.
+		sed -n 's/^[[:space:]]*- \([^:]*\):.*/\1/p' "$work/breaking" >>"$work/broken"
 	fi
 done <"$work/both"
 
@@ -91,6 +104,7 @@ while IFS= read -r pkg; do
 	failed=yes
 	echo "$pkg:"
 	echo '  Incompatible changes: package removed'
+	echo "$pkg" >>"$work/broken"
 done <"$work/removed"
 
 while IFS= read -r pkg; do
@@ -100,6 +114,28 @@ while IFS= read -r pkg; do
 done <"$work/added"
 
 if [ -n "$failed" ]; then
+	# The next minor of a v0 tag, and the first release CHANGELOG.md
+	# declares.
+	next=$(echo "$tag" | sed -n 's/^v0\.\([0-9][0-9]*\)\.[0-9][0-9]*$/\1/p')
+	declared=$(sed -n 's/^## \(v[0-9][0-9.]*\)\([[:space:]].*\)\{0,1\}$/\1/p' CHANGELOG.md 2>/dev/null | head -n 1)
+	if [ -n "$next" ] && [ "$declared" = "v0.$((next + 1)).0" ]; then
+		# The declared release's section: its heading up to the next.
+		awk -v h="## $declared" 'index($0, h) == 1 && (length($0) == length(h) || substr($0, length(h) + 1, 1) ~ /[[:space:]]/) { on = 1; print; next } on && /^## v/ { exit } on { print }' CHANGELOG.md >"$work/section"
+		if grep -q '^### Breaking changes' "$work/section"; then
+			missing=
+			while IFS= read -r name; do
+				if ! grep -qF "\`$name\`" "$work/section"; then
+					missing="$missing $name"
+				fi
+			done <"$work/broken"
+			if [ -z "$missing" ]; then
+				echo "apidiff: incompatible with $tag, as CHANGELOG.md declares for $declared, a v0 minor release"
+				exit 0
+			fi
+			echo "apidiff: CHANGELOG.md declares $declared with breaking changes, but does not name, in backticks:$missing" >&2
+			exit 1
+		fi
+	fi
 	echo "apidiff: a package a consumer can import changed incompatibly since $tag" >&2
 	exit 1
 fi

@@ -3,9 +3,7 @@ package tenancy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +12,10 @@ import (
 // defaultSchema is what an empty VerifyOptions.Schemas means: the
 // reference schema.
 const defaultSchema = "public"
+
+// defaultTenantColumn is what an empty VerifyOptions.TenantColumn means:
+// the reference schema's column.
+const defaultTenantColumn = "tenant_id"
 
 // Verify checks that the database actually enforces tenancy, and reports
 // every problem it finds in a single error. Run it at startup or from a
@@ -28,10 +30,18 @@ const defaultSchema = "public"
 // exists, that row-level security is enabled and forced — on a partitioned
 // table, on every partition of it as well, since the flags on the table do
 // not reach them — that the tenant and central roles each have at least one
-// policy, that no policy applies to PUBLIC, and that a restrictive policy
-// applies to the login role: without one, a query that skips the role
-// switch matches the permissive policies through membership and reads every
-// row. It also checks that the login role is neither a superuser nor
+// permissive policy that applies to them, directly or through a role they
+// belong to, that no permissive policy applies to PUBLIC, that every
+// policy the tenant role matches reads the configured setting in its USING
+// and its WITH CHECK — permissive policies are OR'ed, so one that does not
+// hands over every row it lets through — and that a restrictive policy
+// denies the login role every command: without one, a login that inherits
+// the configured roles matches the permissive policies through membership
+// and reads every row. A partition's own policies are held to the same
+// rules, since a partition queried by name answers with them.
+// It also checks that a connection starts as the login itself, not as a
+// role a role default or the connection string names; that the login
+// inherits neither configured role; that the login role is neither a superuser nor
 // BYPASSRLS and can switch into both configured roles — a membership
 // granted without the SET option is reported on PostgreSQL 16 and newer,
 // where the server refuses the switch; that neither configured role is a
@@ -48,13 +58,17 @@ const defaultSchema = "public"
 // never received the fix, are reported as well.
 // Finally, for tables that contain rows it proves the wiring end to end:
 // under the tenant role with an existing tenant's identifier set, the
-// visible row count must equal the central count, and with an unknown
-// tenant identifier it must be zero. Empty tables skip the dynamic probe:
-// there is nothing to prove against. A table whose rows the central role
-// cannot count is reported as such, and the checks go on.
+// tenant must see a row of its own and none of another tenant's, and with
+// an identifier no tenant has — built for the tenant column's type, so a
+// policy that casts the setting accepts it — it must see none. Each probe
+// reads with EXISTS, never a count. Empty tables skip the probes: there is
+// nothing to prove against, and the policy rules above are what judge
+// them. A table the central role cannot read is reported as such, and the
+// checks go on.
 //
-// Verify assumes the reference schema's tenant_id column, and it only
-// reads: it never writes to your tables.
+// The probes read the tenant_id column unless VerifyOptions.TenantColumn
+// names another; Verify only reads, and never writes to your tables. Every
+// check can be skipped or downgraded to a warning with VerifyOptions.
 //
 // Verify examines only the tables it is named; one that no call names is
 // not examined at all, and neither is any view. VerifyAll takes the list
@@ -83,32 +97,25 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 // When the login cannot switch into the central role, the run ends there
 // and returns those findings, the report beside them.
 //
-// The report is nil when the run stopped on a read that failed; the error
-// then says what stopped it. Otherwise the findings that are not passes
-// are the lines of the error, in its order.
+// The report is nil when the roles could not be read; the error then
+// says what stopped it. A run that read the roles but not the catalog
+// returns the report of the role checks, with a catalog_read finding.
+// Otherwise the findings that are neither passes nor warnings are the
+// lines of the error, in its order.
 func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, error) {
 	if len(tables) == 0 {
 		return nil, errors.New("tenancy: verify: no tables given")
 	}
-
-	v := verifier{cfg: db.cfg, started: time.Now(), tables: slices.Clone(tables), findings: []Finding{}}
-	return db.verify(ctx, &v, func() error {
-		for _, table := range tables {
-			t := parseTable(table)
-			total, err := v.checkTable(ctx, t)
-			if err != nil {
-				return err
-			}
-			if total > 0 {
-				v.held = append(v.held, t)
-			}
-		}
-		return nil
-	})
+	return db.VerifyAllWithReport(ctx, VerifyOptions{Tables: tables})
 }
 
-// VerifyOptions configures VerifyAll.
+// VerifyOptions configures a verification.
 type VerifyOptions struct {
+	// Tables, when set, verifies these tables — plain or
+	// schema-qualified — as Verify does, instead of every table in
+	// Schemas; Schemas and Shared are then not read.
+	Tables []string
+
 	// Schemas lists the schemas to verify: every table, view and
 	// materialized view in them is examined. Empty means public, the
 	// reference schema.
@@ -125,6 +132,28 @@ type VerifyOptions struct {
 	// reported, so it can be qualified. An entry that matches no table is
 	// reported too: a list that exempts nothing has drifted.
 	Shared []string
+
+	// TenantColumn is the column that holds the tenant identifier, which
+	// the probes read. Empty means tenant_id, the reference schema's.
+	TenantColumn string
+
+	// Skip lists checks that run without recording anything: no pass,
+	// no fault, no line of the error.
+	Skip []Check
+
+	// Severity downgrades a check's faults to warnings: recorded in the
+	// report with OutcomeWarn, and left out of the error. A check not
+	// listed is SeverityError.
+	Severity map[Check]Severity
+
+	// Rules are checks of your own, run after the package's on what the
+	// run read. Their findings follow the package's.
+	Rules []Rule
+
+	// OnFinding, when set, is called with every finding in the report,
+	// in order, once the run has judged them: a hook for logs and metrics
+	// that need no report.
+	OnFinding func(Finding)
 }
 
 // VerifyAll checks that the database enforces tenancy on every table in
@@ -169,8 +198,12 @@ type VerifyOptions struct {
 // tables, the partitions — a partition can be named, so it counts on its
 // own — the views and the materialized views.
 //
-// Like Verify, VerifyAll assumes the reference schema's tenant_id column
-// and only reads. It does not examine foreign tables, or anything outside
+// A shared table is exempt from the tenant checks, not from the roles:
+// the tenant role must not be able to write it, since no policy keeps a
+// write there inside one tenant.
+//
+// Like Verify, VerifyAll reads the tenant column VerifyOptions names and
+// only reads. It does not examine foreign tables, or anything outside
 // Schemas.
 //
 // For the same checks as a report a pipeline can archive, see
@@ -186,233 +219,121 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 // roles are read first as well, and the run ends with their findings when
 // the login cannot switch into the central role.
 //
-// The report is nil when the run stopped on a read that failed; the error
-// then says what stopped it. Otherwise the findings that are not passes
-// are the lines of the error, in its order.
+// The report is nil when the roles could not be read; the error then says
+// what stopped it. A run that read the roles but not the catalog returns
+// the report of the role checks, with a catalog_read finding that says
+// what stopped the rest. Otherwise the findings that are not passes or
+// warnings are the lines of the error, in its order.
 func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
+	run := verifyRun{started: time.Now(), opts: opts}
+	if len(opts.Tables) > 0 {
+		run.tables = slices.Clone(opts.Tables)
+		return db.verify(ctx, run, func(ctx context.Context, s *snapshot, tx pgx.Tx) error {
+			return s.loadTables(ctx, tx, opts.Tables)
+		})
+	}
 	schemas := opts.Schemas
 	if len(schemas) == 0 {
 		schemas = []string{defaultSchema}
 	}
-
-	v := verifier{
-		cfg:      db.cfg,
-		started:  time.Now(),
-		schemas:  slices.Clone(schemas),
-		shared:   slices.Clone(opts.Shared),
-		findings: []Finding{},
-	}
-	return db.verify(ctx, &v, func() error {
-		return v.checkCatalog(ctx, schemas, opts.Shared)
+	run.schemas, run.shared = slices.Clone(schemas), slices.Clone(opts.Shared)
+	return db.verify(ctx, run, func(ctx context.Context, s *snapshot, tx pgx.Tx) error {
+		return s.loadSchemas(ctx, tx, schemas, opts.Shared)
 	})
 }
 
-// verify runs one verification. The roles are read first, in a
-// transaction that switches into none: a login that cannot switch into
-// the central role is told so by the findings, where a central
-// transaction would have answered with the refusal and nothing else. When
-// the login can switch, the catalog is read through the central role,
-// and the probes on the tables that hold rows follow.
-func (db *DB) verify(ctx context.Context, v *verifier, catalog func() error) (*Report, error) {
+// verify runs one verification: it reads, then it judges. The roles are
+// read first, in a transaction that switches into none: a login that
+// cannot switch into the central role is told so by the findings, where a
+// central transaction would have answered with the refusal and nothing
+// else. When the login can switch, the catalog is read through the
+// central role, and the probes on the tables that hold rows follow. Then
+// the rules judge everything that was read.
+func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Context, *snapshot, pgx.Tx) error) (*Report, error) {
+	s := &snapshot{cfg: db.cfg, column: run.opts.TenantColumn}
+	if s.column == "" {
+		s.column = defaultTenantColumn
+	}
 	if err := db.unscoped(ctx, func(tx pgx.Tx) error {
-		v.tx = tx
-		return v.checkLogin(ctx)
+		return s.loadRoles(ctx, tx)
 	}); err != nil {
-		// The catalog checks prefix their own failures with
-		// "tenancy: verify"; a transaction that could not begin, be scoped
-		// or commit carries its own "tenancy:" context. Wrapping here
-		// would prefix either a second time.
+		// A read's failure carries "tenancy: verify"; a transaction that
+		// could not begin, be scoped or commit carries its own "tenancy:"
+		// context. Wrapping here would prefix either a second time.
 		return nil, err
 	}
-	if !v.centralSwitch {
-		// Nothing more can be read: every catalog check runs as the
-		// central role. The findings that say why are the report.
-		return v.report(), errors.Join(v.problems...)
+	if central := s.roles.central(); central.member && central.canSet {
+		readErr := db.Central(ctx, func(tx pgx.Tx) error {
+			if err := load(ctx, s, tx); err != nil {
+				return err
+			}
+			s.runRules(ctx, tx, run.opts.Rules)
+			return nil
+		})
+		if readErr != nil {
+			// What the roles said is still judged, and the report says
+			// what stopped the rest.
+			s.catalog, s.custom = nil, nil
+			e := evaluate(s, run.opts)
+			e.errored(CheckCatalogRead, "", RoleCentral, readErr)
+			return run.finish(s, e)
+		}
+		db.probe(ctx, s)
 	}
-	if err := db.Central(ctx, func(tx pgx.Tx) error {
-		v.tx = tx
-		return catalog()
-	}); err != nil {
-		// Not wrapped, for the reason above.
-		return nil, err
-	}
-	return db.prove(ctx, v)
+	// Otherwise nothing more can be read: every catalog check runs as
+	// the central role. The findings that say why are the report.
+	return run.finish(s, evaluate(s, run.opts))
 }
 
-// verifier carries one verification's state: the transaction the checks
-// read through — the login's own at first, then the central one — the
-// configured roles, the role the connection logged in as, and what has
-// been found so far.
-type verifier struct {
-	tx  pgx.Tx
-	cfg Config
+// finish builds the report and the error from what the rules found, and
+// hands each finding to OnFinding.
+func (run verifyRun) finish(s *snapshot, e *evaluation) (*Report, error) {
+	if run.opts.OnFinding != nil {
+		for _, f := range e.list {
+			run.opts.OnFinding(f)
+		}
+	}
+	return run.report(s, e.list), errors.Join(e.problems...)
+}
 
-	// centralSwitch says whether the login can switch into the central
-	// role, as the catalog reports it. Until the roles are read it is
-	// false, and no catalog check runs when it stays so.
-	centralSwitch bool
-
-	// started is when the verification began.
-	started time.Time
-	// tables are the tables Verify was named; schemas and shared are the
-	// schemas VerifyAll was given, the default included, and its shared
-	// entries.
+// verifyRun is what one verification was asked: when it began, and the
+// tables, or the schemas and shared entries, it was given.
+type verifyRun struct {
+	started         time.Time
+	opts            VerifyOptions
 	tables          []string
 	schemas, shared []string
-
-	// login is the role the connection logged in as. Switching roles
-	// leaves it unchanged.
-	login roleName
-
-	// roles maps each of the three roles' names to what the catalog says
-	// of it: the name as SQL needs it, and whether it stands above every
-	// policy.
-	roles map[string]roleInfo
-
-	// serverVersionNum is the server's version as server_version_num
-	// reports it: the major version times 10000, plus the minor release.
-	serverVersionNum int
-
-	// problems are the faults and the checks that could not decide, in
-	// the order the error joins them. findings holds each of them too,
-	// beside the checks that passed: fail and errored add to both, so the
-	// error and the report cannot disagree.
-	problems []error
-	findings []Finding
-
-	// held are the tenant tables that hold rows. The probes that prove
-	// them follow the catalog checks, each in its own transaction.
-	held []tableRef
-}
-
-// pass records a check that held on object, as far as role is concerned.
-func (v *verifier) pass(check Check, object string, role Role) {
-	v.findings = append(v.findings, Finding{Check: check, Object: object, Role: role, Outcome: OutcomePass})
-}
-
-// fail records a check that found a fault. problem is the finding's line
-// of the error, and its Message.
-func (v *verifier) fail(check Check, object string, role Role, problem error) {
-	v.record(check, object, role, OutcomeFail, problem)
-}
-
-// errored records a check that could not decide, with the read's error:
-// one that could not run never reads as one that passed.
-func (v *verifier) errored(check Check, object string, role Role, problem error) {
-	v.record(check, object, role, OutcomeError, problem)
-}
-
-func (v *verifier) record(check Check, object string, role Role, outcome Outcome, problem error) {
-	v.problems = append(v.problems, problem)
-	v.findings = append(v.findings, Finding{Check: check, Object: object, Role: role, Outcome: outcome, Message: problem.Error()})
-}
-
-// verdict records the outcome of one check: a pass when problem is nil,
-// and the fault otherwise.
-func (v *verifier) verdict(check Check, object string, role Role, problem error) {
-	if problem == nil {
-		v.pass(check, object, role)
-		return
-	}
-	v.fail(check, object, role, problem)
-}
-
-// when is the finding for a check whose fault is present — a superuser,
-// a TRUNCATE grant — and nil when it is not.
-func when(present bool, format string, args ...any) error {
-	if !present {
-		return nil
-	}
-	return fmt.Errorf(format, args...)
 }
 
 // report is what the verification found: the run's header from what it
 // was asked and read, and every check with its outcome.
-func (v *verifier) report() *Report {
+func (run verifyRun) report(s *snapshot, findings []Finding) *Report {
 	r := &Report{
-		Time:        v.started.UTC(),
-		Login:       v.login.name,
-		TenantRole:  v.cfg.TenantRole,
-		CentralRole: v.cfg.CentralRole,
-		Setting:     v.cfg.Setting,
-		Tables:      v.tables,
-		Schemas:     v.schemas,
-		Shared:      v.shared,
-		Findings:    v.findings,
+		Version:     ReportVersion,
+		Time:        run.started.UTC(),
+		Login:       s.roles.login.name,
+		TenantRole:  s.cfg.TenantRole,
+		CentralRole: s.cfg.CentralRole,
+		Setting:     s.cfg.Setting,
+		Tables:      run.tables,
+		Schemas:     run.schemas,
+		Shared:      run.shared,
+		Findings:    findings,
 	}
-	if v.serverVersionNum > 0 {
-		r.Server = serverRelease(v.serverVersionNum)
+	if s.roles.server > 0 {
+		r.Server = serverRelease(s.roles.server)
+	}
+	for _, f := range findings {
+		switch f.Outcome {
+		case OutcomePass:
+			r.Summary.Pass++
+		case OutcomeFail:
+			r.Summary.Fail++
+		case OutcomeWarn:
+			r.Summary.Warn++
+		case OutcomeError:
+			r.Summary.Error++
+		}
 	}
 	return r
-}
-
-// prove runs the probes on the tables that hold rows, then joins
-// everything the verification found into the error it returns, beside the
-// report of it.
-func (db *DB) prove(ctx context.Context, v *verifier) (*Report, error) {
-	sentinel := TenantID(fmt.Sprintf("tenancy-verify-%d", time.Now().UnixNano()))
-	for _, t := range v.held {
-		db.probeTable(ctx, v, t, sentinel)
-	}
-	return v.report(), errors.Join(v.problems...)
-}
-
-// tableRef is one table as the checks address it. The fields are separate
-// because a name read from the catalog is not a string to parse again:
-// plain matches the table's policies once the lookup has said which
-// schema they are in, ident is the SQL identifier its rows are counted
-// through, lookup is what to_regclass resolves, and name is how findings
-// refer to it.
-type tableRef struct {
-	name   string
-	plain  string
-	ident  string
-	lookup string
-}
-
-// splitName splits a table argument at its last dot into the schema it
-// names and the plain table name; a plain name has an empty schema.
-func splitName(name string) (schema, plain string) {
-	schema, plain = "", name
-	if dot := strings.LastIndex(name, "."); dot >= 0 {
-		schema, plain = name[:dot], name[dot+1:]
-	}
-	return schema, plain
-}
-
-// parseTable reads a table argument the way Verify always has: plain or
-// schema-qualified, split at the last dot.
-func parseTable(table string) tableRef {
-	_, plain := splitName(table)
-	return tableRef{
-		name:   table,
-		plain:  plain,
-		ident:  pgx.Identifier(strings.Split(table, ".")).Sanitize(),
-		lookup: table,
-	}
-}
-
-// queryAll collects one value per row of query, scanning each with scan.
-// Any failure — the query's, a row's, or the driver's after the last row —
-// returns with the verify prefix, so it is never mistaken for an empty
-// answer.
-func queryAll[T any](ctx context.Context, tx pgx.Tx, sql string, scan func(pgx.Rows) (T, error), args ...any) ([]T, error) {
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, fmt.Errorf("tenancy: verify: %w", err)
-	}
-	defer rows.Close()
-
-	var out []T
-	for rows.Next() {
-		value, err := scan(rows)
-		if err != nil {
-			return nil, fmt.Errorf("tenancy: verify: %w", err)
-		}
-		out = append(out, value)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("tenancy: verify: %w", err)
-	}
-	return out, nil
 }

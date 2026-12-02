@@ -217,15 +217,11 @@ func TestBareLoginRoleSeesNothing(t *testing.T) {
 	insertWidget(ctx, t, a, "a2")
 
 	// A query straight off the pool, as the login user with no role switch
-	// and no tenant: the restrictive bare_login_deny policy must return
-	// zero rows. This is the safety net for code that bypasses the package.
+	// and no tenant, is refused outright: the reference login is NOINHERIT
+	// and holds no privilege of the roles it can switch into. This is the
+	// safety net for code that bypasses the package — loud, not empty.
 	var n int
-	if err := appPool.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n); err != nil {
-		t.Fatalf("bare pool query: %v", err)
-	}
-	if n != 0 {
-		t.Fatalf("bare login user saw %d widgets, want 0", n)
-	}
+	requirePermissionDenied(t, appPool.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&n), "bare pool query")
 
 	// The tenant role without a tenant setting is default-deny too.
 	tx, err := appPool.Begin(ctx)
@@ -932,9 +928,16 @@ func TestVerifyDetectsWrongSettingPolicy(t *testing.T) {
 			`CREATE POLICY central_access ON verify_wrong_setting TO tenant_admin USING (true)`,
 		})
 
+	// The catalog sees it in the expression, and the probe in what the
+	// tenant role reads.
 	err := db.Verify(t.Context(), "verify_wrong_setting")
-	if err == nil || !strings.Contains(err.Error(), "sees 0 of 1 rows") {
-		t.Fatalf("Verify must detect a policy reading the wrong session setting, got %v", err)
+	for _, want := range []string{
+		`policy "tenant_isolation" lets the tenant role read rows its USING does not limit to the tenant`,
+		"the tenant role sees none of an existing tenant's rows",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Verify must detect a policy reading the wrong session setting (%q), got %v", want, err)
+		}
 	}
 }
 

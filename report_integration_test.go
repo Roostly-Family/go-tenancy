@@ -143,7 +143,7 @@ func TestVerifyReportEncodesEveryFault(t *testing.T) {
 	})
 
 	// The header names the login, the roles and the table as it was named.
-	if want := (jsonReport{Server: serverRelease(t), Login: "app_user", TenantRole: "tenant_app", CentralRole: "tenant_admin", Setting: "app.tenant_id", Tables: []string{table}}); !reflect.DeepEqual(headerOf(back), want) {
+	if want := (jsonReport{Server: serverRelease(t), Login: "tenancytest_login", TenantRole: "tenant_app", CentralRole: "tenant_admin", Setting: "app.tenant_id", Tables: []string{table}}); !reflect.DeepEqual(headerOf(back), want) {
 		t.Fatalf("the header is %+v, want %+v", headerOf(back), want)
 	}
 
@@ -176,6 +176,7 @@ func TestVerifyReportEncodesEveryFault(t *testing.T) {
 // which server.
 func TestVerifyAllReportEncodesEveryFault(t *testing.T) {
 	requireDB(t)
+	requireServer(t, 150000, "the fixture has a security_invoker view")
 	ctx := t.Context()
 	const schema = "verify_report"
 	scratchSchema(t, schema)
@@ -209,7 +210,7 @@ func TestVerifyAllReportEncodesEveryFault(t *testing.T) {
 	// The header: the server's release, the roles, and what was asked.
 	if want := (jsonReport{
 		Server:      serverRelease(t),
-		Login:       "app_user",
+		Login:       "tenancytest_login",
 		TenantRole:  "tenant_app",
 		CentralRole: "tenant_admin",
 		Setting:     "app.tenant_id",
