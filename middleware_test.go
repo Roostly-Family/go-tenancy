@@ -3,9 +3,12 @@ package tenancy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestMiddlewareStoresTenantInContext(t *testing.T) {
@@ -62,25 +65,80 @@ func TestMiddlewareTriesResolversInOrder(t *testing.T) {
 	}
 }
 
-func TestMiddlewareUniform404OnResolverError(t *testing.T) {
-	handlerCalled := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handlerCalled = true })
-	failing := ResolverFunc(func(*http.Request) (TenantID, error) {
-		return "", context.DeadlineExceeded
-	})
+// TestMiddlewareRefusalAndFailure: a refusal — ErrTenantDenied or
+// ErrNoTenant, wrapped or not — is the uniform 404, the same as no tenant
+// at all; any other error is a failure, answered with a 500 whose body
+// says nothing of it either.
+func TestMiddlewareRefusalAndFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+		body string
+	}{
+		{"denied", ErrTenantDenied, http.StatusNotFound, "not found\n"},
+		{"denied, wrapped", fmt.Errorf("user u1 in t2: %w", ErrTenantDenied), http.StatusNotFound, "not found\n"},
+		{"no tenant", ErrNoTenant, http.StatusNotFound, "not found\n"},
+		{"a failure", context.DeadlineExceeded, http.StatusInternalServerError, "internal server error\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handlerCalled := false
+			next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { handlerCalled = true })
+			failing := ResolverFunc(func(*http.Request) (TenantID, error) { return "", tc.err })
+			w := httptest.NewRecorder()
+			Middleware(failing)(next).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+			if w.Code != tc.code || w.Body.String() != tc.body {
+				t.Fatalf("status %d body %q, want %d %q", w.Code, w.Body.String(), tc.code, tc.body)
+			}
+			if handlerCalled {
+				t.Fatal("handler must not run when resolution fails")
+			}
+		})
+	}
+}
 
-	w := httptest.NewRecorder()
-	Middleware(failing)(next).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+// TestMiddlewareWithOptions: NotFound answers the refusals, OnError the
+// failures, with the error.
+func TestMiddlewareWithOptions(t *testing.T) {
+	var logged error
+	opts := MiddlewareOptions{
+		NotFound: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }),
+		OnError: func(w http.ResponseWriter, _ *http.Request, err error) {
+			logged = err
+			w.WriteHeader(http.StatusServiceUnavailable)
+		},
+	}
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{
+		{ErrTenantDenied, http.StatusTeapot},
+		{nil, http.StatusTeapot}, // no tenant resolved
+		{context.DeadlineExceeded, http.StatusServiceUnavailable},
+	} {
+		logged = nil
+		w := httptest.NewRecorder()
+		res := ResolverFunc(func(*http.Request) (TenantID, error) { return "", tc.err })
+		MiddlewareWithOptions(opts, res)(next).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if w.Code != tc.code {
+			t.Fatalf("resolver error %v: status %d, want %d", tc.err, w.Code, tc.code)
+		}
+		if tc.code == http.StatusServiceUnavailable && !errors.Is(logged, tc.err) {
+			t.Fatalf("OnError saw %v, want %v", logged, tc.err)
+		}
+	}
+}
 
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("status %d, want 404 on resolver error", w.Code)
-	}
-	if handlerCalled {
-		t.Fatal("handler must not run when resolution fails")
-	}
-	if w.Body.String() != "not found\n" {
-		t.Fatalf("body %q leaks the failure reason, want the same body as any other 404", w.Body.String())
-	}
+// TestMiddlewareWithoutResolversPanics: it is built wrong, so it fails
+// when built, not on every request.
+func TestMiddlewareWithoutResolversPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Middleware with no resolver did not panic")
+		}
+	}()
+	Middleware()
 }
 
 func TestMiddleware404WhenNoResolverResolves(t *testing.T) {
@@ -104,10 +162,16 @@ func TestMiddlewareWithValidating(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handlerCalled = true })
 
 	res := Validating(Header("X-Tenant-ID"), func(_ context.Context, id TenantID) error {
-		if id != "acme" {
-			return errors.New("not a member")
+		switch id {
+		case "acme":
+			return nil
+		case "initech":
+			// A membership query that found no row.
+			return fmt.Errorf("membership: %w", pgx.ErrNoRows)
+		case "down":
+			return errors.New("connection refused")
 		}
-		return nil
+		return ErrTenantDenied
 	})
 	handler := Middleware(res)(next)
 
@@ -121,6 +185,17 @@ func TestMiddlewareWithValidating(t *testing.T) {
 	}
 	if handlerCalled {
 		t.Fatal("handler must not run for a rejected tenant")
+	}
+
+	// A query that found no row refuses too; a check that failed is a 500.
+	for tenant, code := range map[TenantID]int{"initech": http.StatusNotFound, "down": http.StatusInternalServerError} {
+		r = httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Tenant-ID", string(tenant))
+		w = httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != code {
+			t.Fatalf("tenant %s: status %d, want %d", tenant, w.Code, code)
+		}
 	}
 
 	// The membership check passes: the handler sees the tenant.

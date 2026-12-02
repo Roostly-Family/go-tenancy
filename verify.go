@@ -97,9 +97,11 @@ func (db *DB) Verify(ctx context.Context, tables ...string) error {
 // When the login cannot switch into the central role, the run ends there
 // and returns those findings, the report beside them.
 //
-// The report is nil when the run stopped on a read that failed; the error
-// then says what stopped it. Otherwise the findings that are not passes
-// are the lines of the error, in its order.
+// The report is nil when the roles could not be read; the error then
+// says what stopped it. A run that read the roles but not the catalog
+// returns the report of the role checks, with a catalog_read finding.
+// Otherwise the findings that are neither passes nor warnings are the
+// lines of the error, in its order.
 func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, error) {
 	if len(tables) == 0 {
 		return nil, errors.New("tenancy: verify: no tables given")
@@ -143,6 +145,15 @@ type VerifyOptions struct {
 	// report with OutcomeWarn, and left out of the error. A check not
 	// listed is SeverityError.
 	Severity map[Check]Severity
+
+	// Rules are checks of your own, run after the package's on what the
+	// run read. Their findings follow the package's.
+	Rules []Rule
+
+	// OnFinding, when set, is called with every finding in the report,
+	// in order, once the run has judged them: a hook for logs and metrics
+	// that need no report.
+	OnFinding func(Finding)
 }
 
 // VerifyAll checks that the database enforces tenancy on every table in
@@ -208,9 +219,11 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 // roles are read first as well, and the run ends with their findings when
 // the login cannot switch into the central role.
 //
-// The report is nil when the run stopped on a read that failed; the error
-// then says what stopped it. Otherwise the findings that are not passes
-// are the lines of the error, in its order.
+// The report is nil when the roles could not be read; the error then says
+// what stopped it. A run that read the roles but not the catalog returns
+// the report of the role checks, with a catalog_read finding that says
+// what stopped the rest. Otherwise the findings that are not passes or
+// warnings are the lines of the error, in its order.
 func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
 	run := verifyRun{started: time.Now(), opts: opts}
 	if len(opts.Tables) > 0 {
@@ -250,17 +263,36 @@ func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Conte
 		return nil, err
 	}
 	if central := s.roles.central(); central.member && central.canSet {
-		if err := db.Central(ctx, func(tx pgx.Tx) error {
-			return load(ctx, s, tx)
-		}); err != nil {
-			return nil, err
+		readErr := db.Central(ctx, func(tx pgx.Tx) error {
+			if err := load(ctx, s, tx); err != nil {
+				return err
+			}
+			s.runRules(ctx, tx, run.opts.Rules)
+			return nil
+		})
+		if readErr != nil {
+			// What the roles said is still judged, and the report says
+			// what stopped the rest.
+			s.catalog, s.custom = nil, nil
+			e := evaluate(s, run.opts)
+			e.errored(CheckCatalogRead, "", RoleCentral, readErr)
+			return run.finish(s, e)
 		}
 		db.probe(ctx, s)
 	}
 	// Otherwise nothing more can be read: every catalog check runs as
 	// the central role. The findings that say why are the report.
+	return run.finish(s, evaluate(s, run.opts))
+}
 
-	e := evaluate(s, run.opts)
+// finish builds the report and the error from what the rules found, and
+// hands each finding to OnFinding.
+func (run verifyRun) finish(s *snapshot, e *evaluation) (*Report, error) {
+	if run.opts.OnFinding != nil {
+		for _, f := range e.list {
+			run.opts.OnFinding(f)
+		}
+	}
 	return run.report(s, e.list), errors.Join(e.problems...)
 }
 
@@ -277,6 +309,7 @@ type verifyRun struct {
 // was asked and read, and every check with its outcome.
 func (run verifyRun) report(s *snapshot, findings []Finding) *Report {
 	r := &Report{
+		Version:     ReportVersion,
 		Time:        run.started.UTC(),
 		Login:       s.roles.login.name,
 		TenantRole:  s.cfg.TenantRole,
@@ -289,6 +322,18 @@ func (run verifyRun) report(s *snapshot, findings []Finding) *Report {
 	}
 	if s.roles.server > 0 {
 		r.Server = serverRelease(s.roles.server)
+	}
+	for _, f := range findings {
+		switch f.Outcome {
+		case OutcomePass:
+			r.Summary.Pass++
+		case OutcomeFail:
+			r.Summary.Fail++
+		case OutcomeWarn:
+			r.Summary.Warn++
+		case OutcomeError:
+			r.Summary.Error++
+		}
 	}
 	return r
 }

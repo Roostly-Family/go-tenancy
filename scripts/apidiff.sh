@@ -19,6 +19,11 @@
 #
 # The tag must be in the repository: a shallow clone fails here rather than
 # pass.
+#
+# Before v1.0.0 a minor release may break the API, if it says so: when the
+# tag is v0.x.y and the first release heading of CHANGELOG.md is the next
+# minor, v0.(x+1).0, with a "Breaking changes" section under it, an
+# incompatible change is printed and accepted. Anything else still fails.
 
 set -eu
 
@@ -100,6 +105,15 @@ while IFS= read -r pkg; do
 done <"$work/added"
 
 if [ -n "$failed" ]; then
+	# The next minor of a v0 tag, and the first release CHANGELOG.md
+	# declares.
+	next=$(echo "$tag" | sed -n 's/^v0\.\([0-9][0-9]*\)\.[0-9][0-9]*$/\1/p')
+	declared=$(sed -n 's/^## \(v[0-9][0-9.]*\)[[:space:]]*$/\1/p' CHANGELOG.md 2>/dev/null | head -n 1)
+	if [ -n "$next" ] && [ "$declared" = "v0.$((next + 1)).0" ] &&
+		sed -n "/^## $declared/,/^## v/p" CHANGELOG.md | grep -q '^### Breaking changes'; then
+		echo "apidiff: incompatible with $tag, as CHANGELOG.md declares for $declared, a v0 minor release"
+		exit 0
+	fi
 	echo "apidiff: a package a consumer can import changed incompatibly since $tag" >&2
 	exit 1
 fi

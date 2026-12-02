@@ -30,6 +30,9 @@ type snapshot struct {
 	// TenantColumn, tenant_id by default.
 	column string
 
+	// custom is what the caller's rules reported, in order.
+	custom []customFinding
+
 	// catalog is nil when the run ended at the roles: every catalog read
 	// runs as the central role, which the login could not switch into.
 	catalog *catalogSnapshot
@@ -586,7 +589,7 @@ func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probe
 	// A policy expression that reads a different session setting
 	// filters everything out, and one that does not compare the tenant
 	// column lets other tenants' rows through: either fails here.
-	if p.seenErr = db.begin(ctx, pgx.TxOptions{}, TenantID(probeTenant), db.cfg.TenantRole, func(tx Tx) error {
+	if p.seenErr = db.begin(ctx, pgx.TxOptions{}, Scope{Tenant: TenantID(probeTenant), Role: db.cfg.TenantRole}, func(tx Tx) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`), EXISTS (SELECT 1 FROM `+t.ident()+` WHERE `+col+`::text IS DISTINCT FROM $1)`, pgx.QueryExecModeSimpleProtocol, probeTenant).
 			Scan(&p.seenOwn, &p.seenOther)
 	}); p.seenErr != nil {
@@ -597,7 +600,7 @@ func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probe
 	if sentinel, p.sentinelErr = unknownTenant(typ); p.sentinelErr != nil {
 		return p
 	}
-	p.leakedErr = db.begin(ctx, pgx.TxOptions{}, sentinel, db.cfg.TenantRole, func(tx Tx) error {
+	p.leakedErr = db.begin(ctx, pgx.TxOptions{}, Scope{Tenant: sentinel, Role: db.cfg.TenantRole}, func(tx Tx) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`)`, pgx.QueryExecModeSimpleProtocol).Scan(&p.leaked)
 	})
 	return p

@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // The rules judge a snapshot and touch no database, so the tests here
@@ -713,5 +716,107 @@ func TestUnknownTenant(t *testing.T) {
 	}
 	if _, err := unknownTenant("jsonb"); err == nil {
 		t.Fatal("unknownTenant(jsonb) built a value")
+	}
+}
+
+// TestFindingErrors: the error joins one FindingError per line, each
+// carrying its finding, and a failed read's own error is still reachable.
+func TestFindingErrors(t *testing.T) {
+	_, err := judge(faultyVerify())
+	var fe FindingError
+	if !errors.As(err, &fe) || fe.Finding.Check != CheckServerFloor || fe.Error() != fe.Finding.Message {
+		t.Fatalf("errors.As found %+v, want the server floor's finding first", fe)
+	}
+	if !errors.Is(err, errBoom) {
+		t.Fatal("the failed read's error is not reachable through the joined error")
+	}
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) != len(strings.Split(verifyErrorText, "\n")) {
+		t.Fatal("the error does not join one FindingError per line")
+	}
+}
+
+// TestReportSummary: the summary counts the findings, and OK is the run
+// whose error is nil, warnings and all.
+func TestReportSummary(t *testing.T) {
+	s := named(healthyRoles(), healthyTable(1, "public", "widgets", "widgets"))
+	s.roles.switched[0].inherited = true
+	e := evaluate(s, VerifyOptions{Severity: map[Check]Severity{CheckLoginInherits: SeverityWarning}})
+	report := verifyRun{}.report(s, e.list)
+	if report.Version != ReportVersion || report.Summary.Warn != 1 || report.Summary.Fail != 0 || report.Summary.Pass != len(e.list)-1 || !report.OK() {
+		t.Fatalf("report %+v with one warning, want version %d and OK", report.Summary, ReportVersion)
+	}
+	report = verifyRun{}.report(faultyVerify(), mustJudge(faultyVerify()))
+	if report.OK() || report.Summary.Fail == 0 || report.Summary.Error != 1 {
+		t.Fatalf("summary %+v of the faulty run", report.Summary)
+	}
+}
+
+func mustJudge(s *snapshot) []Finding { f, _ := judge(s); return f }
+
+// TestCustomRules: a rule sees the catalog, its findings follow the
+// package's and obey Skip and Severity, and its error is recorded.
+func TestCustomRules(t *testing.T) {
+	table := healthyTable(1, "public", "widgets", "widgets")
+	var seen *Catalog
+	rules := []Rule{
+		{Check: "has_created_at", Run: func(_ context.Context, c *Catalog, _ pgx.Tx, emit func(Finding)) error {
+			seen = c
+			for _, r := range c.Relations {
+				emit(Finding{Object: r.Name, Outcome: OutcomeFail, Message: "table " + r.Name + " has no created_at"})
+			}
+			emit(Finding{Check: "naming", Object: "widgets", Outcome: OutcomePass})
+			return nil
+		}},
+		{Check: "broken", Run: func(context.Context, *Catalog, pgx.Tx, func(Finding)) error { return errBoom }},
+	}
+	s := named(healthyRoles(), table)
+	s.runRules(context.Background(), nil, rules)
+
+	if seen == nil || len(seen.Relations) != 1 || seen.Relations[0].Kind != "table" || len(seen.Relations[0].Policies) != 3 || seen.Login != "app_user" {
+		t.Fatalf("the rule saw %+v", seen)
+	}
+	e := evaluate(s, VerifyOptions{})
+	err := errors.Join(e.problems...)
+	if err == nil || err.Error() != "tenancy: verify: table widgets has no created_at\ntenancy: verify: rule broken: boom" || !errors.Is(err, errBoom) {
+		t.Fatalf("custom rules returned %v", err)
+	}
+	last := e.list[len(e.list)-3:]
+	if last[0].Check != "has_created_at" || last[1].Check != "naming" || last[1].Outcome != OutcomePass || last[2].Outcome != OutcomeError {
+		t.Fatalf("the custom findings are %+v", last)
+	}
+
+	e = evaluate(s, VerifyOptions{Skip: []Check{"broken"}, Severity: map[Check]Severity{"has_created_at": SeverityWarning}})
+	if err := errors.Join(e.problems...); err != nil {
+		t.Fatalf("with the rules skipped and downgraded: %v", err)
+	}
+}
+
+// TestVerifyReportsWhatItReadWhenTheCatalogFails: the roles were read and
+// the catalog was not; the report carries the role checks and a
+// catalog_read finding, and OnFinding sees every finding.
+func TestVerifyReportsWhatItReadWhenTheCatalogFails(t *testing.T) {
+	fake := &fakeTx{rows: []rowResult{
+		{values: []any{"app_user", "app_user", false, false, 170002}},
+		{values: []any{"app_user", "app_user", false, false}},
+		{values: []any{true, true, false, "tenant_app", false, false}},
+		{values: []any{true, true, false, "tenant_admin", false, false}},
+		{values: []any{false}},
+		{err: errBoom},
+	}}
+	var heard []Check
+	report, err := New(&fakePool{tx: fake}, Config{}).VerifyAllWithReport(t.Context(), VerifyOptions{
+		Tables:    []string{"widgets"},
+		OnFinding: func(f Finding) { heard = append(heard, f.Check) },
+	})
+	if report == nil || !errors.Is(err, errBoom) {
+		t.Fatalf("VerifyAllWithReport returned %v, %v; want a report and the read's error", report, err)
+	}
+	last := report.Findings[len(report.Findings)-1]
+	if last.Check != CheckCatalogRead || last.Outcome != OutcomeError || report.Summary.Error != 1 || report.OK() {
+		t.Fatalf("the last finding is %+v, summary %+v", last, report.Summary)
+	}
+	if len(heard) != len(report.Findings) {
+		t.Fatalf("OnFinding heard %d findings, the report has %d", len(heard), len(report.Findings))
 	}
 }

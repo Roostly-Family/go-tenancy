@@ -258,7 +258,7 @@ func TestValidatingEndToEnd(t *testing.T) {
 			return err
 		}
 		if !member {
-			return fmt.Errorf("not a member of %q", id)
+			return fmt.Errorf("not a member of %q: %w", id, tenancy.ErrTenantDenied)
 		}
 		return nil
 	})

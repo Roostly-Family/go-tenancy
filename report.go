@@ -1,6 +1,9 @@
 package tenancy
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // Check names one thing that Verify or VerifyAll examines. A Finding
 // carries the one it came from. The names are part of the package's API:
@@ -48,6 +51,9 @@ const (
 	CheckSharedWrite  Check = "shared_write"  // the tenant role cannot write a shared table
 	CheckViewInvoker  Check = "view_invoker"  // a view the tenant role reads over tenant tables runs as its reader
 	CheckMatviewGrant Check = "matview_grant" // neither the tenant role nor the login holds SELECT on it
+
+	// The run itself.
+	CheckCatalogRead Check = "catalog_read" // reported only as an error, when the catalog could not be read
 )
 
 // Outcome is how a check came out.
@@ -103,11 +109,11 @@ type Finding struct {
 	// materialized view, a schema or a shared entry, as the call named it
 	// or the catalog lists it. Empty for a finding about a role or the
 	// server.
-	Object string `json:"object"`
+	Object string `json:"object,omitempty"`
 
 	// Role is the role the finding is about, and empty when no one of the
 	// three is: a policy bound to PUBLIC concerns them all.
-	Role Role `json:"role"`
+	Role Role `json:"role,omitempty"`
 
 	// Outcome is how the check came out.
 	Outcome Outcome `json:"outcome"`
@@ -117,18 +123,52 @@ type Finding struct {
 	Message string `json:"message,omitempty"`
 }
 
+// FindingError is one line of the error Verify and VerifyAll return: a
+// finding that failed or could not decide. The error they return joins
+// one per such finding, in order, so a caller can take them apart with
+// errors.As, and errors.Is still reaches a failed read's own error.
+type FindingError struct {
+	Finding Finding
+	err     error
+}
+
+// Error is the finding's Message.
+func (e FindingError) Error() string { return e.err.Error() }
+
+// Unwrap is the error the finding was made from: a failed read's, for a
+// finding with OutcomeError.
+func (e FindingError) Unwrap() error { return errors.Unwrap(e.err) }
+
+// ReportVersion is the version of the report's JSON shape. Version 2 is
+// v0.2.0's: Version, Summary and the warn outcome were added, and Object
+// and Role are left out when empty.
+const ReportVersion = 2
+
+// Summary counts a report's findings by outcome.
+type Summary struct {
+	Pass  int `json:"pass"`
+	Fail  int `json:"fail"`
+	Warn  int `json:"warn"`
+	Error int `json:"error"`
+}
+
 // Report is what one verification found, in a form a pipeline can
 // archive. VerifyWithReport and VerifyAllWithReport return it beside the
 // error the same call without a report returns.
 //
 // Findings holds every check that ran, the passes included. A run that
-// ends returns a report whose findings that are not passes are the lines
-// of its error, in the error's order; one that stops on a failed read
-// returns no report, and the error says what stopped it.
+// ends returns a report whose findings that are neither passes nor
+// warnings are the lines of its error, in the error's order. One that
+// could not read the roles returns no report, and the error says what
+// stopped it; one that read the roles but not the catalog returns their
+// findings and a catalog_read finding.
 //
 // The report encodes to JSON, and that shape is part of the API with the
 // check names: a field or a check is added, never renamed.
 type Report struct {
+	// Version is the version of this shape: ReportVersion.
+	Version int `json:"version"`
+
 	// Time is when the verification began, in UTC.
 	Time time.Time `json:"time"`
 
@@ -150,5 +190,12 @@ type Report struct {
 	Schemas []string `json:"schemas,omitempty"`
 	Shared  []string `json:"shared,omitempty"`
 
+	// Summary counts Findings by outcome.
+	Summary Summary `json:"summary"`
+
 	Findings []Finding `json:"findings"`
 }
+
+// OK reports a run with no fault and no check that could not decide:
+// the run whose error is nil. Warnings do not count against it.
+func (r *Report) OK() bool { return r.Summary.Fail == 0 && r.Summary.Error == 0 }

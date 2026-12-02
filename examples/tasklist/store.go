@@ -122,18 +122,20 @@ func (s *TaskStore) IsMember(ctx context.Context, user string, tenant tenancy.Te
 
 // checkMembership is the tenancy.Validating hook: it runs before the
 // tenant reaches the database, reading the identity the auth middleware
-// stored in the context.
+// stored in the context. A refusal wraps tenancy.ErrTenantDenied, which
+// the middleware answers with the uniform 404; a failed lookup is
+// returned as it is, and answered with a 500.
 func (s *TaskStore) checkMembership(ctx context.Context, id tenancy.TenantID) error {
 	user, ok := userFrom(ctx)
 	if !ok {
-		return fmt.Errorf("no authenticated user")
+		return fmt.Errorf("no authenticated user: %w", tenancy.ErrTenantDenied)
 	}
 	member, err := s.IsMember(ctx, user, id)
 	if err != nil {
 		return err
 	}
 	if !member {
-		return fmt.Errorf("user %q is not a member of tenant %q", user, id)
+		return fmt.Errorf("user %q is not a member of tenant %q: %w", user, id, tenancy.ErrTenantDenied)
 	}
 	return nil
 }

@@ -63,6 +63,8 @@ type DB struct {
 	// SuperDSN and LoginDSN are the connection strings behind Super and
 	// Pool, for a test that needs a connection of its own.
 	SuperDSN, LoginDSN string
+
+	options *[]tenancy.Option // what DB was built with, for Rollback; a pointer keeps DB comparable
 }
 
 // New starts (or reuses) a PostgreSQL server, provisions the reference
@@ -86,12 +88,13 @@ func New(tb testing.TB) *DB {
 }
 
 // NewWithConfig is New for an application that configures its own roles
-// or setting: the roles are provisioned from cfg, and the tenancy.DB runs
-// with it.
-func NewWithConfig(tb testing.TB, cfg tenancy.Config) *DB {
+// or setting, or passes options — hooks, settings — to tenancy.New: the
+// roles are provisioned from cfg, and the tenancy.DB runs with cfg and
+// opts, as does the one Rollback returns.
+func NewWithConfig(tb testing.TB, cfg tenancy.Config, opts ...tenancy.Option) *DB {
 	tb.Helper()
 	server := ensureServer(tb, cfg)
-	d, closeDB, err := openDB(context.Background(), server, cfg)
+	d, closeDB, err := openDB(context.Background(), server, cfg, opts)
 	if err != nil {
 		tb.Fatalf("tenancytest: %v", err)
 	}
@@ -102,12 +105,12 @@ func NewWithConfig(tb testing.TB, cfg tenancy.Config) *DB {
 // Open is NewWithConfig for a harness that outlives one test, such as one
 // a TestMain shares across a package: it returns the harness and the
 // function that drops its database, which the caller runs once it is done.
-func Open(ctx context.Context, cfg tenancy.Config) (*DB, func(), error) {
+func Open(ctx context.Context, cfg tenancy.Config, opts ...tenancy.Option) (*DB, func(), error) {
 	server, err := serverFor(cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tenancytest: test server not ready (%w); set TEST_DATABASE_URL or start Docker", err)
 	}
-	d, closeDB, err := openDB(ctx, server, cfg)
+	d, closeDB, err := openDB(ctx, server, cfg, opts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tenancytest: %w", err)
 	}
@@ -116,7 +119,7 @@ func Open(ctx context.Context, cfg tenancy.Config) (*DB, func(), error) {
 
 // openDB creates a fresh database on the server and connects to it twice:
 // as the superuser, and as the Login role.
-func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config) (*DB, func(), error) {
+func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option) (*DB, func(), error) {
 	maintDSN := withDatabase(serverDSN, "postgres")
 	maint, err := pgxpool.New(ctx, maintDSN)
 	if err != nil {
@@ -168,8 +171,9 @@ func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config) (*DB, fun
 	}
 
 	d := &DB{
-		DB:       tenancy.New(app, resolved),
+		DB:       tenancy.New(app, resolved, opts...),
 		Config:   resolved,
+		options:  &opts,
 		Pool:     app,
 		Super:    super,
 		SuperDSN: superDSN,
@@ -279,7 +283,7 @@ func (d *DB) Rollback(tb testing.TB) *tenancy.DB {
 		_ = outer.Rollback(context.Background())
 	})
 
-	return tenancy.New(savepointPool{outer: outer, setting: d.Config.Setting}, d.Config)
+	return tenancy.New(savepointPool{outer: outer, setting: d.Config.Setting}, d.Config, d.rollbackOptions()...)
 }
 
 // savepointPool adapts the outer transaction to tenancy.Pool: every batch
@@ -529,4 +533,12 @@ func withCredentials(dsn, user, password string) string {
 	}
 	u.User = url.UserPassword(user, password)
 	return u.String()
+}
+
+// rollbackOptions are the options DB was built with.
+func (d *DB) rollbackOptions() []tenancy.Option {
+	if d.options == nil {
+		return nil
+	}
+	return *d.options
 }

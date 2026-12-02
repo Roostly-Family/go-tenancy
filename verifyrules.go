@@ -90,6 +90,17 @@ func evaluate(s *snapshot, opts VerifyOptions) *evaluation {
 			rule(e, t)
 		}
 	}
+	// The caller's rules come last, as they reported.
+	for _, f := range s.custom {
+		switch {
+		case f.err != nil:
+			e.errored(f.Check, f.Object, f.Role, f.err)
+		case f.Outcome == OutcomePass:
+			e.pass(f.Check, f.Object, f.Role)
+		default:
+			e.fail(f.Check, f.Object, f.Role, f.problem())
+		}
+	}
 	return e
 }
 
@@ -750,8 +761,9 @@ func (f *findings) record(check Check, object string, role Role, outcome Outcome
 		f.list = append(f.list, Finding{Check: check, Object: object, Role: role, Outcome: OutcomeWarn, Message: problem.Error()})
 		return
 	}
-	f.problems = append(f.problems, problem)
-	f.list = append(f.list, Finding{Check: check, Object: object, Role: role, Outcome: outcome, Message: problem.Error()})
+	finding := Finding{Check: check, Object: object, Role: role, Outcome: outcome, Message: problem.Error()}
+	f.problems = append(f.problems, FindingError{Finding: finding, err: problem})
+	f.list = append(f.list, finding)
 }
 
 // verdict records the outcome of one check: a pass when problem is nil,

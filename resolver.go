@@ -2,17 +2,22 @@ package tenancy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Resolver identifies the tenant of an HTTP request. Middleware tries its
 // resolvers in order: the first to return a non-empty tenant wins.
 //
-// Return an error to fail the request outright (Middleware answers every
-// failure with the same 404, so tenants cannot be probed). Return ("", nil)
-// to decline and let the next resolver try.
+// Return an error wrapping ErrTenantDenied to refuse the request, which
+// Middleware answers with the uniform 404, so tenants cannot be probed.
+// Return any other error for a failure — Middleware answers it with a
+// 500 — and ("", nil) to decline and let the next resolver try.
 //
 // Resolve from a source the client cannot freely choose, or validate the
 // choice with Validating before it reaches the database. This package
@@ -31,9 +36,12 @@ func (f ResolverFunc) ResolveTenant(r *http.Request) (TenantID, error) { return 
 // is accepted.
 //
 // fn receives the request's context — where authentication middleware has
-// already stored the caller's identity — and the candidate tenant. Any
-// error from fn rejects the request, which Middleware answers with the
-// same 404 as any other resolution failure.
+// already stored the caller's identity — and the candidate tenant. It
+// refuses by returning ErrTenantDenied, or pgx.ErrNoRows — what a
+// membership query that finds no row returns — and Middleware answers
+// either with the uniform 404. Any other error is a failed check, not a
+// refusal: Middleware answers it with a 500, so a database outage is not
+// passed off as a missing tenant.
 //
 // This is the recommended shape for resolving tenants from client-
 // controlled sources (headers, cookies): resolve, then prove membership,
@@ -54,6 +62,9 @@ func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error)
 			return "", err
 		}
 		if err := fn(r.Context(), id); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, ErrTenantDenied) {
+				err = fmt.Errorf("%w: %w", ErrTenantDenied, err)
+			}
 			return "", err
 		}
 		return id, nil

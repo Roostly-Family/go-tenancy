@@ -1,0 +1,74 @@
+# Changelog
+
+Every release, newest first. Before v1.0.0 a minor release may break the
+API; each break is listed under its release, with what to change.
+
+## v0.2.0
+
+### Breaking changes
+
+- **`New(p, cfg, opts ...Option)`** takes options. A call `New(p, cfg)`
+  compiles unchanged; only code that stores `New` as a
+  `func(Pool, Config) *DB` value must change.
+- **`New` panics on an invalid `Config`**: a setting without a dot (such
+  as `role`), or a tenant role that is the central role. Call
+  `Config.Validate` first to fail with an error instead.
+- **`Tx` no longer exposes its `pgx.Tx` as the field `Tx`**, and
+  `tenancy.Tx{Tx: ...}` no longer compiles: only the package makes a Tx.
+  The methods are still promoted, so a Tx still satisfies `pgx.Tx` and
+  sqlc's `DBTX`.
+- **`Commit` and `Rollback` inside a callback return `ErrManagedTx`**, for
+  `DB.Tx`, `DB.ForEachTenant` and `DB.Central` alike. Return nil to commit,
+  or an error to roll back.
+- **`Middleware` answers a resolver's failure with a 500**, not the 404.
+  A refusal is an error wrapping `ErrTenantDenied` (or `ErrNoTenant`), and
+  still gets the uniform 404. Change a `Validating` check to return
+  `ErrTenantDenied` for a caller who may not enter; a membership query that
+  returns `pgx.ErrNoRows` refuses as it is. Use `MiddlewareWithOptions` to
+  log failures or answer them yourself.
+- **`Middleware()` with no resolver panics** when it is built.
+- **The reference login is `NOINHERIT`**, and on PostgreSQL 16 and newer
+  its grants say `INHERIT FALSE`. A query that skips the package is now
+  refused (SQLSTATE 42501) rather than filtered to nothing by the deny
+  policy. Apply `ReferenceRolesSQL` to an existing deployment, or run
+  `ALTER ROLE <login> NOINHERIT` and, on 16+,
+  `GRANT tenant_app, tenant_admin TO <login> WITH INHERIT FALSE`.
+- **`tenancytest`** logs in as `tenancytest_login` instead of `app_user`,
+  and no longer sets a password on a shared server's `app_user`.
+- **Verify fails on more.** New checks fail by default:
+  `login_default_role`, `login_inherits`, `policy_using`,
+  `policy_with_check` and `shared_write`; `restrictive_policy` now
+  requires a deny for every command, and partitions are held to the policy
+  rules. Downgrade a check with `VerifyOptions.Severity` or skip it with
+  `VerifyOptions.Skip`.
+
+### Added
+
+- `ReferenceRolesSQL`, `ReferenceGrantsSQL`, `ProtectTableSQL`,
+  `ProtectPartitionSQL` and `SharedTableSQL`: the reference schema as SQL,
+  generated from a `Config`.
+- `WithSettings`: extra transaction-local settings, such as a user ID, set
+  in the same statement as the scope.
+- `WithHooks` with `Hooks` (`AfterBegin`, `BeforeCommit`, `Done`) and
+  `Scope`.
+- `WithRollbackTimeout`, five seconds by default: the rollback of a
+  transaction whose context has ended is bounded.
+- `CentralWithOptions`.
+- `MiddlewareWithOptions`, `MiddlewareOptions` and `ErrTenantDenied`.
+- `VerifyAll`, `VerifyWithReport` and `VerifyAllWithReport`, with
+  `Report`, `Finding`, `Summary`, `Report.OK` and `FindingError`.
+- `VerifyOptions`: `Tables`, `TenantColumn`, `Skip`, `Severity`, `Rules`
+  (checks of your own, over a `Catalog`) and `OnFinding`.
+- `tenancytest.NewWithConfig` and `tenancytest.Open`, both taking options.
+
+### Fixed
+
+- Verify passed a second permissive policy `USING (true)`, a `WITH CHECK
+  (true)`, a deny for `SELECT` only, and partitions with policies of their
+  own; and failed a policy written for a group the role belongs to.
+- Verify's probes compared row counts and used a text sentinel; they use
+  `EXISTS`, build the unknown tenant for the column's type (text, uuid,
+  integers), and run on the simple protocol so a plan cached under other
+  role attributes cannot decide them.
+- `tenancytest`'s rollback mode left the role and tenant of a released
+  savepoint in place for the next transaction.
