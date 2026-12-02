@@ -26,6 +26,8 @@ var loginRules = []func(*evaluation){
 	ruleRoleMembership,
 	ruleSwitchedAttributes,
 	ruleTenantInheritsCentral,
+	ruleLoginDefaultRole,
+	ruleLoginInherits,
 }
 
 // tableRules run on each tenant table, in order.
@@ -36,6 +38,8 @@ var tableRules = []func(*evaluation, *relation){
 	rulePartitions,
 	rulePolicyPerRole,
 	rulePolicyPublic,
+	rulePolicyUsing,
+	rulePolicyWithCheck,
 	ruleRestrictivePolicy,
 	ruleRowCount,
 }
@@ -46,6 +50,17 @@ var partitionRules = []func(*evaluation, *relation, *relation){
 	func(e *evaluation, _ *relation, p *relation) { e.privileges(p) },
 	rulePartitionRLSEnabled,
 	rulePartitionRLSForced,
+	// A partition queried by name answers with its own policies, so
+	// they are held to what the table's are.
+	func(e *evaluation, _ *relation, p *relation) { rulePolicyPublic(e, p) },
+	func(e *evaluation, _ *relation, p *relation) { rulePolicyUsing(e, p) },
+	func(e *evaluation, _ *relation, p *relation) { rulePolicyWithCheck(e, p) },
+}
+
+// sharedRules run on each table Shared exempts from the tenant checks.
+var sharedRules = []func(*evaluation, *relation){
+	func(e *evaluation, t *relation) { e.privileges(t) },
+	ruleSharedWrite,
 }
 
 // probeRules run on each tenant table that holds rows, once the catalog
@@ -56,8 +71,8 @@ var probeRules = []func(*evaluation, *relation){
 
 // evaluate judges a snapshot: the roles, then — when the catalog was read
 // — every object in it, then the probes.
-func evaluate(s *snapshot) *evaluation {
-	e := &evaluation{s: s, findings: findings{list: []Finding{}}}
+func evaluate(s *snapshot, opts VerifyOptions) *evaluation {
+	e := &evaluation{s: s, findings: findings{list: []Finding{}, skip: opts.Skip, severity: opts.Severity}}
 	for _, rule := range loginRules {
 		rule(e)
 	}
@@ -116,8 +131,15 @@ func (e *evaluation) evaluateSchemas() {
 			e.privileges(r)
 		case c.exempt[c.rootOf(r).oid]:
 			// A shared table is exempt from the tenant checks only: the
-			// roles must still hold nothing on it.
-			e.privileges(r)
+			// roles must still hold nothing on it, and a tenant
+			// transaction must not write it.
+			if r.partition && c.rootOf(r).oid != r.oid {
+				e.privileges(r)
+				continue
+			}
+			for _, rule := range sharedRules {
+				rule(e, r)
+			}
 		case e.s.isTenantRoot(r):
 			e.table(r)
 		}
@@ -162,10 +184,11 @@ func ruleRoleMembership(e *evaluation) {
 	r := &e.s.roles
 	for _, role := range r.switched {
 		e.verdict(CheckRoleMembership, "", role.position, when(!role.member, "role %q is not granted to %q; SET ROLE will fail at runtime", role.name, r.login.name))
-		if role.member {
+		if role.member && r.server >= firstVersionWithSetOption {
 			// The right to switch is judged of a member only: of a role
 			// the login does not hold, it would be the same fault said
-			// twice.
+			// twice. Before PostgreSQL 16 there is no SET option, and
+			// membership is the right to switch.
 			e.verdict(CheckRoleSetOption, "", role.position, when(!role.canSet, "role %q is granted to %q without the SET option; SET ROLE will fail at runtime (GRANT %s TO %s WITH SET TRUE)", role.name, r.login.name, role.quoted, r.login.quoted))
 		}
 	}
@@ -190,6 +213,51 @@ func ruleTenantInheritsCentral(e *evaluation) {
 	e.verdict(CheckTenantInheritsCentral, "", RoleTenant, when(r.tenantReachesCentral,
 		"the central role %q reaches the tenant role %q, so the central policies apply inside every tenant transaction and a tenant reads every row (REVOKE %s FROM %s)",
 		central.name, tenant.name, central.quoted, tenant.quoted))
+}
+
+// ruleLoginDefaultRole: a connection starts as the login itself. A role
+// default (ALTER ROLE ... SET role) or a role option in the connection
+// string makes every connection start as another role, and a query that
+// skips the package then runs as that role — outside the restrictive
+// policy written for the login, and above every policy when the role is
+// a superuser or has BYPASSRLS.
+func ruleLoginDefaultRole(e *evaluation) {
+	r := &e.s.roles
+	if r.current.name == "" || r.current.name == r.login.name {
+		e.pass(CheckLoginDefaultRole, "", RoleLogin)
+		return
+	}
+	above := ""
+	if r.currentSuper || r.currentBypass {
+		above = ", which stands above every row-level security policy"
+	}
+	e.fail(CheckLoginDefaultRole, "", RoleLogin, problem(
+		"the login role %q starts every connection as %q%s, so a query that skips the package runs as that role and outside the policies written for the login (ALTER ROLE %s RESET role, and drop any role option from the connection string)",
+		r.login.name, r.current.name, above, r.login.quoted))
+}
+
+// ruleLoginInherits: the login holds none of the configured roles'
+// privileges without switching into them. A login that inherits them can
+// read and write, outside any transaction the package began, every table
+// they were granted — every shared table without a policy, every
+// materialized view — and only the restrictive policy keeps it out of
+// the tenant tables.
+func ruleLoginInherits(e *evaluation) {
+	r := &e.s.roles
+	for _, role := range r.switched {
+		if !role.member {
+			continue
+		}
+		fix := fmt.Sprintf("ALTER ROLE %s NOINHERIT", r.login.quoted)
+		if r.server >= firstVersionWithSetOption {
+			// From 16 the attribute only sets the default for new
+			// grants; the grant itself carries the option.
+			fix = fmt.Sprintf("GRANT %s TO %s WITH INHERIT FALSE", role.quoted, r.login.quoted)
+		}
+		e.verdict(CheckLoginInherits, "", role.position, when(role.inherited,
+			"the login role %q inherits the privileges of %q, so a query that skips the package reaches every table %q was granted (%s)",
+			r.login.name, role.name, role.name, fix))
+	}
 }
 
 // --- Tables and partitions. ---
@@ -233,18 +301,28 @@ func rulePartitionRLSForced(e *evaluation, t, p *relation) {
 	e.verdict(CheckRLSForced, p.display, "", when(!p.forced, "row level security is not forced on partition %q of table %q (ALTER TABLE %s FORCE ROW LEVEL SECURITY)", p.display, t.display, p.display))
 }
 
-// rulePolicyPerRole: each configured role has at least one policy, by
-// name: without one the role sees nothing.
+// rulePolicyPerRole: each configured role has at least one permissive
+// policy that applies to it — written for it, or for a role whose
+// privileges it holds: without one the role sees nothing. A policy bound
+// to PUBLIC is not counted; rulePolicyPublic reports it.
 func rulePolicyPerRole(e *evaluation, t *relation) {
 	for _, role := range e.s.switchedInto() {
-		n := countPolicies(t, func(p policy) bool { return slices.Contains(p.roles, role.name) })
+		n := countPolicies(t, func(p policy) bool {
+			reaches := p.reachesTenant
+			if role.position == RoleCentral {
+				reaches = p.reachesCentral
+			}
+			return p.permissive && reaches && !slices.Contains(p.roles, "public")
+		})
 		e.verdict(CheckPolicy, t.display, role.position, when(n == 0, "table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.display, role.name, role.name))
 	}
 }
 
-// rulePolicyPublic: no policy applies to PUBLIC, which is every role.
+// rulePolicyPublic: no permissive policy applies to PUBLIC, which is
+// every role. A restrictive one only narrows what the others allow, as a
+// deny for every role does.
 func rulePolicyPublic(e *evaluation, t *relation) {
-	n := countPolicies(t, func(p policy) bool { return slices.Contains(p.roles, "public") })
+	n := countPolicies(t, func(p policy) bool { return p.permissive && slices.Contains(p.roles, "public") })
 	e.verdict(CheckPolicyPublic, t.display, "", when(n > 0, "table %q has a policy bound TO PUBLIC, which applies to every role and defeats tenant isolation", t.display))
 }
 
@@ -254,10 +332,87 @@ func rulePolicyPublic(e *evaluation, t *relation) {
 // leaves a query which skips the role switch nothing. A policy applies to
 // a role through membership, so one written for a role the login
 // inherits, or for PUBLIC, is read the way the server applies it.
+//
+// Only a deny counts: a restrictive policy for every command whose USING
+// is false and whose WITH CHECK, when it has one, is false too. One that
+// covers SELECT alone leaves UPDATE and DELETE to the permissive
+// policies, and one that filters on anything else leaves what it lets
+// through.
 func ruleRestrictivePolicy(e *evaluation, t *relation) {
 	login := e.s.roles.login
-	n := countPolicies(t, func(p policy) bool { return !p.permissive && p.reachesLogin })
-	e.verdict(CheckRestrictivePolicy, t.display, RoleLogin, when(n == 0, "table %q has no restrictive policy for the login role %q: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON %s AS RESTRICTIVE TO %s USING (false))", t.display, login.name, t.display, login.quoted))
+	n := countPolicies(t, func(p policy) bool {
+		return !p.permissive && p.reachesLogin && p.cmd == "*" && p.using == "false" && (p.withCheck == "" || p.withCheck == "false")
+	})
+	e.verdict(CheckRestrictivePolicy, t.display, RoleLogin, when(n == 0, "table %q has no restrictive policy that denies the login role %q every command: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON %s AS RESTRICTIVE TO %s USING (false) WITH CHECK (false))", t.display, login.name, t.display, login.quoted))
+}
+
+// rulePolicyUsing: every permissive policy that applies to the tenant
+// role limits what it reads to the tenant: its USING reads the configured
+// setting. Permissive policies are OR'ed, so one that does not — USING
+// (true), or a filter on anything else — hands the tenant role every row
+// it lets through, whatever the others say. A table that holds no rows
+// gives the probes nothing to measure; this is what catches it there.
+func rulePolicyUsing(e *evaluation, t *relation) {
+	for _, p := range tenantPolicies(t) {
+		if p.cmd == "a" {
+			continue // an INSERT policy has no USING; rulePolicyWithCheck judges it
+		}
+		e.verdict(CheckPolicyUsing, t.display, RoleTenant, when(!e.readsSetting(p.using),
+			"table %q: policy %q lets the tenant role read rows its USING does not limit to the tenant, since it does not read the setting %q (ALTER POLICY %s ON %s USING (... current_setting(%s, true) ...))",
+			t.display, p.name, e.s.cfg.Setting, quoteIdent(p.name), t.display, quoteLiteral(e.s.cfg.Setting)))
+	}
+}
+
+// rulePolicyWithCheck: every permissive policy that lets the tenant role
+// write limits what it writes to the tenant. A WITH CHECK that does not
+// read the setting — WITH CHECK (true) — lets a tenant insert rows for
+// another tenant, or move its own rows to one. A policy for every command
+// or for UPDATE without a WITH CHECK falls back to its USING, which
+// rulePolicyUsing judges.
+func rulePolicyWithCheck(e *evaluation, t *relation) {
+	for _, p := range tenantPolicies(t) {
+		if p.cmd != "a" && p.cmd != "w" && p.cmd != "*" {
+			continue
+		}
+		if p.withCheck == "" && p.cmd != "a" {
+			continue
+		}
+		e.verdict(CheckPolicyWithCheck, t.display, RoleTenant, when(!e.readsSetting(p.withCheck),
+			"table %q: policy %q lets the tenant role write rows its WITH CHECK does not limit to the tenant, since it does not read the setting %q (ALTER POLICY %s ON %s WITH CHECK (... current_setting(%s, true) ...))",
+			t.display, p.name, e.s.cfg.Setting, quoteIdent(p.name), t.display, quoteLiteral(e.s.cfg.Setting)))
+	}
+}
+
+// tenantPolicies are a table's permissive policies that apply to the
+// tenant role, other than those bound to PUBLIC, which rulePolicyPublic
+// reports already.
+func tenantPolicies(t *relation) []policy {
+	var out []policy
+	for _, p := range t.policies {
+		if p.permissive && p.reachesTenant && !slices.Contains(p.roles, "public") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// readsSetting reports whether a policy expression, as the server prints
+// it, reads the configured setting. The server prints the call as
+// current_setting('name'::text ...), so the name's literal is what is
+// looked for. A policy that reaches the setting only through a function
+// of its own is not seen: downgrade or skip the check for it.
+func (e *evaluation) readsSetting(expr string) bool {
+	return strings.Contains(expr, "current_setting("+quoteLiteral(e.s.cfg.Setting))
+}
+
+// ruleSharedWrite: a shared table holds no tenant rows and carries no
+// tenant policy, so nothing keeps a write inside one tenant: the tenant
+// role must not be able to write it. One SQL injection in a tenant
+// transaction could otherwise add its user to another tenant's members.
+func ruleSharedWrite(e *evaluation, t *relation) {
+	e.verdict(CheckSharedWrite, t.display, RoleTenant, when(t.writable,
+		"shared table %q can be written by the tenant role, and no policy keeps a write there inside one tenant (REVOKE INSERT, UPDATE, DELETE ON %s FROM %s)",
+		t.display, t.display, e.s.roles.switched[0].quoted))
 }
 
 // ruleRowCount: the count that decides whether the probes run is reported
@@ -354,16 +509,22 @@ func (e *evaluation) views() {
 		if r.kind != kindView || !r.readable {
 			continue
 		}
-		if securityInvoker(r.options) {
+		if r.invoker {
 			e.pass(CheckViewInvoker, r.display, RoleTenant)
 			continue
 		}
 		suspect = append(suspect, r)
 	}
 	for _, view := range suspect {
+		// security_invoker arrived in PostgreSQL 15; before it the only
+		// fix is that the tenant role cannot read the view.
+		fix := fmt.Sprintf("ALTER VIEW %s SET (security_invoker = true)", view.display)
+		if e.s.roles.server < 150000 {
+			fix = fmt.Sprintf("REVOKE SELECT ON %s FROM %s", view.display, e.s.roles.switched[0].quoted)
+		}
 		e.verdict(CheckViewInvoker, view.display, RoleTenant, when(slices.ContainsFunc(c.reaches[view.oid], func(dep uint32) bool { return tenant[dep] }),
-			"view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (ALTER VIEW %s SET (security_invoker = true))",
-			view.display, view.display))
+			"view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (%s)",
+			view.display, fix))
 	}
 }
 
@@ -381,61 +542,53 @@ func (e *evaluation) materializedViews() {
 		e.verdict(CheckMatviewGrant, r.display, RoleTenant, when(r.readable,
 			"materialized view %q is readable by the tenant role; it stores a snapshot taken under its owner's rights, which no policy filters (REVOKE SELECT ON %s FROM %s)",
 			r.display, r.display, e.s.cfg.TenantRole))
+		// The login reads it outside any transaction the package began,
+		// as itself or through what it inherits.
+		login := e.s.roles.login
+		e.verdict(CheckMatviewGrant, r.display, RoleLogin, when(r.loginReadable,
+			"materialized view %q is readable by the login role %q outside any tenant transaction; it stores a snapshot taken under its owner's rights, which no policy filters (make the login NOINHERIT, or REVOKE SELECT ON %s FROM the roles it inherits)",
+			r.display, login.name, r.display))
 	}
-}
-
-// securityInvoker reports whether a view's options turn on
-// security_invoker. PostgreSQL stores the value as written — true, on, 1
-// and yes all mean on — so everything but an explicit false counts: a
-// value the server accepted as on must not be read here as off.
-func securityInvoker(options []string) bool {
-	for _, option := range options {
-		key, value, _ := strings.Cut(option, "=")
-		if !strings.EqualFold(strings.TrimSpace(key), "security_invoker") {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "false", "off", "0", "no":
-			return false
-		default:
-			return true
-		}
-	}
-	return false
 }
 
 // --- The probes. ---
 
 // ruleProbes judges what the probes measured on a table that holds rows:
-// the tenant_id column the reference schema has, an existing tenant
-// seeing exactly its own rows, and an unknown tenant seeing none. A probe
-// whose read failed is a check that could not decide, never one that
-// passed.
+// the tenant column, an existing tenant seeing its own rows and no other
+// tenant's, and an unknown tenant seeing none. A probe whose read failed
+// is a check that could not decide, never one that passed.
 func ruleProbes(e *evaluation, t *relation) {
-	p := t.probe
+	p, column := t.probe, e.s.column
 	switch {
 	case p.noColumn:
-		e.fail(CheckTenantIDColumn, t.display, "", problem("table %q has no tenant_id column; Verify assumes the reference schema", t.display))
+		e.fail(CheckTenantIDColumn, t.display, "", problem("table %q has no %s column; Verify assumes the reference schema (VerifyOptions.TenantColumn names another)", t.display, column))
 		return
 	case p.tenantErr != nil:
 		e.errored(CheckProbeExisting, t.display, RoleTenant, problem("table %q: reading a probe tenant: %w", t.display, p.tenantErr))
 		return
 	}
 	e.pass(CheckTenantIDColumn, t.display, "")
-	switch {
-	case p.centralErr != nil:
-		e.errored(CheckProbeExisting, t.display, RoleTenant, problem("table %q: counting the probe tenant: %w", t.display, p.centralErr))
-		return
-	case p.seenErr != nil:
+	if p.seenErr != nil {
 		e.errored(CheckProbeExisting, t.display, RoleTenant, problem("table %q: probing as the tenant role: %w", t.display, p.seenErr))
 		return
 	}
-	e.verdict(CheckProbeExisting, t.display, RoleTenant, when(p.seen != p.central, "table %q: the tenant role sees %d of %d rows for an existing tenant; the policy does not match the configured setting %q", t.display, p.seen, p.central, e.s.cfg.Setting))
-	if p.leakedErr != nil {
+	switch {
+	case !p.seenOwn:
+		e.fail(CheckProbeExisting, t.display, RoleTenant, problem("table %q: the tenant role sees none of an existing tenant's rows; the policy does not match the configured setting %q", t.display, e.s.cfg.Setting))
+	case p.seenOther:
+		e.fail(CheckProbeExisting, t.display, RoleTenant, problem("table %q: the tenant role sees other tenants' rows as an existing tenant; a policy does not limit it to the tenant", t.display))
+	default:
+		e.pass(CheckProbeExisting, t.display, RoleTenant)
+	}
+	switch {
+	case p.sentinelErr != nil:
+		e.errored(CheckProbeUnknown, t.display, RoleTenant, problem("table %q: building an unknown tenant: %w", t.display, p.sentinelErr))
+		return
+	case p.leakedErr != nil:
 		e.errored(CheckProbeUnknown, t.display, RoleTenant, problem("table %q: probing as an unknown tenant: %w", t.display, p.leakedErr))
 		return
 	}
-	e.verdict(CheckProbeUnknown, t.display, RoleTenant, when(p.leaked != 0, "table %q: the tenant role sees %d rows for an unknown tenant", t.display, p.leaked))
+	e.verdict(CheckProbeUnknown, t.display, RoleTenant, when(p.leaked, "table %q: the tenant role sees rows for an unknown tenant", t.display))
 }
 
 // --- Shared tables. ---
@@ -561,10 +714,19 @@ func serverRelease(version int) string {
 type findings struct {
 	problems []error
 	list     []Finding
+
+	// skip and severity are VerifyOptions': a skipped check records
+	// nothing, and a fault of a check downgraded to a warning is recorded
+	// as one and left out of the error.
+	skip     []Check
+	severity map[Check]Severity
 }
 
 // pass records a check that held on object, as far as role is concerned.
 func (f *findings) pass(check Check, object string, role Role) {
+	if slices.Contains(f.skip, check) {
+		return
+	}
 	f.list = append(f.list, Finding{Check: check, Object: object, Role: role, Outcome: OutcomePass})
 }
 
@@ -581,6 +743,13 @@ func (f *findings) errored(check Check, object string, role Role, problem error)
 }
 
 func (f *findings) record(check Check, object string, role Role, outcome Outcome, problem error) {
+	if slices.Contains(f.skip, check) {
+		return
+	}
+	if outcome == OutcomeFail && f.severity[check] == SeverityWarning {
+		f.list = append(f.list, Finding{Check: check, Object: object, Role: role, Outcome: OutcomeWarn, Message: problem.Error()})
+		return
+	}
 	f.problems = append(f.problems, problem)
 	f.list = append(f.list, Finding{Check: check, Object: object, Role: role, Outcome: outcome, Message: problem.Error()})
 }

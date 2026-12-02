@@ -22,7 +22,7 @@ import (
 // roles. h.DB runs as the login role, app_user.
 func newSchema(t *testing.T) *tenancytest.DB {
 	t.Helper()
-	h := tenancytest.New(t)
+	h := newHarness(t)
 	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -360,4 +360,21 @@ func TestATableIsProtectedOnlyByItsMigration(t *testing.T) {
 // protect is tenancy.ProtectTableSQL for the harness's login.
 func protect(table string) []string {
 	return tenancy.ProtectTableSQL(tenancy.Config{}, tenancytest.Login, table)
+}
+
+// newHarness is tenancytest.New for this example, whose schema creates a
+// security_invoker view: an option PostgreSQL 15 introduced. On an older
+// server the test is skipped with that reason, rather than failing in the
+// migration.
+func newHarness(t *testing.T) *tenancytest.DB {
+	t.Helper()
+	h := tenancytest.New(t)
+	var version int
+	if err := h.Super.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatalf("read the server version: %v", err)
+	}
+	if version < 150000 {
+		t.Skipf("the example's schema needs PostgreSQL 15 or newer (security_invoker); the server is %d", version)
+	}
+	return h
 }

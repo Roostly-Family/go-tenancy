@@ -2,9 +2,11 @@ package tenancy
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,6 +26,10 @@ type snapshot struct {
 	cfg   Config
 	roles roleSnapshot
 
+	// column is the tenant column the probes read: VerifyOptions'
+	// TenantColumn, tenant_id by default.
+	column string
+
 	// catalog is nil when the run ended at the roles: every catalog read
 	// runs as the central role, which the login could not switch into.
 	catalog *catalogSnapshot
@@ -41,6 +47,12 @@ type roleSnapshot struct {
 	login                   roleName
 	loginSuper, loginBypass bool
 
+	// current is the role a connection runs as before any switch:
+	// the login, unless a role default (ALTER ROLE ... SET role) or a
+	// role option in the connection string names another.
+	current                     roleName
+	currentSuper, currentBypass bool
+
 	// switched are the tenant role and the central role, in that order.
 	switched [2]switchedRole
 
@@ -56,6 +68,7 @@ type switchedRole struct {
 	quoted        string
 	member        bool // the login is a member
 	canSet        bool // that membership allows the switch
+	inherited     bool // the login holds the role's privileges without switching
 	super, bypass bool
 }
 
@@ -112,20 +125,22 @@ type namedTable struct {
 // relation is one table, partition, view or materialized view as the
 // catalog lists it.
 type relation struct {
-	oid       uint32
-	display   string // how findings name it: the caller's name, or the qualified one
-	qualified string // schema and name, quoted only where SQL needs it
-	schema    string
-	name      string
-	kind      string // relkind: r, p, v or m (or another, for a named non-table)
-	partition bool   // attached to a partitioned table
-	parent    uint32 // that table's oid; 0 when this is not a partition
-	rls       bool   // ENABLE ROW LEVEL SECURITY
-	forced    bool   // FORCE ROW LEVEL SECURITY
-	options   []string
-	readable  bool     // the tenant role holds SELECT on it, if only a column's
-	owner     roleName // the role that owns it
-	held      roleHolds
+	oid           uint32
+	display       string // how findings name it: the caller's name, or the qualified one
+	qualified     string // schema and name, quoted only where SQL needs it
+	schema        string
+	name          string
+	kind          string   // relkind: r, p, v or m (or another, for a named non-table)
+	partition     bool     // attached to a partitioned table
+	parent        uint32   // that table's oid; 0 when this is not a partition
+	rls           bool     // ENABLE ROW LEVEL SECURITY
+	forced        bool     // FORCE ROW LEVEL SECURITY
+	invoker       bool     // a view that runs as its reader (security_invoker)
+	readable      bool     // the tenant role holds SELECT on it, if only a column's
+	writable      bool     // the tenant role holds INSERT, UPDATE or DELETE on it
+	loginReadable bool     // the login holds SELECT on it, if only a column's
+	owner         roleName // the role that owns it
+	held          roleHolds
 
 	// policies are the relation's own row-level security policies.
 	policies []policy
@@ -179,14 +194,21 @@ type policy struct {
 // probeResult is what the probes measured on one table, stage by stage:
 // a stage that failed ends the measuring, and its error is the outcome.
 type probeResult struct {
-	// The probe tenant: a tenant_id the table holds, read centrally.
-	noColumn  bool // the table has no tenant_id column
+	// The probe tenant: a value of the tenant column the table holds,
+	// read centrally as text.
+	noColumn  bool // the table has no tenant column
 	tenantErr error
 
-	// What the central role counts for that tenant, then what the tenant
-	// role sees as that tenant and as an unknown one.
-	central, seen, leaked          int64
-	centralErr, seenErr, leakedErr error
+	// What the tenant role sees as that tenant: a row of its own, and a
+	// row of another tenant's.
+	seenOwn, seenOther bool
+	seenErr            error
+
+	// What it sees as a tenant that does not exist, built for the
+	// column's type: a value no tenant has.
+	leaked      bool
+	sentinelErr error
+	leakedErr   error
 }
 
 // loadRoles reads the roles. It runs in a transaction that switches into
@@ -199,6 +221,12 @@ func (s *snapshot) loadRoles(ctx context.Context, tx pgx.Tx) error {
 	// the same read: it decides what the catalog can be asked.
 	if err := tx.QueryRow(ctx, `SELECT session_user, quote_ident(session_user), rolsuper, rolbypassrls, current_setting('server_version_num')::int FROM pg_roles WHERE rolname = session_user`).
 		Scan(&r.login.name, &r.login.quoted, &r.loginSuper, &r.loginBypass, &r.server); err != nil {
+		return problem("%w", err)
+	}
+	// current_user, before any switch: what a query that skips the
+	// package runs as.
+	if err := tx.QueryRow(ctx, `SELECT current_user, quote_ident(current_user), rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).
+		Scan(&r.current.name, &r.current.quoted, &r.currentSuper, &r.currentBypass); err != nil {
 		return problem("%w", err)
 	}
 
@@ -214,10 +242,10 @@ func (s *snapshot) loadRoles(ctx context.Context, tx pgx.Tx) error {
 	}
 	for i, role := range s.switchedInto() {
 		sw := switchedRole{actingRole: role}
-		if err := tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, $2), quote_ident($1::name),
+		if err := tx.QueryRow(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER'), pg_has_role(session_user, $1, $2), pg_has_role(session_user, $1, 'USAGE'), quote_ident($1::name),
 			       COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = $1), false),
 			       COALESCE((SELECT rolbypassrls FROM pg_roles WHERE rolname = $1), false)`,
-			role.name, switchPrivilege).Scan(&sw.member, &sw.canSet, &sw.quoted, &sw.super, &sw.bypass); err != nil {
+			role.name, switchPrivilege).Scan(&sw.member, &sw.canSet, &sw.inherited, &sw.quoted, &sw.super, &sw.bypass); err != nil {
 			return problem("%w", err)
 		}
 		r.switched[i] = sw
@@ -312,7 +340,7 @@ func (s *snapshot) loadSchemas(ctx context.Context, tx pgx.Tx, schemas, shared [
 
 	// A view the tenant role can read and that runs as its owner needs
 	// the walk through what it is built on.
-	if slices.ContainsFunc(c.rels, func(r *relation) bool { return r.kind == kindView && r.readable && !securityInvoker(r.options) }) {
+	if slices.ContainsFunc(c.rels, func(r *relation) bool { return r.kind == kindView && r.readable && !r.invoker }) {
 		if c.reaches, err = viewReaches(ctx, tx, existing); err != nil {
 			return err
 		}
@@ -357,8 +385,10 @@ func (s *snapshot) loadRelations(ctx context.Context, tx pgx.Tx, schemas []strin
 		       COALESCE((SELECT i.inhparent FROM pg_inherits i WHERE i.inhrelid = c.oid AND c.relispartition), 0),
 		       c.relrowsecurity,
 		       c.relforcerowsecurity,
-		       COALESCE(c.reloptions, '{}'),
+		       COALESCE((SELECT o.option_value::boolean FROM pg_options_to_table(c.reloptions) AS o WHERE o.option_name = 'security_invoker'), false),
 		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege($2, c.oid, 'SELECT'),
+		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_table_privilege($2::name, c.oid, 'INSERT, UPDATE, DELETE'),
+		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege(session_user, c.oid, 'SELECT'),
 		       `+roleColumns+`
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -368,7 +398,7 @@ func (s *snapshot) loadRelations(ctx context.Context, tx pgx.Tx, schemas []strin
 			var r row
 			err := scanRoleColumns(rows,
 				[]any{&r.scope, &r.rel.oid, &r.rel.qualified, &r.rel.schema, &r.rel.name, &r.rel.kind, &r.rel.partition, &r.rel.parent,
-					&r.rel.rls, &r.rel.forced, &r.rel.options, &r.rel.readable},
+					&r.rel.rls, &r.rel.forced, &r.rel.invoker, &r.rel.readable, &r.rel.writable, &r.rel.loginReadable},
 				&r.rel.owner, &r.rel.held)
 			return r, err
 		}, schemas, s.cfg.TenantRole, s.cfg.CentralRole, oids)
@@ -476,8 +506,8 @@ func (c *catalogSnapshot) rootOf(r *relation) *relation {
 	return r
 }
 
-// countSavepoint isolates the row count of one table: a count that
-// fails aborts the transaction, which would cost every finding.
+// countSavepoint isolates the read of whether a table holds rows: a read
+// that fails aborts the transaction, which would cost every finding.
 const countSavepoint = "tenancy_verify_count"
 
 // measureRows records, for each table, whether it holds rows. The count
@@ -493,15 +523,17 @@ func (s *snapshot) measureRows(ctx context.Context, tx pgx.Tx, tables []*relatio
 		if _, err := tx.Exec(ctx, "SAVEPOINT "+countSavepoint); err != nil {
 			return problem("table %q: %w", t.display, err)
 		}
-		var total int64
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident()).Scan(&total); err != nil {
+		// EXISTS stops at the first row: only whether the table holds
+		// any decides anything, and a count would read every one.
+		var any bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`)`).Scan(&any); err != nil {
 			if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+countSavepoint); rollbackErr != nil {
 				return problem("table %q: the count failed (%v) and the rollback to its savepoint failed: %w", t.display, err, rollbackErr)
 			}
-			t.rowsErr = problem("counting rows in table %q: %w", t.display, err)
+			t.rowsErr = problem("reading rows of table %q: %w", t.display, err)
 			continue
 		}
-		t.rows = total > 0
+		t.rows = any
 		if t.rows {
 			s.catalog.held = append(s.catalog.held, t)
 		}
@@ -510,49 +542,92 @@ func (s *snapshot) measureRows(ctx context.Context, tx pgx.Tx, tables []*relatio
 }
 
 // probe measures each table that holds rows end to end: under the tenant
-// role, an existing tenant sees exactly its own rows and an unknown
-// tenant sees none. Each table's reads run in transactions of their own;
-// a read that fails is recorded as the outcome of its stage.
-func (db *DB) probe(ctx context.Context, c *catalogSnapshot, sentinel TenantID) {
-	for _, t := range c.held {
-		t.probe = db.probeTable(ctx, t, sentinel)
+// role, an existing tenant sees its own rows and no other tenant's, and a
+// tenant that does not exist sees none. Each read runs in a transaction
+// of its own; a read that fails is recorded as the outcome of its stage.
+func (db *DB) probe(ctx context.Context, s *snapshot) {
+	for _, t := range s.catalog.held {
+		t.probe = db.probeTable(ctx, t, s.column)
 	}
 }
 
-func (db *DB) probeTable(ctx context.Context, t *relation, sentinel TenantID) *probeResult {
+func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probeResult {
 	p := &probeResult{}
-	var probeTenant string
+	col := quoteIdent(column)
+
+	// A value of the tenant column, and the column's type, from which
+	// the unknown tenant is built. The value is read as text, which is
+	// what the setting carries whatever the column's type.
+	var probeTenant, typ string
 	err := db.Central(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT tenant_id FROM `+t.ident()+` LIMIT 1`).Scan(&probeTenant)
-	})
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "42703" {
-			p.noColumn = true
-		} else {
-			p.tenantErr = err
+		err := tx.QueryRow(ctx, `SELECT CASE WHEN t.typtype = 'd' THEN b.typname ELSE t.typname END
+			FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type b ON b.oid = t.typbasetype
+			WHERE a.attrelid = $1 AND a.attname = $2 AND a.attnum > 0 AND NOT a.attisdropped`, t.oid, column).Scan(&typ)
+		if err != nil {
+			return err
 		}
+		return tx.QueryRow(ctx, `SELECT `+col+`::text FROM `+t.ident()+` WHERE `+col+` IS NOT NULL LIMIT 1`).Scan(&probeTenant)
+	})
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows) && typ == "":
+		p.noColumn = true
+		return p
+	case errors.As(err, &pgErr) && pgErr.Code == "42703":
+		p.noColumn = true
+		return p
+	case err != nil:
+		p.tenantErr = err
 		return p
 	}
 
-	if p.centralErr = db.Central(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident()+` WHERE tenant_id = $1`, probeTenant).Scan(&p.central)
-	}); p.centralErr != nil {
-		return p
-	}
-
-	// A policy expression that reads a different session setting filters
-	// everything out and fails here.
+	// The probe reads run on the simple protocol: a plan cached on a
+	// pooled connection under other role attributes must not decide them.
+	// A policy expression that reads a different session setting
+	// filters everything out, and one that does not compare the tenant
+	// column lets other tenants' rows through: either fails here.
 	if p.seenErr = db.begin(ctx, pgx.TxOptions{}, TenantID(probeTenant), db.cfg.TenantRole, func(tx Tx) error {
-		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident()).Scan(&p.seen)
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`), EXISTS (SELECT 1 FROM `+t.ident()+` WHERE `+col+`::text IS DISTINCT FROM $1)`, pgx.QueryExecModeSimpleProtocol, probeTenant).
+			Scan(&p.seenOwn, &p.seenOther)
 	}); p.seenErr != nil {
 		return p
 	}
 
+	var sentinel TenantID
+	if sentinel, p.sentinelErr = unknownTenant(typ); p.sentinelErr != nil {
+		return p
+	}
 	p.leakedErr = db.begin(ctx, pgx.TxOptions{}, sentinel, db.cfg.TenantRole, func(tx Tx) error {
-		return tx.QueryRow(ctx, `SELECT count(*) FROM `+t.ident()).Scan(&p.leaked)
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`)`, pgx.QueryExecModeSimpleProtocol).Scan(&p.leaked)
 	})
 	return p
+}
+
+// unknownTenant builds a tenant identifier no tenant has, for a tenant
+// column of type typ: a policy that casts the setting to the column's
+// type must still accept it, or the probe would measure the cast. Text
+// gets a marked value, a uuid a random one, and an integer the smallest
+// value of its type.
+func unknownTenant(typ string) (TenantID, error) {
+	switch typ {
+	case "text", "varchar", "bpchar", "citext", "name":
+		return TenantID(fmt.Sprintf("tenancy-verify-%d", time.Now().UnixNano())), nil
+	case "uuid":
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		b[6] = b[6]&0x0f | 0x40 // version 4
+		b[8] = b[8]&0x3f | 0x80 // RFC 4122 variant
+		return TenantID(fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])), nil
+	case "int2":
+		return "-32768", nil
+	case "int4":
+		return "-2147483648", nil
+	case "int8":
+		return "-9223372036854775808", nil
+	}
+	return "", fmt.Errorf("no value is known to be foreign to a tenant column of type %s", typ)
 }
 
 // viewReaches returns, for every view in schemas, the relations its

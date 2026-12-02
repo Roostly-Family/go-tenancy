@@ -50,7 +50,9 @@ func newScratchRoles(t *testing.T, prefix string) scratchRoles {
 	create := []string{
 		`CREATE ROLE ` + r.q(r.tenant) + ` NOLOGIN`,
 		`CREATE ROLE ` + r.q(r.central) + ` NOLOGIN`,
-		`CREATE ROLE ` + r.q(r.login) + ` LOGIN PASSWORD '` + r.login + `'`,
+		// NOINHERIT, as the reference login is: the login switches into
+		// the roles and holds none of their privileges without switching.
+		`CREATE ROLE ` + r.q(r.login) + ` LOGIN NOINHERIT PASSWORD '` + r.login + `'`,
 		`GRANT ` + r.q(r.tenant) + `, ` + r.q(r.central) + ` TO ` + r.q(r.login),
 	}
 	// The drop runs first too, so a run that died before its cleanup
@@ -65,6 +67,18 @@ func newScratchRoles(t *testing.T, prefix string) scratchRoles {
 	return r
 }
 
+// inheriting makes the scratch login hold the privileges of both roles
+// without switching, as a login created with the default INHERIT does:
+// the attribute, and from PostgreSQL 16 the grants themselves.
+func inheriting(t *testing.T, r scratchRoles) {
+	t.Helper()
+	stmts := []string{`ALTER ROLE ` + r.q(r.login) + ` INHERIT`}
+	if serverVersion(t) >= 160000 {
+		stmts = append(stmts, `GRANT `+r.q(r.tenant)+`, `+r.q(r.central)+` TO `+r.q(r.login)+` WITH INHERIT TRUE`)
+	}
+	execSchema(t, nil, stmts)
+}
+
 // q quotes a role's name where SQL needs it.
 func (scratchRoles) q(name string) string { return pgx.Identifier{name}.Sanitize() }
 
@@ -73,7 +87,9 @@ func (scratchRoles) q(name string) string { return pgx.Identifier{name}.Sanitize
 func (r scratchRoles) grants(schema, table string) []string {
 	q := pgx.Identifier{schema, table}.Sanitize()
 	return []string{
-		`GRANT USAGE ON SCHEMA ` + pgx.Identifier{schema}.Sanitize() + ` TO ` + r.q(r.tenant) + `, ` + r.q(r.central),
+		// The login too: NOINHERIT, it resolves no name in the schema
+		// without USAGE of its own, which reaches no row by itself.
+		`GRANT USAGE ON SCHEMA ` + pgx.Identifier{schema}.Sanitize() + ` TO ` + r.q(r.tenant) + `, ` + r.q(r.central) + `, ` + r.q(r.login),
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON ` + q + ` TO ` + r.q(r.tenant),
 		`GRANT SELECT ON ` + q + ` TO ` + r.q(r.central),
 	}
@@ -456,15 +472,16 @@ func TestVerifyRejectsATruncateGrant(t *testing.T) {
 	})
 
 	t.Run("granted to the login role", func(t *testing.T) {
-		// The bare login gets no protection from the deny: it is a
-		// policy, and TRUNCATE does not consult one.
+		// The bare login gets no protection from the deny, or from
+		// holding no SELECT: TRUNCATE consults neither a policy nor any
+		// privilege but its own.
 		roles, d, table := scratchTenantTable(t, "verify_truncate_login")
 		schema := strings.SplitN(table, ".", 2)[0]
 		opts := tenancy.VerifyOptions{Schemas: []string{schema}}
 		const fix = `(REVOKE TRUNCATE ON verify_truncate_login.widgets FROM verify_truncate_login_login)`
 
-		if bareSees(t, roles.pool, table) != 0 {
-			t.Fatal("the bare login sees rows through the deny")
+		if _, err := roles.pool.Exec(t.Context(), `SELECT 1 FROM `+table); err == nil || !strings.Contains(err.Error(), "SQLSTATE 42501") {
+			t.Fatalf("the NOINHERIT bare login reading %s: %v, want the refusal", table, err)
 		}
 		execSchema(t, nil, []string{`GRANT TRUNCATE ON ` + table + ` TO ` + roles.q(roles.login)})
 		if _, err := roles.pool.Exec(t.Context(), `TRUNCATE `+table); err != nil {
@@ -760,12 +777,15 @@ func TestVerifyRejectsAnOwner(t *testing.T) {
 // query that skips the role switch and every row. Dropping it fails open.
 // A deny written for a role the login inherits does the same work, and
 // passes. The reference login is NOINHERIT and reaches no table at all, so
-// the case is built on scratch roles, whose login inherits.
+// the case is built on scratch roles whose login is made to inherit, and
+// login_inherits, which reports exactly that, is skipped.
 func TestVerifyRejectsATableWithoutTheBareLoginDeny(t *testing.T) {
 	requireDB(t)
 	const schema = "verify_deny"
 	roles, d, table := scratchTenantTable(t, schema)
-	opts := tenancy.VerifyOptions{Schemas: []string{schema}}
+	inheriting(t, roles)
+	skip := []tenancy.Check{tenancy.CheckLoginInherits}
+	opts := tenancy.VerifyOptions{Schemas: []string{schema}, Skip: skip}
 
 	if got := bareSees(t, roles.pool, table); got != 0 {
 		t.Fatalf("the bare login sees %d rows through the deny, want 0", got)
@@ -784,7 +804,7 @@ func TestVerifyRejectsATableWithoutTheBareLoginDeny(t *testing.T) {
 	if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), fix) {
 		t.Fatalf("VerifyAll must report the missing deny with its fix, got %v", err)
 	}
-	if err := d.Verify(t.Context(), table); err == nil || !strings.Contains(err.Error(), fix) {
+	if err := d.VerifyAll(t.Context(), tenancy.VerifyOptions{Tables: []string{table}, Skip: skip}); err == nil || !strings.Contains(err.Error(), fix) {
 		t.Fatalf("Verify must report the missing deny with its fix, got %v", err)
 	}
 
@@ -851,7 +871,7 @@ func TestVerifyReadsPoliciesInTheResolvedSchema(t *testing.T) {
 			exposed: 2,
 			closed:  0,
 			finding: func(r scratchRoles) string {
-				return ` has no restrictive policy for the login role "` + r.login + `": a query that skips the role switch matches`
+				return ` has no restrictive policy that denies the login role "` + r.login + `" every command: a query that skips the role switch matches`
 			},
 		},
 		{
@@ -877,6 +897,13 @@ func TestVerifyReadsPoliciesInTheResolvedSchema(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prefix := "verify_scope_" + tc.policy
 			roles := newScratchRoles(t, prefix)
+			// The bare login reaches the table only through what it
+			// inherits, which login_inherits reports on its own.
+			var skip []tenancy.Check
+			if tc.policy == "bare_login_deny" {
+				inheriting(t, roles)
+				skip = []tenancy.Check{tenancy.CheckLoginInherits}
+			}
 			a, b := prefix+"_a", prefix+"_b"
 			newSchema(t, a)
 			newSchema(t, b)
@@ -900,9 +927,12 @@ func TestVerifyReadsPoliciesInTheResolvedSchema(t *testing.T) {
 			}
 
 			resolved, elsewhere := a+".widgets", b+".widgets"
-			opts := tenancy.VerifyOptions{Schemas: []string{a}}
+			opts := tenancy.VerifyOptions{Schemas: []string{a}, Skip: skip}
+			verify := func(name string) error {
+				return d.VerifyAll(t.Context(), tenancy.VerifyOptions{Tables: []string{name}, Skip: skip})
+			}
 			for _, name := range []string{"widgets", resolved, elsewhere} {
-				if err := d.Verify(t.Context(), name); err != nil {
+				if err := verify(name); err != nil {
 					t.Fatalf("Verify on %s before the fault: %v", name, err)
 				}
 			}
@@ -916,17 +946,17 @@ func TestVerifyReadsPoliciesInTheResolvedSchema(t *testing.T) {
 
 			// Every way of naming the table reports it, the bare name
 			// included.
-			if err := d.Verify(t.Context(), "widgets"); err == nil || !strings.Contains(err.Error(), `table "widgets"`+tc.finding(roles)) {
+			if err := verify("widgets"); err == nil || !strings.Contains(err.Error(), `table "widgets"`+tc.finding(roles)) {
 				t.Fatalf("Verify on the bare name must report the missing %s, got %v", tc.policy, err)
 			}
-			if err := d.Verify(t.Context(), resolved); err == nil || !strings.Contains(err.Error(), `table "`+resolved+`"`+tc.finding(roles)) {
+			if err := verify(resolved); err == nil || !strings.Contains(err.Error(), `table "`+resolved+`"`+tc.finding(roles)) {
 				t.Fatalf("Verify on the qualified name must report the missing %s, got %v", tc.policy, err)
 			}
 			if err := d.VerifyAll(t.Context(), opts); err == nil || !strings.Contains(err.Error(), `table "`+resolved+`"`+tc.finding(roles)) {
 				t.Fatalf("VerifyAll must report the missing %s, got %v", tc.policy, err)
 			}
 			// The other table keeps every policy, and is not reported.
-			if err := d.Verify(t.Context(), elsewhere); err != nil {
+			if err := verify(elsewhere); err != nil {
 				t.Fatalf("Verify on %s, which keeps every policy: %v", elsewhere, err)
 			}
 
@@ -936,7 +966,7 @@ func TestVerifyReadsPoliciesInTheResolvedSchema(t *testing.T) {
 				t.Fatalf("with %s back the role at risk reads %d rows, want %d", tc.policy, got, tc.closed)
 			}
 			for _, name := range []string{"widgets", resolved, elsewhere} {
-				if err := d.Verify(t.Context(), name); err != nil {
+				if err := verify(name); err != nil {
 					t.Fatalf("Verify on %s after the fix: %v", name, err)
 				}
 			}

@@ -45,7 +45,20 @@ BEGIN
 END
 $do$`,
 		`ALTER ROLE ` + user + ` NOINHERIT`,
-		`GRANT ` + tenant + `, ` + central + ` TO ` + user,
+		// From PostgreSQL 16 the INHERIT attribute only sets the default
+		// for new grants: a grant made before the login became NOINHERIT
+		// keeps inheriting, and the plain GRANT changes nothing on it. The
+		// grant there says INHERIT FALSE itself; before 16 the attribute
+		// decides, and the option does not exist.
+		`DO $do$
+BEGIN
+	IF current_setting('server_version_num')::int >= 160000 THEN
+		EXECUTE ` + quoteLiteral(`GRANT `+tenant+`, `+central+` TO `+user+` WITH INHERIT FALSE, SET TRUE`) + `;
+	ELSE
+		EXECUTE ` + quoteLiteral(`GRANT `+tenant+`, `+central+` TO `+user) + `;
+	END IF;
+END
+$do$`,
 	}
 }
 

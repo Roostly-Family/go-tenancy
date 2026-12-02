@@ -34,10 +34,13 @@ func healthyRoles() roleSnapshot {
 
 // The reference policies of a tenant table.
 var (
-	tenantPolicy  = policy{name: "tenant_isolation", permissive: true, cmd: "*", roles: []string{"tenant_app"}, reachesTenant: true}
-	centralPolicy = policy{name: "central_access", permissive: true, cmd: "r", roles: []string{"tenant_admin"}, reachesCentral: true}
-	denyPolicy    = policy{name: "bare_login_deny", permissive: false, cmd: "*", roles: []string{"app_user"}, reachesLogin: true}
-	publicPolicy  = policy{name: "anyone", permissive: true, cmd: "*", roles: []string{"public"}, reachesLogin: true, reachesTenant: true, reachesCentral: true}
+	// matchTenant is the reference policy's expression as the server
+	// prints it.
+	matchTenant   = `(tenant_id = NULLIF(current_setting('app.tenant_id'::text, true), ''::text))`
+	tenantPolicy  = policy{name: "tenant_isolation", permissive: true, cmd: "*", roles: []string{"tenant_app"}, reachesTenant: true, using: matchTenant, withCheck: matchTenant}
+	centralPolicy = policy{name: "central_access", permissive: true, cmd: "r", roles: []string{"tenant_admin"}, reachesCentral: true, using: "true"}
+	denyPolicy    = policy{name: "bare_login_deny", permissive: false, cmd: "*", roles: []string{"app_user"}, reachesLogin: true, using: "false", withCheck: "false"}
+	publicPolicy  = policy{name: "anyone", permissive: true, cmd: "*", roles: []string{"public"}, reachesLogin: true, reachesTenant: true, reachesCentral: true, using: "true"}
 )
 
 // healthyTable is a protected table that holds rows and passes both
@@ -49,7 +52,7 @@ func healthyTable(oid uint32, schema, name, display string) *relation {
 		owner:    roleName{"postgres", "postgres"},
 		policies: []policy{centralPolicy, denyPolicy, tenantPolicy},
 		rows:     true,
-		probe:    &probeResult{central: 2, seen: 2},
+		probe:    &probeResult{seenOwn: true},
 	}
 }
 
@@ -64,12 +67,12 @@ func named(roles roleSnapshot, tables ...*relation) *snapshot {
 			c.held = append(c.held, t)
 		}
 	}
-	return &snapshot{cfg: Config{}.withDefaults(), roles: roles, catalog: c}
+	return &snapshot{cfg: Config{}.withDefaults(), column: defaultTenantColumn, roles: roles, catalog: c}
 }
 
 // judge evaluates a snapshot and returns its findings and its error.
 func judge(s *snapshot) ([]Finding, error) {
-	e := evaluate(s)
+	e := evaluate(s, VerifyOptions{})
 	return e.list, errors.Join(e.problems...)
 }
 
@@ -108,11 +111,11 @@ func faultyVerify() *snapshot {
 			partition(33, "events_c", true, true, "postgres", roleHolds{}),
 		},
 		rows:  true,
-		probe: &probeResult{central: 2, seen: 1, leaked: 3},
+		probe: &probeResult{seenOwn: true, seenOther: true, leaked: true},
 	}
 	countless := healthyTable(4, "public", "countless", "countless")
 	countless.rows, countless.probe = false, nil
-	countless.rowsErr = problem("counting rows in table %q: %w", "countless", errBoom)
+	countless.rowsErr = problem("reading rows of table %q: %w", "countless", errBoom)
 	nocolumn := healthyTable(5, "public", "nocolumn", "nocolumn")
 	nocolumn.probe = &probeResult{noColumn: true}
 
@@ -168,7 +171,7 @@ func faultyVerifyAll() *snapshot {
 		c.byOID[r.oid] = r
 	}
 	c.exempt, c.entries = sharedTables(rels, c.shared)
-	return &snapshot{cfg: Config{}.withDefaults(), roles: roles, catalog: c}
+	return &snapshot{cfg: Config{}.withDefaults(), column: defaultTenantColumn, roles: roles, catalog: c}
 }
 
 // TestVerifyErrorText: one run with nearly every fault Verify can report,
@@ -195,9 +198,8 @@ func TestVerifyAllErrorText(t *testing.T) {
 func TestVerifyProbeErrorText(t *testing.T) {
 	for i, probe := range []probeResult{
 		{tenantErr: errBoom},
-		{centralErr: errBoom},
 		{seenErr: errBoom},
-		{central: 2, seen: 2, leakedErr: errBoom},
+		{seenOwn: true, leakedErr: errBoom},
 	} {
 		table := healthyTable(1, "public", "widgets", "widgets")
 		table.probe = &probe
@@ -257,10 +259,10 @@ func TestVerifyOnHealthySchema(t *testing.T) {
 		CheckServerFloor, CheckRoleSuperuser, CheckRoleBypassRLS,
 		CheckRoleMembership, CheckRoleSetOption, CheckRoleMembership, CheckRoleSetOption,
 		CheckRoleSuperuser, CheckRoleBypassRLS, CheckRoleSuperuser, CheckRoleBypassRLS,
-		CheckTenantInheritsCentral,
+		CheckTenantInheritsCentral, CheckLoginDefaultRole, CheckLoginInherits, CheckLoginInherits,
 		CheckTableExists, CheckTableKind,
 		CheckPrivilegeTruncate, CheckPrivilegeOwner, CheckPrivilegeTruncate, CheckPrivilegeOwner, CheckPrivilegeTruncate, CheckPrivilegeOwner,
-		CheckRLSEnabled, CheckRLSForced, CheckPolicy, CheckPolicy, CheckPolicyPublic, CheckRestrictivePolicy,
+		CheckRLSEnabled, CheckRLSForced, CheckPolicy, CheckPolicy, CheckPolicyPublic, CheckPolicyUsing, CheckPolicyWithCheck, CheckRestrictivePolicy,
 		CheckTenantIDColumn, CheckProbeExisting, CheckProbeUnknown,
 	}
 	if !slices.Equal(got, want) {
@@ -445,8 +447,9 @@ func TestWithReportReturnsNoReportWhenAReadFails(t *testing.T) {
 func TestVerifyReadsNoCatalogWithoutTheCentralRole(t *testing.T) {
 	fake := &fakeTx{rows: []rowResult{
 		{values: []any{"app_user", "app_user", false, false, 170002}},
-		{values: []any{true, true, "tenant_app", false, false}},
-		{values: []any{false, false, "tenant_admin", false, false}},
+		{values: []any{"app_user", "app_user", false, false}},
+		{values: []any{true, true, false, "tenant_app", false, false}},
+		{values: []any{false, false, false, "tenant_admin", false, false}},
 		{values: []any{false}},
 	}}
 	report, err := New(&fakePool{tx: fake}, Config{}).VerifyWithReport(t.Context(), "widgets")
@@ -514,26 +517,201 @@ func TestSharedTables(t *testing.T) {
 	}
 }
 
-// TestSecurityInvoker: the spellings PostgreSQL accepts for off read as
-// off, and anything else it accepted reads as on.
-func TestSecurityInvoker(t *testing.T) {
+// TestVerifyRules: each new rule on a healthy snapshot broken in one way,
+// by check, role and the words of its finding.
+func TestVerifyRules(t *testing.T) {
 	for _, tc := range []struct {
-		options []string
-		want    bool
+		name   string
+		breaks func(*roleSnapshot, *relation)
+		check  Check
+		role   Role
+		says   string
 	}{
-		{nil, false},
-		{[]string{"check_option=local"}, false},
-		{[]string{"security_invoker=true"}, true},
-		{[]string{"security_invoker=on"}, true},
-		{[]string{"security_invoker=1"}, true},
-		{[]string{"security_invoker=yes"}, true},
-		{[]string{"security_invoker=false"}, false},
-		{[]string{"security_invoker=off"}, false},
-		{[]string{"security_invoker=0"}, false},
-		{[]string{"security_invoker=no"}, false},
+		{
+			name: "a connection that starts as another role",
+			breaks: func(r *roleSnapshot, _ *relation) {
+				r.current, r.currentBypass = roleName{"tenant_admin", "tenant_admin"}, true
+			},
+			check: CheckLoginDefaultRole, role: RoleLogin,
+			says: `starts every connection as "tenant_admin", which stands above every row-level security policy`,
+		},
+		{
+			name:   "a login that inherits the tenant role, on 16",
+			breaks: func(r *roleSnapshot, _ *relation) { r.switched[0].inherited = true },
+			check:  CheckLoginInherits, role: RoleTenant,
+			says: `(GRANT tenant_app TO app_user WITH INHERIT FALSE)`,
+		},
+		{
+			name: "a login that inherits the central role, on 15",
+			breaks: func(r *roleSnapshot, _ *relation) {
+				r.server, r.switched[1].inherited = 150012, true
+			},
+			check: CheckLoginInherits, role: RoleCentral,
+			says: `(ALTER ROLE app_user NOINHERIT)`,
+		},
+		{
+			name: "a deny for SELECT only",
+			breaks: func(_ *roleSnapshot, t *relation) {
+				t.policies = []policy{centralPolicy, tenantPolicy, {name: "bare_login_deny", cmd: "r", roles: []string{"app_user"}, reachesLogin: true, using: "false"}}
+			},
+			check: CheckRestrictivePolicy, role: RoleLogin,
+			says: `no restrictive policy that denies the login role "app_user" every command`,
+		},
+		{
+			name: "a deny that filters rather than denies",
+			breaks: func(_ *roleSnapshot, t *relation) {
+				t.policies = []policy{centralPolicy, tenantPolicy, {name: "bare_login_deny", cmd: "*", roles: []string{"app_user"}, reachesLogin: true, using: "(id > 0)"}}
+			},
+			check: CheckRestrictivePolicy, role: RoleLogin,
+			says: `no restrictive policy that denies`,
+		},
+		{
+			name: "a second tenant policy USING (true)",
+			breaks: func(_ *roleSnapshot, t *relation) {
+				t.policies = append(t.policies, policy{name: "open_read", permissive: true, cmd: "r", roles: []string{"tenant_app"}, reachesTenant: true, using: "true"})
+			},
+			check: CheckPolicyUsing, role: RoleTenant,
+			says: `policy "open_read" lets the tenant role read rows its USING does not limit to the tenant`,
+		},
+		{
+			name: "a tenant policy WITH CHECK (true)",
+			breaks: func(_ *roleSnapshot, t *relation) {
+				t.policies = []policy{centralPolicy, denyPolicy, {name: "tenant_isolation", permissive: true, cmd: "*", roles: []string{"tenant_app"}, reachesTenant: true, using: matchTenant, withCheck: "true"}}
+			},
+			check: CheckPolicyWithCheck, role: RoleTenant,
+			says: `policy "tenant_isolation" lets the tenant role write rows its WITH CHECK does not limit to the tenant`,
+		},
+		{
+			name: "an INSERT policy with no tenant in its WITH CHECK",
+			breaks: func(_ *roleSnapshot, t *relation) {
+				t.policies = append(t.policies, policy{name: "inserts", permissive: true, cmd: "a", roles: []string{"tenant_app"}, reachesTenant: true, withCheck: "(id > 0)"})
+			},
+			check: CheckPolicyWithCheck, role: RoleTenant,
+			says: `policy "inserts" lets the tenant role write rows`,
+		},
+		{
+			name: "a tenant policy only through a group",
+			breaks: func(_ *roleSnapshot, t *relation) {
+				// Written for a group: it reaches the tenant role, and counts.
+				t.policies = []policy{centralPolicy, denyPolicy, {name: "tenant_isolation", permissive: true, cmd: "*", roles: []string{"tenants"}, reachesTenant: true, using: matchTenant}}
+				t.held.tenant.truncate = true // the one fault, so the run fails on something else
+			},
+			check: CheckPrivilegeTruncate, role: RoleTenant,
+			says: `can TRUNCATE`,
+		},
 	} {
-		if got := securityInvoker(tc.options); got != tc.want {
-			t.Fatalf("securityInvoker(%v) = %v, want %v", tc.options, got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			roles := healthyRoles()
+			table := healthyTable(1, "public", "widgets", "widgets")
+			tc.breaks(&roles, table)
+			findings, err := judge(named(roles, table))
+			if err == nil {
+				t.Fatal("Verify passed")
+			}
+			var faults []Finding
+			for _, f := range findings {
+				if f.Outcome != OutcomePass {
+					faults = append(faults, f)
+				}
+			}
+			if len(faults) != 1 || faults[0].Check != tc.check || faults[0].Role != tc.role || !strings.Contains(faults[0].Message, tc.says) {
+				t.Fatalf("faults %+v, want one %s for %q saying %q", faults, tc.check, tc.role, tc.says)
+			}
+		})
+	}
+}
+
+// TestVerifyPartitionPolicies: a partition's own policies are held to
+// what the table's are.
+func TestVerifyPartitionPolicies(t *testing.T) {
+	table := healthyTable(1, "public", "events", "events")
+	table.kind = kindPartitioned
+	part := &relation{oid: 2, display: "public.events_a", qualified: "public.events_a", schema: "public", name: "events_a",
+		kind: kindTable, partition: true, parent: 1, rls: true, forced: true, owner: roleName{"postgres", "postgres"},
+		policies: []policy{publicPolicy, {name: "open_read", permissive: true, cmd: "r", roles: []string{"tenant_app"}, reachesTenant: true, using: "true"}}}
+	table.partitions = []*relation{part}
+	findings, _ := judge(named(healthyRoles(), table))
+	var got []Check
+	for _, f := range findings {
+		if f.Outcome != OutcomePass && f.Object == "public.events_a" {
+			got = append(got, f.Check)
 		}
+	}
+	if want := []Check{CheckPolicyPublic, CheckPolicyUsing}; !slices.Equal(got, want) {
+		t.Fatalf("faults on the partition %v, want %v", got, want)
+	}
+}
+
+// TestVerifyRoleSetOptionBefore16: before PostgreSQL 16 membership is the
+// right to switch, and the SET option is not recorded at all.
+func TestVerifyRoleSetOptionBefore16(t *testing.T) {
+	roles := healthyRoles()
+	roles.server = 150012
+	findings, err := judge(named(roles, healthyTable(1, "public", "widgets", "widgets")))
+	if err != nil {
+		t.Fatalf("Verify on 15: %v", err)
+	}
+	if slices.ContainsFunc(findings, func(f Finding) bool { return f.Check == CheckRoleSetOption }) {
+		t.Fatal("role_set_option recorded on a server that has no SET option")
+	}
+}
+
+// TestVerifySkipAndSeverity: a skipped check records nothing; a check
+// downgraded to a warning is recorded as one, and stays out of the error.
+func TestVerifySkipAndSeverity(t *testing.T) {
+	broken := func() *snapshot {
+		roles := healthyRoles()
+		roles.switched[0].inherited = true
+		table := healthyTable(1, "public", "widgets", "widgets")
+		table.held.tenant.truncate = true
+		return named(roles, table)
+	}
+
+	e := evaluate(broken(), VerifyOptions{Skip: []Check{CheckLoginInherits}})
+	if slices.ContainsFunc(e.list, func(f Finding) bool { return f.Check == CheckLoginInherits }) {
+		t.Fatal("a skipped check was recorded")
+	}
+	if err := errors.Join(e.problems...); err == nil || !strings.Contains(err.Error(), "can TRUNCATE") || strings.Contains(err.Error(), "inherits") {
+		t.Fatalf("with login_inherits skipped: %v", err)
+	}
+
+	e = evaluate(broken(), VerifyOptions{Severity: map[Check]Severity{CheckLoginInherits: SeverityWarning, CheckPrivilegeTruncate: SeverityWarning}})
+	if err := errors.Join(e.problems...); err != nil {
+		t.Fatalf("with both faults downgraded the error is %v, want none", err)
+	}
+	var warned []Check
+	for _, f := range e.list {
+		if f.Outcome == OutcomeWarn {
+			warned = append(warned, f.Check)
+			if f.Message == "" {
+				t.Fatalf("warning %+v carries no message", f)
+			}
+		}
+	}
+	if !slices.Contains(warned, CheckLoginInherits) || !slices.Contains(warned, CheckPrivilegeTruncate) {
+		t.Fatalf("warnings %v, want login_inherits and privilege_truncate", warned)
+	}
+}
+
+// TestUnknownTenant: the sentinel parses as the column's type, and a type
+// with no known foreign value is an error, not a guess.
+func TestUnknownTenant(t *testing.T) {
+	for typ, want := range map[string]func(string) bool{
+		"text":    func(s string) bool { return strings.HasPrefix(s, "tenancy-verify-") },
+		"varchar": func(s string) bool { return strings.HasPrefix(s, "tenancy-verify-") },
+		"uuid": func(s string) bool {
+			return len(s) == 36 && s[14] == '4' && strings.Count(s, "-") == 4
+		},
+		"int2": func(s string) bool { return s == "-32768" },
+		"int4": func(s string) bool { return s == "-2147483648" },
+		"int8": func(s string) bool { return s == "-9223372036854775808" },
+	} {
+		got, err := unknownTenant(typ)
+		if err != nil || !want(string(got)) {
+			t.Fatalf("unknownTenant(%s) = %q, %v", typ, got, err)
+		}
+	}
+	if _, err := unknownTenant("jsonb"); err == nil {
+		t.Fatal("unknownTenant(jsonb) built a value")
 	}
 }

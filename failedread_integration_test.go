@@ -35,8 +35,8 @@ func TestVerifyKeepsEveryFindingWhenACountFails(t *testing.T) {
 		`REVOKE SELECT ON ` + secret + ` FROM ` + roles.q(roles.central),
 		`DROP POLICY bare_login_deny ON ` + table,
 	})
-	countFailed := `tenancy: verify: counting rows in table "` + secret + `": ERROR: permission denied for table secret (SQLSTATE 42501)`
-	deny := `tenancy: verify: table "` + table + `" has no restrictive policy for the login role "` + roles.login + `": a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON ` + table + ` AS RESTRICTIVE TO ` + roles.login + ` USING (false))`
+	countFailed := `tenancy: verify: reading rows of table "` + secret + `": ERROR: permission denied for table secret (SQLSTATE 42501)`
+	deny := `tenancy: verify: table "` + table + `" has no restrictive policy that denies the login role "` + roles.login + `" every command: a query that skips the role switch matches the permissive policies through membership and reads every row (CREATE POLICY bare_login_deny ON ` + table + ` AS RESTRICTIVE TO ` + roles.login + ` USING (false) WITH CHECK (false))`
 
 	// The table that cannot be counted is checked first, so the second
 	// line shows that the run went on after the failure.

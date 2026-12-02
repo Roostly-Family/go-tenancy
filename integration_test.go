@@ -928,9 +928,16 @@ func TestVerifyDetectsWrongSettingPolicy(t *testing.T) {
 			`CREATE POLICY central_access ON verify_wrong_setting TO tenant_admin USING (true)`,
 		})
 
+	// The catalog sees it in the expression, and the probe in what the
+	// tenant role reads.
 	err := db.Verify(t.Context(), "verify_wrong_setting")
-	if err == nil || !strings.Contains(err.Error(), "sees 0 of 1 rows") {
-		t.Fatalf("Verify must detect a policy reading the wrong session setting, got %v", err)
+	for _, want := range []string{
+		`policy "tenant_isolation" lets the tenant role read rows its USING does not limit to the tenant`,
+		"the tenant role sees none of an existing tenant's rows",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Verify must detect a policy reading the wrong session setting (%q), got %v", want, err)
+		}
 	}
 }
 

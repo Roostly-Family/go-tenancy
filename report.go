@@ -19,6 +19,8 @@ const (
 	CheckRoleMembership        Check = "role_membership"         // the login is a member of the role
 	CheckRoleSetOption         Check = "role_set_option"         // that membership allows SET ROLE
 	CheckTenantInheritsCentral Check = "tenant_inherits_central" // the tenant role holds the central role's privileges
+	CheckLoginDefaultRole      Check = "login_default_role"      // a connection starts as a role other than the login
+	CheckLoginInherits         Check = "login_inherits"          // the login holds a configured role's privileges without switching
 
 	// What a role holds on a relation: a table, a partition, a view or a
 	// materialized view.
@@ -31,18 +33,21 @@ const (
 	CheckRLSEnabled        Check = "rls_enabled"           // ENABLE ROW LEVEL SECURITY
 	CheckRLSForced         Check = "rls_forced"            // FORCE ROW LEVEL SECURITY
 	CheckPolicy            Check = "policy"                // a policy for the role
-	CheckPolicyPublic      Check = "policy_public"         // no policy applies to PUBLIC
-	CheckRestrictivePolicy Check = "restrictive_policy"    // a restrictive policy applies to the login role
-	CheckTenantIDColumn    Check = "tenant_id_column"      // the reference schema's column, read by the probes
-	CheckProbeExisting     Check = "probe_existing_tenant" // an existing tenant sees exactly its own rows
+	CheckPolicyPublic      Check = "policy_public"         // no permissive policy applies to PUBLIC
+	CheckPolicyUsing       Check = "policy_using"          // each tenant policy's USING reads the setting
+	CheckPolicyWithCheck   Check = "policy_with_check"     // each tenant policy's WITH CHECK reads the setting
+	CheckRestrictivePolicy Check = "restrictive_policy"    // a restrictive policy denies the login role every command
+	CheckTenantIDColumn    Check = "tenant_id_column"      // the tenant column the probes read
+	CheckProbeExisting     Check = "probe_existing_tenant" // an existing tenant sees its own rows and no other tenant's
 	CheckProbeUnknown      Check = "probe_unknown_tenant"  // an unknown tenant sees none
-	CheckRowCount          Check = "row_count"             // reported only as an error, when the count fails
+	CheckRowCount          Check = "row_count"             // reported only as an error, when reading whether the table holds rows fails
 
 	// What VerifyAll is given.
 	CheckSchemaExists Check = "schema_exists" // the schema is in the catalog
 	CheckSharedEntry  Check = "shared_entry"  // names tables in one schema, and at least one
+	CheckSharedWrite  Check = "shared_write"  // the tenant role cannot write a shared table
 	CheckViewInvoker  Check = "view_invoker"  // a view the tenant role reads over tenant tables runs as its reader
-	CheckMatviewGrant Check = "matview_grant" // the tenant role holds no SELECT on it
+	CheckMatviewGrant Check = "matview_grant" // neither the tenant role nor the login holds SELECT on it
 )
 
 // Outcome is how a check came out.
@@ -57,6 +62,25 @@ const (
 	// OutcomeError: the check could not decide, because a read failed.
 	// Its Message carries the read's error. It is never a pass.
 	OutcomeError Outcome = "error"
+	// OutcomeWarn: the check found a fault, and VerifyOptions.Severity
+	// downgraded it to a warning: the report carries it, the error does
+	// not.
+	OutcomeWarn Outcome = "warn"
+)
+
+// Severity is how much a check's fault weighs. VerifyOptions.Severity
+// sets it per check; every check is SeverityError unless it says
+// otherwise.
+type Severity string
+
+const (
+	// SeverityError: a fault is a line of the error.
+	SeverityError Severity = "error"
+	// SeverityWarning: a fault is a finding with OutcomeWarn, and no line
+	// of the error. Use it for a check that cannot see what your schema
+	// does — a policy that reads the setting through a function of its
+	// own — rather than skipping the check.
+	SeverityWarning Severity = "warning"
 )
 
 // Role is which of the three roles a Finding is about: the login, the

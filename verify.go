@@ -3,7 +3,6 @@ package tenancy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -13,6 +12,10 @@ import (
 // defaultSchema is what an empty VerifyOptions.Schemas means: the
 // reference schema.
 const defaultSchema = "public"
+
+// defaultTenantColumn is what an empty VerifyOptions.TenantColumn means:
+// the reference schema's column.
+const defaultTenantColumn = "tenant_id"
 
 // Verify checks that the database actually enforces tenancy, and reports
 // every problem it finds in a single error. Run it at startup or from a
@@ -27,10 +30,18 @@ const defaultSchema = "public"
 // exists, that row-level security is enabled and forced — on a partitioned
 // table, on every partition of it as well, since the flags on the table do
 // not reach them — that the tenant and central roles each have at least one
-// policy, that no policy applies to PUBLIC, and that a restrictive policy
-// applies to the login role: without one, a query that skips the role
-// switch matches the permissive policies through membership and reads every
-// row. It also checks that the login role is neither a superuser nor
+// permissive policy that applies to them, directly or through a role they
+// belong to, that no permissive policy applies to PUBLIC, that every
+// policy the tenant role matches reads the configured setting in its USING
+// and its WITH CHECK — permissive policies are OR'ed, so one that does not
+// hands over every row it lets through — and that a restrictive policy
+// denies the login role every command: without one, a login that inherits
+// the configured roles matches the permissive policies through membership
+// and reads every row. A partition's own policies are held to the same
+// rules, since a partition queried by name answers with them.
+// It also checks that a connection starts as the login itself, not as a
+// role a role default or the connection string names; that the login
+// inherits neither configured role; that the login role is neither a superuser nor
 // BYPASSRLS and can switch into both configured roles — a membership
 // granted without the SET option is reported on PostgreSQL 16 and newer,
 // where the server refuses the switch; that neither configured role is a
@@ -47,13 +58,17 @@ const defaultSchema = "public"
 // never received the fix, are reported as well.
 // Finally, for tables that contain rows it proves the wiring end to end:
 // under the tenant role with an existing tenant's identifier set, the
-// visible row count must equal the central count, and with an unknown
-// tenant identifier it must be zero. Empty tables skip the dynamic probe:
-// there is nothing to prove against. A table whose rows the central role
-// cannot count is reported as such, and the checks go on.
+// tenant must see a row of its own and none of another tenant's, and with
+// an identifier no tenant has — built for the tenant column's type, so a
+// policy that casts the setting accepts it — it must see none. Each probe
+// reads with EXISTS, never a count. Empty tables skip the probes: there is
+// nothing to prove against, and the policy rules above are what judge
+// them. A table the central role cannot read is reported as such, and the
+// checks go on.
 //
-// Verify assumes the reference schema's tenant_id column, and it only
-// reads: it never writes to your tables.
+// The probes read the tenant_id column unless VerifyOptions.TenantColumn
+// names another; Verify only reads, and never writes to your tables. Every
+// check can be skipped or downgraded to a warning with VerifyOptions.
 //
 // Verify examines only the tables it is named; one that no call names is
 // not examined at all, and neither is any view. VerifyAll takes the list
@@ -89,15 +104,16 @@ func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, 
 	if len(tables) == 0 {
 		return nil, errors.New("tenancy: verify: no tables given")
 	}
-
-	run := verifyRun{started: time.Now(), tables: slices.Clone(tables)}
-	return db.verify(ctx, run, func(ctx context.Context, s *snapshot, tx pgx.Tx) error {
-		return s.loadTables(ctx, tx, tables)
-	})
+	return db.VerifyAllWithReport(ctx, VerifyOptions{Tables: tables})
 }
 
-// VerifyOptions configures VerifyAll.
+// VerifyOptions configures a verification.
 type VerifyOptions struct {
+	// Tables, when set, verifies these tables — plain or
+	// schema-qualified — as Verify does, instead of every table in
+	// Schemas; Schemas and Shared are then not read.
+	Tables []string
+
 	// Schemas lists the schemas to verify: every table, view and
 	// materialized view in them is examined. Empty means public, the
 	// reference schema.
@@ -114,6 +130,19 @@ type VerifyOptions struct {
 	// reported, so it can be qualified. An entry that matches no table is
 	// reported too: a list that exempts nothing has drifted.
 	Shared []string
+
+	// TenantColumn is the column that holds the tenant identifier, which
+	// the probes read. Empty means tenant_id, the reference schema's.
+	TenantColumn string
+
+	// Skip lists checks that run without recording anything: no pass,
+	// no fault, no line of the error.
+	Skip []Check
+
+	// Severity downgrades a check's faults to warnings: recorded in the
+	// report with OutcomeWarn, and left out of the error. A check not
+	// listed is SeverityError.
+	Severity map[Check]Severity
 }
 
 // VerifyAll checks that the database enforces tenancy on every table in
@@ -158,8 +187,12 @@ type VerifyOptions struct {
 // tables, the partitions — a partition can be named, so it counts on its
 // own — the views and the materialized views.
 //
-// Like Verify, VerifyAll assumes the reference schema's tenant_id column
-// and only reads. It does not examine foreign tables, or anything outside
+// A shared table is exempt from the tenant checks, not from the roles:
+// the tenant role must not be able to write it, since no policy keeps a
+// write there inside one tenant.
+//
+// Like Verify, VerifyAll reads the tenant column VerifyOptions names and
+// only reads. It does not examine foreign tables, or anything outside
 // Schemas.
 //
 // For the same checks as a report a pipeline can archive, see
@@ -179,12 +212,18 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 // then says what stopped it. Otherwise the findings that are not passes
 // are the lines of the error, in its order.
 func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
+	run := verifyRun{started: time.Now(), opts: opts}
+	if len(opts.Tables) > 0 {
+		run.tables = slices.Clone(opts.Tables)
+		return db.verify(ctx, run, func(ctx context.Context, s *snapshot, tx pgx.Tx) error {
+			return s.loadTables(ctx, tx, opts.Tables)
+		})
+	}
 	schemas := opts.Schemas
 	if len(schemas) == 0 {
 		schemas = []string{defaultSchema}
 	}
-
-	run := verifyRun{started: time.Now(), schemas: slices.Clone(schemas), shared: slices.Clone(opts.Shared)}
+	run.schemas, run.shared = slices.Clone(schemas), slices.Clone(opts.Shared)
 	return db.verify(ctx, run, func(ctx context.Context, s *snapshot, tx pgx.Tx) error {
 		return s.loadSchemas(ctx, tx, schemas, opts.Shared)
 	})
@@ -198,7 +237,10 @@ func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Rep
 // central role, and the probes on the tables that hold rows follow. Then
 // the rules judge everything that was read.
 func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Context, *snapshot, pgx.Tx) error) (*Report, error) {
-	s := &snapshot{cfg: db.cfg}
+	s := &snapshot{cfg: db.cfg, column: run.opts.TenantColumn}
+	if s.column == "" {
+		s.column = defaultTenantColumn
+	}
 	if err := db.unscoped(ctx, func(tx pgx.Tx) error {
 		return s.loadRoles(ctx, tx)
 	}); err != nil {
@@ -213,12 +255,12 @@ func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Conte
 		}); err != nil {
 			return nil, err
 		}
-		db.probe(ctx, s.catalog, TenantID(fmt.Sprintf("tenancy-verify-%d", time.Now().UnixNano())))
+		db.probe(ctx, s)
 	}
 	// Otherwise nothing more can be read: every catalog check runs as
 	// the central role. The findings that say why are the report.
 
-	e := evaluate(s)
+	e := evaluate(s, run.opts)
 	return run.report(s, e.list), errors.Join(e.problems...)
 }
 
@@ -226,6 +268,7 @@ func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Conte
 // tables, or the schemas and shared entries, it was given.
 type verifyRun struct {
 	started         time.Time
+	opts            VerifyOptions
 	tables          []string
 	schemas, shared []string
 }

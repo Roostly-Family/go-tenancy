@@ -176,7 +176,7 @@ func TestRollbackKeepsTheFindingsWhenACountFails(t *testing.T) {
 	}
 	want := []string{
 		`row level security is not enabled on table "public.notes"`,
-		`counting rows in table "public.secret": ERROR: permission denied for table secret (SQLSTATE 42501)`,
+		`reading rows of table "public.secret": ERROR: permission denied for table secret (SQLSTATE 42501)`,
 	}
 	for _, inside := range []struct {
 		name  string

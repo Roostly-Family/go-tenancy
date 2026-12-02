@@ -111,6 +111,7 @@ func TestVerifyAllSharedTablesPass(t *testing.T) {
 
 	// Listed as shared, they pass.
 	opts.Shared = []string{"tenants", "members"}
+	execSchema(t, nil, append(tenancy.SharedTableSQL(tenancy.Config{}, "verify_shared.tenants"), tenancy.SharedTableSQL(tenancy.Config{}, "verify_shared.members")...))
 	if err := db.VerifyAll(ctx, opts); err != nil {
 		t.Fatalf("VerifyAll with tenants and members listed as shared: %v", err)
 	}
@@ -293,6 +294,7 @@ func TestVerifyAllLeavesViewsOverSharedTablesAlone(t *testing.T) {
 	execSchema(t, nil, []string{
 		`CREATE TABLE verify_views_shared.countries (code text PRIMARY KEY, name text NOT NULL)`,
 		`INSERT INTO verify_views_shared.countries VALUES ('nl', 'The Netherlands')`,
+		`REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON verify_views_shared.countries FROM tenant_app`,
 		`CREATE VIEW verify_views_shared.country_labels AS SELECT code || ': ' || name AS label FROM verify_views_shared.countries`,
 		`CREATE VIEW verify_views_shared.answer AS SELECT 42 AS answer`,
 	})
@@ -448,6 +450,7 @@ func TestVerifyAllReportsEveryMaterializedViewTheTenantRoleReads(t *testing.T) {
 	execSchema(t, nil, []string{
 		`CREATE TABLE verify_matviews_shared.countries (code text PRIMARY KEY, name text NOT NULL)`,
 		`INSERT INTO verify_matviews_shared.countries VALUES ('nl', 'The Netherlands')`,
+		`REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON verify_matviews_shared.countries FROM tenant_app`,
 		`CREATE MATERIALIZED VIEW verify_matviews_shared.country_count AS SELECT count(*) AS countries FROM verify_matviews_shared.countries`,
 	})
 
@@ -697,7 +700,7 @@ func TestVerifyAllReportsANonLeakingViewToo(t *testing.T) {
 		t.Fatalf("tenant a sees %d rows through the view its owner is held on (err %v), want 0", got, err)
 	}
 	err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
-	if err == nil || !strings.Contains(err.Error(), `(ALTER VIEW verify_views_owner.owned SET (security_invoker = true))`) {
+	if err == nil || !strings.Contains(err.Error(), viewFix(t, "verify_views_owner.owned")) {
 		t.Fatalf("VerifyAll must hold the view to security_invoker whatever its owner, got %v", err)
 	}
 }
@@ -752,7 +755,7 @@ func TestVerifyAllFollowsViewsThroughViews(t *testing.T) {
 
 	err := db.VerifyAll(t.Context(), tenancy.VerifyOptions{Schemas: []string{schema}})
 	for _, view := range []string{"wrapped", "through_elsewhere", "rest"} {
-		if err == nil || !strings.Contains(err.Error(), `(ALTER VIEW verify_views_nested.`+view+` SET (security_invoker = true))`) {
+		if err == nil || !strings.Contains(err.Error(), viewFix(t, "verify_views_nested."+view)) {
 			t.Fatalf("VerifyAll must report %s, got %v", view, err)
 		}
 	}
@@ -782,4 +785,15 @@ func TestVerifyAllExaminesNamesThatNeedQuoting(t *testing.T) {
 	if strings.Contains(err.Error(), "Odd.Table") {
 		t.Fatalf("VerifyAll reported the protected table: %v", err)
 	}
+}
+
+// viewFix is the remediation Verify gives for a view that leaks: from
+// PostgreSQL 15 security_invoker, before it the REVOKE, the option not
+// existing there yet.
+func viewFix(t *testing.T, view string) string {
+	t.Helper()
+	if serverVersion(t) < 150000 {
+		return `(REVOKE SELECT ON ` + view + ` FROM tenant_app)`
+	}
+	return `(ALTER VIEW ` + view + ` SET (security_invoker = true))`
 }

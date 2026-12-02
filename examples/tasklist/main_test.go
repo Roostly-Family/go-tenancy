@@ -23,7 +23,7 @@ import (
 
 func newTestServer(t *testing.T) (*httptest.Server, *tenancytest.DB) {
 	t.Helper()
-	h := tenancytest.New(t)
+	h := newHarness(t)
 	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -297,7 +297,7 @@ func TestStatsAndReminders(t *testing.T) {
 // table no call names, where Verify(ctx, "tasks") passes, and refuses
 // once the deny for the bare login is dropped.
 func TestStartupCheckPassesOnTheExample(t *testing.T) {
-	h := tenancytest.New(t)
+	h := newHarness(t)
 	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -468,7 +468,7 @@ func listFindings(findings []tenancy.Finding) string {
 // shapes give it to run are in its report: the view's, each partition's,
 // and the probes on the new tables. A shape broken is named.
 func TestStartupCheckOnTheNewShapes(t *testing.T) {
-	h := tenancytest.New(t)
+	h := newHarness(t)
 	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -548,7 +548,7 @@ func TestStartupCheckOnTheNewShapes(t *testing.T) {
 // the partitioned table and the composite key each keep a tenant to its
 // own rows.
 func TestNewShapesKeepTenantsApart(t *testing.T) {
-	h := tenancytest.New(t)
+	h := newHarness(t)
 	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -611,7 +611,7 @@ func TestNewShapesKeepTenantsApart(t *testing.T) {
 }
 
 func TestStoreRollbackBubble(t *testing.T) {
-	h := tenancytest.New(t)
+	h := newHarness(t)
 	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -717,4 +717,21 @@ func TestUserWithNoTenants(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("dave on tenant routes without a tenant: status %d, want 404", resp.StatusCode)
 	}
+}
+
+// newHarness is tenancytest.New for this example, whose schema creates a
+// security_invoker view: an option PostgreSQL 15 introduced. On an older
+// server the test is skipped with that reason, rather than failing in the
+// migration.
+func newHarness(t *testing.T) *tenancytest.DB {
+	t.Helper()
+	h := tenancytest.New(t)
+	var version int
+	if err := h.Super.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatalf("read the server version: %v", err)
+	}
+	if version < 150000 {
+		t.Skipf("the example's schema needs PostgreSQL 15 or newer (security_invoker); the server is %d", version)
+	}
+	return h
 }
