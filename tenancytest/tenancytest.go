@@ -78,7 +78,7 @@ type DB struct {
 //
 // Without TEST_DATABASE_URL the harness starts a throwaway container via
 // testcontainers-go and needs Docker; TENANCYTEST_IMAGE picks its image
-// (default postgres:17-alpine). With TEST_DATABASE_URL, the DSN must reach
+// (default postgres:19-alpine). With TEST_DATABASE_URL, the DSN must reach
 // a server the harness may create roles and databases on. Under go test
 // -short, New skips the test instead: a harness test is an integration
 // test.
@@ -476,7 +476,7 @@ func resolveServer(ctx context.Context, dsn string) (server string, terminate fu
 
 // defaultImage is the server a throwaway container runs when
 // TENANCYTEST_IMAGE does not name another.
-const defaultImage = "postgres:17-alpine"
+const defaultImage = "postgres:19-alpine"
 
 // startContainer boots the throwaway server: a PostgreSQL that lives only
 // for the process that started it.

@@ -13,16 +13,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Lint and the unit tests: no database, so the fastest signal.
+  # Lint and the unit tests: no database, so the fastest signal. Twice:
+  # on the oldest Go go.mod admits, which is what a consumer may be on,
+  # and on the newest release.
   unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [floor, stable]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
+        if: matrix.go == 'floor'
         with:
           go-version-file: go.mod
+      - uses: actions/setup-go@v6
+        if: matrix.go == 'stable'
+        with:
+          go-version: stable
       - run: go mod download
+      # go.mod and go.sum say exactly what the code needs.
+      - run: go mod tidy -diff
       - run: make lint
       - run: make test-unit
 
@@ -33,9 +46,10 @@ jobs:
       fail-fast: false
       # Verify reads the catalog differently by server release (the SET
       # option from 16, security_invoker from 15), so every supported
-      # release runs the suite against a real server.
+      # release runs the suite against a real server. The branches for
+      # older releases are held by the unit tests, over snapshots.
       matrix:
-        postgres: ["13", "14", "15", "16", "17"]
+        postgres: ["15", "16", "17", "18", "19"]
     env:
       TENANCYTEST_IMAGE: postgres:${{ matrix.postgres }}-alpine
     steps:
@@ -50,11 +64,11 @@ jobs:
       # Keep the benchmarks compiling and running; full timing runs stay
       # local (make bench-stat) where the hardware is known.
       - run: make bench BENCHTIME=10x
-        if: matrix.postgres == '17'
+        if: matrix.postgres == '19'
       # A short fuzz session keeps the tenant-ID property under continuous
       # search; its seed corpus already runs in `make test`.
       - run: make fuzz FUZZTIME=15s FUZZMINIMIZETIME=3s
-        if: matrix.postgres == '17'
+        if: matrix.postgres == '19'
 
   # The compatibility gate: an incompatible change to what a consumer can
   # import, measured from the latest tag, fails here. Its own job, so it is

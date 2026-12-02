@@ -13,7 +13,7 @@ API; each break is listed under its release, with what to change.
 - **`New` panics on an invalid `Config`**: a setting without a dot (such
   as `role`), or a tenant role that is the central role. Call
   `Config.Validate` first to fail with an error instead.
-- **`Tx` no longer exposes its `pgx.Tx` as the field `Tx`**, and
+- **`Tx` no longer exposes its `pgx.Tx` as the field `Tx`** (`Tx.Tx`), and
   `tenancy.Tx{Tx: ...}` no longer compiles: only the package makes a Tx.
   The methods are still promoted, so a Tx still satisfies `pgx.Tx` and
   sqlc's `DBTX`.
@@ -60,6 +60,15 @@ API; each break is listed under its release, with what to change.
 - `VerifyOptions`: `Tables`, `TenantColumn`, `Skip`, `Severity`, `Rules`
   (checks of your own, over a `Catalog`) and `OnFinding`.
 - `tenancytest.NewWithConfig` and `tenancytest.Open`, both taking options.
+
+### Changed
+
+- The module needs Go 1.26.0 or newer, down from 1.27.3: the oldest its
+  dependencies allow. CI runs the unit tests on that release and on the
+  newest.
+- `tenancytest` starts `postgres:19-alpine` by default, and CI runs the
+  suite on PostgreSQL 15 to 19, the supported releases. Verify still judges
+  older servers, down to the CVE-2024-10976 floor.
 
 ### Fixed
 

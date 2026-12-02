@@ -9,7 +9,7 @@
 // port works; 55433 is used here:
 //
 //	docker run --rm -d --name tasklist-pg -p 55433:5432 \
-//	    -e POSTGRES_PASSWORD=postgres postgres:17-alpine
+//	    -e POSTGRES_PASSWORD=postgres postgres:19-alpine
 //	ADMIN_DATABASE_URL=postgres://postgres:postgres@localhost:55433/postgres \
 //	DATABASE_URL=postgres://app_user:app_user@localhost:55433/postgres \
 //	    go run ./examples/tasklist

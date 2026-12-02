@@ -7,7 +7,7 @@
 // used here:
 //
 //	docker run --rm -d --name schema-pg -p 55434:5432 \
-//	    -e POSTGRES_PASSWORD=postgres postgres:17-alpine
+//	    -e POSTGRES_PASSWORD=postgres postgres:19-alpine
 //	ADMIN_DATABASE_URL=postgres://postgres:postgres@localhost:55434/postgres \
 //	    go run ./examples/schema
 //
