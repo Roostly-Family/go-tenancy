@@ -109,6 +109,10 @@ func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, 
 	return db.VerifyAllWithReport(ctx, VerifyOptions{Tables: tables})
 }
 
+// errVerifyCentralPool is what Verify returns for a DB with a central
+// pool, whose roles it cannot judge yet.
+var errVerifyCentralPool = errors.New("tenancy: verify: a DB with WithCentralPool cannot be verified yet")
+
 // VerifyOptions configures a verification.
 type VerifyOptions struct {
 	// Tables, when set, verifies these tables — plain or
@@ -225,6 +229,9 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 // what stopped the rest. Otherwise the findings that are not passes or
 // warnings are the lines of the error, in its order.
 func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
+	if db.opts.centralPoolSet {
+		return nil, errVerifyCentralPool
+	}
 	run := verifyRun{started: time.Now(), opts: opts}
 	if len(opts.Tables) > 0 {
 		run.tables = slices.Clone(opts.Tables)

@@ -270,6 +270,9 @@ func (d *DB) CentralString(tb testing.TB, sql string, args ...any) string {
 // All transactions share one connection, so tests that need concurrent
 // transactions (leak detectors, pool behavior) must use the harness's
 // real pool instead. Transaction options are ignored in rollback mode.
+// A DB built with tenancy.WithCentralPool runs its central transactions
+// on that pool, outside the outer transaction: they neither see what the
+// savepoints wrote nor are rolled back.
 func (d *DB) Rollback(tb testing.TB) *tenancy.DB {
 	tb.Helper()
 

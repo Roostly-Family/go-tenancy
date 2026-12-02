@@ -3,6 +3,18 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.3.0 (unreleased)
+
+### Added
+
+- **`WithCentralPool(p)`** runs `Central` on a pool of its own, as that
+  pool's login, with no role switch. It suits an app whose central work
+  already runs as a separate login (a schema owner, a role with
+  BYPASSRLS) that the tenant login must never be able to switch into.
+  Leave `Config.CentralRole` empty with it: `New` panics when it is set,
+  and when the pool is nil or is the tenant pool. Hooks and `WithSettings`
+  apply as usual; the hooks' `Scope.Role` is empty.
+
 ## v0.2.0
 
 ### Breaking changes
