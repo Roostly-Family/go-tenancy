@@ -1,7 +1,7 @@
 package tenancy
 
 // Golden texts: what Verify and VerifyAll return for the fixtures in
-// report_test.go. The tests hold the package to them, line for line and
+// verify_test.go. The tests hold the package to them, line for line and
 // in order: a caller reads this text, and a pipeline archives each line
 // as a Finding's Message. Change one on purpose, and say where in the
 // commit that does.
@@ -11,7 +11,9 @@ package tenancy
 // then lost one line, and noCentralGrantText and noCentralSetText were
 // added, in the commit that reads the roles before any role switch:
 // before it, a login that could not switch into the central role got the
-// scope error and nothing else.
+// scope error and nothing else. The fixtures became snapshots, judged by
+// the rules without a database, when verification was split into reading
+// and judging; the texts did not change.
 
 const verifyErrorText = `tenancy: verify: the server is PostgreSQL 16.0, older than 16.5, the release that fixed CVE-2024-10976: on it a query planned under one role and reused under another can keep the first role's policies; this package switches roles in every transaction on connections that cache plans, so a tenant transaction can run under the central policies and read every row (upgrade to 16.5 or newer)
 tenancy: verify: role "tenant_app" is not granted to "app_user"; SET ROLE will fail at runtime
