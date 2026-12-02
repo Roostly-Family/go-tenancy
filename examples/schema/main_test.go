@@ -362,6 +362,37 @@ func protect(table string) []string {
 	return tenancy.ProtectTableSQL(tenancy.Config{}, tenancytest.Login, table)
 }
 
+// TestMigrationRunsAgain: every statement can be run again, so the
+// migration runs at every start, and the schema still passes.
+func TestMigrationRunsAgain(t *testing.T) {
+	h := newSchema(t)
+	if err := migrate(t.Context(), h.Super, tenancytest.Login); err != nil {
+		t.Fatalf("migrate again: %v", err)
+	}
+	if err := h.DB.VerifyAll(t.Context(), tenancy.VerifyOptions{}); err != nil {
+		t.Fatalf("VerifyAll after the second run: %v", err)
+	}
+}
+
+// TestTheBareLoginReadsNothing: the login is NOINHERIT, so outside the
+// package it holds none of the configured roles' grants: not a tenant
+// table, where the deny would also stop it, and not the materialized view,
+// which no policy guards and the central role may read.
+func TestTheBareLoginReadsNothing(t *testing.T) {
+	h := newSchema(t)
+	customer(t, h, "acme", "a@acme.test")
+	exec(t, h, `REFRESH MATERIALIZED VIEW invoice_totals`)
+	if central(t, h, `SELECT count(*)::text FROM invoice_totals`) == "" {
+		t.Fatal("the central role cannot read the materialized view")
+	}
+	for _, table := range []string{"customers", "invoice_totals", "events_2026"} {
+		_, err := h.Pool.Exec(t.Context(), `SELECT 1 FROM `+table)
+		if pgErr := (*pgconn.PgError)(nil); !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("the bare login reading %s: %v, want the refusal, 42501", table, err)
+		}
+	}
+}
+
 // newHarness is tenancytest.New for this example, whose schema creates a
 // security_invoker view: an option PostgreSQL 15 introduced. On an older
 // server the test is skipped with that reason, rather than failing in the

@@ -22,10 +22,18 @@
 //	curl -b jar -c jar -X POST 'localhost:8080/tenants/select?tenant=acme'
 //	curl -b jar -X POST localhost:8080/tasks -d '{"title":"write the docs"}'
 //	curl -b jar localhost:8080/tasks
-//	curl -b jar localhost:8080/admin/stats
 //
 // Carol belongs to globex only: selecting acme answers 404, and Acme's
-// task ids are indistinguishable from nonexistent ones.
+// task ids are indistinguishable from nonexistent ones. The central
+// routes are for operators — OPERATORS, a comma-separated list, "ops" by
+// default — and answer anyone else with 404:
+//
+//	curl -i -c ops -L 'localhost:8080/sso/login?hint=ops'
+//	curl -b ops localhost:8080/admin/stats
+//
+// BASE_URL says where the service is reached (http://localhost:8080 by
+// default); the SSO handshake is built from it, and an https base URL
+// makes every cookie Secure.
 package main
 
 import (
@@ -33,6 +41,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -76,9 +86,27 @@ func main() {
 		log.Fatalf("tenancy is not enforced: %v", err)
 	}
 
-	srv := newServer(db)
+	base := os.Getenv("BASE_URL")
+	if base == "" {
+		base = "http://localhost:8080"
+	}
+	operators := []string{"ops"}
+	if list := os.Getenv("OPERATORS"); list != "" {
+		operators = strings.Split(list, ",")
+	}
+	srv := newServer(db, &TaskStore{db: db}, newSSO(base), serverConfig{BaseURL: base, Operators: operators})
+
+	// Timeouts, so a slow or idle client cannot hold a connection open.
+	httpServer := &http.Server{
+		Addr:              ":8080",
+		Handler:           srv.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 	log.Println("tasklist listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", srv.routes()))
+	log.Fatal(httpServer.ListenAndServe())
 }
 
 // startupCheck is what the service verifies at startup: the loud startup

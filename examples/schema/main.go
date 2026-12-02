@@ -21,6 +21,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Roostly-Family/go-tenancy"
@@ -83,8 +84,14 @@ var baseStatements = []string{
 	`CREATE OR REPLACE VIEW open_invoices WITH (security_invoker = true) AS
 		SELECT id, tenant_id, customer_id, number FROM invoices WHERE NOT paid`,
 
-	// A partitioned table takes the policies. Every partition needs
-	// ENABLE and FORCE of its own, since the table's do not reach it.
+	// A partitioned table takes the policies, and a query through it is
+	// filtered by them, whichever partition the rows are in. A partition
+	// is a table of its own as well: the default privileges above grant
+	// the tenant role every partition by name, and queried by name a
+	// partition answers with its own flags and its own policies alone.
+	// Neither reaches it from the table, so every partition is given
+	// ENABLE and FORCE: with no policy of its own, it then answers with
+	// nothing, rather than with every tenant's rows it holds.
 	`CREATE TABLE IF NOT EXISTS events (
 		id bigint GENERATED ALWAYS AS IDENTITY,
 		tenant_id text NOT NULL,
@@ -124,14 +131,26 @@ func schema(login string) []string {
 	return statements
 }
 
-// migrate applies the schema through a pool that owns it.
+// migrateLockKey identifies the advisory lock that serializes migration
+// runs. "GOTEN" in hex.
+const migrateLockKey int64 = 0x474F54454E
+
+// migrate applies the schema through a pool that owns it, in one
+// transaction: a run that fails leaves nothing half-applied — no table
+// created and left without its policies — and the advisory lock keeps two
+// runners from creating the roles at once.
 func migrate(ctx context.Context, super *pgxpool.Pool, login string) error {
-	for _, stmt := range schema(login) {
-		if _, err := super.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("migrate %.60q...: %w", stmt, err)
+	return pgx.BeginFunc(ctx, super, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrateLockKey); err != nil {
+			return fmt.Errorf("migrate lock: %w", err)
 		}
-	}
-	return nil
+		for _, stmt := range schema(login) {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				return fmt.Errorf("migrate %.60q...: %w", stmt, err)
+			}
+		}
+		return nil
+	})
 }
 
 func main() {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,23 +29,40 @@ import (
 //
 // The two halves deliberately use different keys, the way the IdP's token
 // key and the application's session key are different in reality.
+//
+// Every URL of the handshake is built from the configured issuer and base
+// URL, never from the request's Host header: a client chooses that header,
+// and a redirect_uri or token endpoint built from it sends the code, or
+// the client secret, wherever the client says.
 type sso struct {
 	idpKey       []byte // signs id tokens
 	appKey       []byte // signs session cookies
+	issuer       string // the IdP's base URL; its tokens carry it as iss
 	clientID     string
 	clientSecret string
 
 	mu    sync.Mutex
-	codes map[string]string // authorization code -> username
+	codes map[string]grant // authorization code -> what it grants
 }
 
-func newSSO() *sso {
+// grant is what an authorization code stands for: who signed in, and the
+// nonce the application asked the token to carry.
+type grant struct {
+	user, nonce string
+}
+
+// sessionTTL is how long a session lasts, in the cookie and in its signed
+// value alike.
+const sessionTTL = 12 * time.Hour
+
+func newSSO(issuer string) *sso {
 	return &sso{
 		idpKey:       randomKey(),
 		appKey:       randomKey(),
+		issuer:       issuer,
 		clientID:     "tasklist",
 		clientSecret: "tasklist-secret",
-		codes:        map[string]string{},
+		codes:        map[string]grant{},
 	}
 }
 
@@ -58,8 +76,9 @@ func (s *sso) idpAuthorize(w http.ResponseWriter, r *http.Request) {
 	user := r.URL.Query().Get("login_hint")
 	redirectURI := r.URL.Query().Get("redirect_uri")
 	state := r.URL.Query().Get("state")
-	if user == "" || redirectURI == "" || state == "" {
-		http.Error(w, "missing login_hint, redirect_uri or state", http.StatusBadRequest)
+	nonce := r.URL.Query().Get("nonce")
+	if user == "" || redirectURI == "" || state == "" || nonce == "" {
+		http.Error(w, "missing login_hint, redirect_uri, state or nonce", http.StatusBadRequest)
 		return
 	}
 
@@ -70,7 +89,7 @@ func (s *sso) idpAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	code := randomHex()
 	s.mu.Lock()
-	s.codes[code] = user
+	s.codes[code] = grant{user: user, nonce: nonce}
 	s.mu.Unlock()
 
 	q := back.Query()
@@ -94,7 +113,7 @@ func (s *sso) idpToken(w http.ResponseWriter, r *http.Request) {
 
 	code := r.PostFormValue("code")
 	s.mu.Lock()
-	user, ok := s.codes[code]
+	g, ok := s.codes[code]
 	delete(s.codes, code) // codes are single use
 	s.mu.Unlock()
 	if !ok {
@@ -103,9 +122,12 @@ func (s *sso) idpToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"sub": user,
-		"iat": time.Now().Unix(),
-		"exp": time.Now().Add(time.Hour).Unix(),
+		"iss":   s.issuer,
+		"aud":   s.clientID,
+		"sub":   g.user,
+		"nonce": g.nonce,
+		"iat":   time.Now().Unix(),
+		"exp":   time.Now().Add(time.Hour).Unix(),
 	})
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)
@@ -120,9 +142,12 @@ func (s *sso) idpToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"token_type": "Bearer", "id_token": idToken})
 }
 
-// verifyIDToken checks the id token's signature and expiry and returns the
-// subject: the identity the IdP vouches for.
-func (s *sso) verifyIDToken(token string) (string, error) {
+// verifyIDToken checks the id token's signature, its issuer, that it was
+// issued to this client, that it carries the nonce this sign-in asked for
+// — so a token minted for another sign-in cannot be replayed into this
+// one — and its expiry, and returns the subject: the identity the IdP
+// vouches for.
+func (s *sso) verifyIDToken(token, nonce string) (string, error) {
 	payloadB64, sigB64, ok := strings.Cut(token, ".")
 	if !ok {
 		return "", fmt.Errorf("malformed id token")
@@ -142,14 +167,26 @@ func (s *sso) verifyIDToken(token string) (string, error) {
 	}
 
 	var claims struct {
-		Sub string `json:"sub"`
-		Exp int64  `json:"exp"`
+		Iss   string `json:"iss"`
+		Aud   string `json:"aud"`
+		Sub   string `json:"sub"`
+		Nonce string `json:"nonce"`
+		Exp   int64  `json:"exp"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return "", fmt.Errorf("id token claims: %w", err)
 	}
-	if time.Now().Unix() >= claims.Exp {
+	switch {
+	case claims.Iss != s.issuer:
+		return "", fmt.Errorf("id token issued by %q, want %q", claims.Iss, s.issuer)
+	case claims.Aud != s.clientID:
+		return "", fmt.Errorf("id token issued to %q, want %q", claims.Aud, s.clientID)
+	case nonce == "" || !hmac.Equal([]byte(claims.Nonce), []byte(nonce)):
+		return "", fmt.Errorf("id token nonce mismatch")
+	case time.Now().Unix() >= claims.Exp:
 		return "", fmt.Errorf("id token expired")
+	case claims.Sub == "":
+		return "", fmt.Errorf("id token has no subject")
 	}
 	return claims.Sub, nil
 }
@@ -157,36 +194,52 @@ func (s *sso) verifyIDToken(token string) (string, error) {
 // ---- application side of the handshake ----
 
 // sessionCookie is the signed session minted after a successful callback.
-// The signature is over the username with the application's key: a client
-// cannot forge or edit a session by editing the cookie. In production the
-// value would typically be an opaque session id into a store instead.
-func (s *sso) sessionCookie(user string) *http.Cookie {
-	mac := hmac.New(sha256.New, s.appKey)
-	mac.Write([]byte(user))
-	value := user + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return &http.Cookie{Name: "user", Value: value, Path: "/", HttpOnly: true}
+// The signature is over the username and the session's expiry with the
+// application's key: a client cannot forge, edit or extend a session by
+// editing the cookie. In production the value would typically be an opaque
+// session id into a store instead.
+func (s *sso) sessionCookie(user string, secure bool) *http.Cookie {
+	payload := user + "|" + strconv.FormatInt(time.Now().Add(sessionTTL).Unix(), 10)
+	value := payload + "." + base64.RawURLEncoding.EncodeToString(s.sign(payload))
+	return &http.Cookie{
+		Name: sessionCookieName, Value: value, Path: "/",
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds()),
+	}
 }
 
-// sessionUser verifies the session cookie's signature.
+// sessionUser verifies the session cookie's signature and expiry. The
+// value is split at its last dot and its last bar: a username may hold
+// either, the signature and the expiry never do.
 func (s *sso) sessionUser(r *http.Request) (string, bool) {
-	c, err := r.Cookie("user")
+	c, err := r.Cookie(sessionCookieName)
 	if err != nil {
 		return "", false
 	}
-	user, sigB64, ok := strings.Cut(c.Value, ".")
-	if !ok || user == "" {
+	dot := strings.LastIndexByte(c.Value, '.')
+	if dot < 0 {
 		return "", false
 	}
+	payload, sigB64 := c.Value[:dot], c.Value[dot+1:]
 	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
-	if err != nil {
+	if err != nil || !hmac.Equal(sig, s.sign(payload)) {
 		return "", false
 	}
+	bar := strings.LastIndexByte(payload, '|')
+	if bar <= 0 {
+		return "", false
+	}
+	exp, err := strconv.ParseInt(payload[bar+1:], 10, 64)
+	if err != nil || time.Now().Unix() >= exp {
+		return "", false
+	}
+	return payload[:bar], true
+}
+
+// sign is the application's signature over a session's value.
+func (s *sso) sign(payload string) []byte {
 	mac := hmac.New(sha256.New, s.appKey)
-	mac.Write([]byte(user))
-	if !hmac.Equal(sig, mac.Sum(nil)) {
-		return "", false
-	}
-	return user, true
+	mac.Write([]byte(payload))
+	return mac.Sum(nil)
 }
 
 func randomHex() string {
