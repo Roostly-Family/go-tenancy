@@ -442,7 +442,7 @@ What each benchmark measures:
 | `TxEmpty` | the floor of tenant work: BEGIN and the scope in one batch, then commit — two round trips |
 | `TxEmptyCombinedScope` | the same batched begin hand-rolled against the pool — the gap to `TxEmpty` is the library's own overhead |
 | `TxQuery` vs `RawTxQuery` | the total price of tenancy for a small read: the scope statement — which shares `BEGIN`'s round trip — plus any plan-cache effects of the per-transaction role switch |
-| `PoolDirectQuery` | the no-transaction baseline |
+| `PoolDirectQuery` | the no-transaction baseline. It and `RawTxQuery` run as the schema's owner, with no policy in the way: the NOINHERIT login reaches no table outside the package |
 | `TxInsert` / `CentralQuery` | representative write and central read |
 | `ParallelTenants` | concurrent tenants on the shared pool; what isolation costs under contention |
 | `TxQueries/{1,10,50}` | how the fixed scope overhead amortizes across queries in one transaction |

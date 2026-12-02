@@ -39,6 +39,31 @@ func benchDB(b *testing.B) (*tenancy.DB, *pgxpool.Pool) {
 	return db, pool
 }
 
+// benchRawPool is a pool for the baselines that run without the package:
+// the owner of the schema, sized like benchDB's. The login is NOINHERIT and
+// reaches no table outside a transaction the package scoped, so a baseline
+// on its pool measures a refusal; on this one it measures the query, with
+// no policy in the way.
+func benchRawPool(b *testing.B) *pgxpool.Pool {
+	b.Helper()
+	requireDB(b)
+	cfg, err := pgxpool.ParseConfig(superDSN)
+	if err != nil {
+		b.Fatalf("parse super DSN: %v", err)
+	}
+	cfg.MinConns = 4
+	cfg.MaxConns = 8
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		b.Fatalf("connect pool: %v", err)
+	}
+	b.Cleanup(pool.Close)
+	if _, err := pool.Exec(context.Background(), `SELECT 1`); err != nil {
+		b.Fatalf("warm the pool: %v", err)
+	}
+	return pool
+}
+
 // BenchmarkTxEmpty is the floor of tenant work: begin, switch role, set
 // the tenant, commit — no user statement.
 func BenchmarkTxEmpty(b *testing.B) {
@@ -125,7 +150,7 @@ func BenchmarkTxQuery(b *testing.B) {
 // which shares BEGIN's round trip — plus any plan-cache effects of
 // switching roles every transaction).
 func BenchmarkRawTxQuery(b *testing.B) {
-	_, pool := benchDB(b)
+	pool := benchRawPool(b)
 	ctx := context.Background()
 	for b.Loop() {
 		tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
@@ -178,7 +203,7 @@ func BenchmarkCentralQuery(b *testing.B) {
 // pool with no transaction and no scope. The gap between this and
 // BenchmarkTxQuery is the price of a tenanted unit of work.
 func BenchmarkPoolDirectQuery(b *testing.B) {
-	_, pool := benchDB(b)
+	pool := benchRawPool(b)
 	ctx := context.Background()
 	for b.Loop() {
 		var n int64
