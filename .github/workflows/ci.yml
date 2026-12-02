@@ -96,8 +96,11 @@ jobs:
           # The gate reads the tag: its name from the history, its tree
           # from the objects.
           fetch-depth: 0
+      # The newest Go, not go.mod's floor: the gate builds the tagged tree
+      # too, and a tag may ask for a newer Go than the floor (v0.1.0 asks
+      # for 1.27.3).
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: stable
       - run: go mod download
       - run: make apidiff
