@@ -204,8 +204,10 @@ func TestMissingTenantIsLoud(t *testing.T) {
 // reach the database never do.
 type bombPool struct{}
 
+var errBomb = errors.New("bombPool: the database was reached")
+
 func (bombPool) SendBatch(_ context.Context, b *pgx.Batch) pgx.BatchResults {
-	return pgx.FailedBatchResults(b, errors.New("bombPool: the database was reached"))
+	return pgx.FailedBatchResults(b, errBomb)
 }
 
 func TestBareLoginRoleSeesNothing(t *testing.T) {

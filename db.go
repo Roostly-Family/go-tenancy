@@ -22,13 +22,15 @@ const (
 // ability to send a batch. *pgxpool.Pool and *pgx.Conn satisfy it, and a
 // simple fake satisfies it in unit tests.
 //
-// The package sends two shapes of batch, and each begins a transaction
-// with pgx.Batch.BeginTx: one goes on to queue the scope statement, so
-// that BEGIN and the scope share a round trip; the other queues nothing
-// after the BEGIN, for the reads Verify makes before it switches into any
-// role. A Pool must answer with the results in queue order and, from
+// The package sends three shapes of batch. Two begin a transaction with
+// pgx.Batch.BeginTx: one goes on to queue the scope statement, so that
+// BEGIN and the scope share a round trip; the other queues nothing after
+// the BEGIN, for the reads Verify makes before it switches into any role.
+// A Pool must answer those with the results in queue order and, from
 // BatchResults.Tx, the transaction the batch began — for a batch of one
-// query as for a batch of two. This needs pgx v5.12.0 or newer.
+// query as for a batch of two. This needs pgx v5.12.0 or newer. The
+// third, from Batch and CentralBatch, begins none: the scope statement
+// (when there is one) and the caller's queries, run as one pipeline.
 type Pool interface {
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
@@ -304,12 +306,31 @@ func (db *DB) beginPlain(ctx context.Context) (pgx.Tx, error) {
 // batch carries the WithSettings settings alone, or nothing after the
 // BEGIN when there are none.
 func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, scope Scope, settings []Setting) (pgx.Tx, error) {
-	pool := db.pool
-	if scope.Central && db.opts.centralPool != nil {
-		pool = db.opts.centralPool
-	}
 	batch := &pgx.Batch{}
 	batch.BeginTx(opts)
+	sql, args := db.scopeStatement(scope, settings)
+	if sql != "" {
+		batch.Queue(sql, args...)
+	}
+	return db.beginBatch(ctx, db.poolFor(scope), batch, scope.Role, sql != "")
+}
+
+// poolFor is the pool a scope's transaction runs on: the central pool for
+// a central scope when WithCentralPool set one, else the pool New was
+// given.
+func (db *DB) poolFor(scope Scope) Pool {
+	if scope.Central && db.opts.centralPool != nil {
+		return db.opts.centralPool
+	}
+	return db.pool
+}
+
+// scopeStatement is the one statement that scopes a transaction: the
+// role, the tenant identifier for a tenant scope, and the WithSettings
+// settings, each a transaction-local set_config with bind parameters. It
+// returns "" when there is nothing to set: a central scope on a central
+// pool, without settings.
+func (db *DB) scopeStatement(scope Scope, settings []Setting) (string, []any) {
 	var sql []string
 	var args []any
 	set := func(name, value string) {
@@ -326,10 +347,10 @@ func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, scope Scope, 
 	for _, s := range settings {
 		set(s.Name, s.Value)
 	}
-	if len(sql) > 0 {
-		batch.Queue("SELECT "+strings.Join(sql, ", "), args...)
+	if len(sql) == 0 {
+		return "", nil
 	}
-	return db.beginBatch(ctx, pool, batch, scope.Role, len(sql) > 0)
+	return "SELECT " + strings.Join(sql, ", "), args
 }
 
 // beginBatch sends a batch to pool that begins a transaction and, when

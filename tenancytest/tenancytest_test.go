@@ -249,3 +249,41 @@ func TestRollbackLeavesNoScopeBehind(t *testing.T) {
 		t.Fatalf("central transaction: %v", err)
 	}
 }
+
+// TestRollbackRunsBatches: tenancy.DB.Batch sends a pipeline that begins
+// no transaction. Rollback mode runs it in a savepoint: its writes stay
+// inside the bubble, a failed batch leaves nothing, and no scope is left
+// behind.
+func TestRollbackRunsBatches(t *testing.T) {
+	h := tenancytest.New(t)
+	migrateItems(t, h)
+	db := h.Rollback(t)
+	ctx := context.Background()
+	acme := tenancy.WithTenant(ctx, "acme")
+
+	ok := &pgx.Batch{}
+	ok.Queue(`INSERT INTO items (tenant_id, name) VALUES ('acme', 'kept')`)
+	if err := db.Batch(acme, ok).Close(); err != nil {
+		t.Fatalf("Batch: %v", err)
+	}
+	failing := &pgx.Batch{}
+	failing.Queue(`INSERT INTO items (tenant_id, name) VALUES ('acme', 'lost')`)
+	failing.Queue(`SELECT 1/0`)
+	if err := db.Batch(acme, failing).Close(); err == nil {
+		t.Fatal("a failing batch closed without an error")
+	}
+
+	var n int64
+	var role, tenant string
+	if err := db.Central(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT current_user::text, COALESCE(current_setting('app.tenant_id', true), '')`).Scan(&role, &tenant); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT count(*) FROM items`).Scan(&n)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || role != "tenant_admin" || tenant != "" {
+		t.Fatalf("after the batches: %d items, role %q, tenant %q; want 1, tenant_admin, none", n, role, tenant)
+	}
+}

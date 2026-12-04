@@ -120,6 +120,23 @@ func snippetCentral(ctx context.Context, db *tenancy.DB, userID string) ([]strin
 	return tenants, err
 }
 
+type List struct {
+	ID   int64
+	Name string
+}
+
+func snippetBatch(ctx context.Context, db *tenancy.DB) ([]List, error) {
+	var lists []List
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT id, name FROM lists ORDER BY name LIMIT 25`).Query(func(rows pgx.Rows) error {
+		var err error
+		lists, err = pgx.CollectRows(rows, pgx.RowToStructByPos[List])
+		return err
+	})
+	err := db.Batch(ctx, batch).Close() // CentralBatch for the central scope
+	return lists, err
+}
+
 func snippetForEachTenant(ctx context.Context, db *tenancy.DB, tenantIDs []tenancy.TenantID, mailer Mailer) error {
 	err := db.ForEachTenant(ctx, tenantIDs, func(ctx context.Context, tx tenancy.Tx) error {
 		return sendInvoices(ctx, tx, mailer) // ctx already carries the tenant
