@@ -3,7 +3,7 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
-## v0.3.0 (unreleased)
+## v0.3.0
 
 ### Added
 
