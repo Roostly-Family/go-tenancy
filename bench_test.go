@@ -373,6 +373,22 @@ func BenchmarkTxQueryFloor(b *testing.B) {
 // BenchmarkTenReads shows the batching win available to applications
 // inside one unit of work: ten reads one at a time, versus the same ten
 // pipelined through a single SendBatch.
+// BenchmarkBatchQuery is the read of BenchmarkTxQuery through DB.Batch:
+// the scope and the query in one pipeline, one round trip.
+func BenchmarkBatchQuery(b *testing.B) {
+	db, _ := benchDB(b)
+	ctx := context.Background()
+	tctx := tenancy.WithTenant(ctx, benchTenant)
+	for b.Loop() {
+		var n int64
+		batch := &pgx.Batch{}
+		batch.Queue(benchSeek, benchTenant, 0).QueryRow(func(row pgx.Row) error { return row.Scan(&n) })
+		if err := db.Batch(tctx, batch).Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkTenReads(b *testing.B) {
 	db, _ := benchDB(b)
 	ctx := context.Background()

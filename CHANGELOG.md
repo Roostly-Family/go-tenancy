@@ -3,6 +3,27 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.3.0
+
+### Added
+
+- **`DB.Batch(ctx, b)` and `DB.CentralBatch(ctx, b)`** send a `pgx.Batch`
+  in one round trip, behind the tenant or central scope: the scope
+  statement and the batch's queries go as one pipeline, which PostgreSQL
+  runs as a transaction of its own until its Sync. Read the results as
+  from pgx's `SendBatch` and close them. The batch must not begin a
+  transaction, and a DB with an `AfterBegin` or `BeforeCommit` hook
+  refuses batches. `tenancytest`'s rollback mode runs batches in a
+  savepoint.
+
+- **`WithCentralPool(p)`** runs `Central` on a pool of its own, as that
+  pool's login, with no role switch. It suits an app whose central work
+  already runs as a separate login (a schema owner, a role with
+  BYPASSRLS) that the tenant login must never be able to switch into.
+  Leave `Config.CentralRole` empty with it: `New` panics when it is set,
+  and when the pool is nil or is the tenant pool. Hooks and `WithSettings`
+  apply as usual; the hooks' `Scope.Role` is empty.
+
 ## v0.2.0
 
 ### Breaking changes

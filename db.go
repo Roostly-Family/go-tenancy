@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -21,13 +22,15 @@ const (
 // ability to send a batch. *pgxpool.Pool and *pgx.Conn satisfy it, and a
 // simple fake satisfies it in unit tests.
 //
-// The package sends two shapes of batch, and each begins a transaction
-// with pgx.Batch.BeginTx: one goes on to queue the scope statement, so
-// that BEGIN and the scope share a round trip; the other queues nothing
-// after the BEGIN, for the reads Verify makes before it switches into any
-// role. A Pool must answer with the results in queue order and, from
+// The package sends three shapes of batch. Two begin a transaction with
+// pgx.Batch.BeginTx: one goes on to queue the scope statement, so that
+// BEGIN and the scope share a round trip; the other queues nothing after
+// the BEGIN, for the reads Verify makes before it switches into any role.
+// A Pool must answer those with the results in queue order and, from
 // BatchResults.Tx, the transaction the batch began — for a batch of one
-// query as for a batch of two. This needs pgx v5.12.0 or newer.
+// query as for a batch of two. This needs pgx v5.12.0 or newer. The
+// third, from Batch and CentralBatch, begins none: the scope statement
+// (when there is one) and the caller's queries, run as one pipeline.
 type Pool interface {
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
@@ -46,7 +49,8 @@ type Config struct {
 
 	// CentralRole is the role central transactions switch into. Its RLS
 	// policies allow cross-tenant access. Default: DefaultCentralRole
-	// ("tenant_admin").
+	// ("tenant_admin"). Leave it empty with WithCentralPool, whose
+	// transactions switch into no role.
 	CentralRole string
 }
 
@@ -71,15 +75,28 @@ func (c Config) withDefaults() Config {
 // policies into every tenant transaction. New panics on what Validate
 // reports, so a service that builds its Config from the environment can
 // call Validate first and fail with an error instead.
+//
+// Validate judges a Config for the reference model, whose central
+// transactions switch into the central role. With WithCentralPool there
+// is no central role: New then requires CentralRole to be empty and skips
+// the check that the two roles differ.
 func (c Config) Validate() error {
-	c = c.withDefaults()
+	return c.validate(false)
+}
+
+// validate is Validate for a DB with or without a central pool.
+func (c Config) validate(centralPool bool) error {
 	var problems []error
+	if centralPool && c.CentralRole != "" {
+		problems = append(problems, fmt.Errorf("tenancy: config: central role %q is set with WithCentralPool, whose transactions switch into no role: leave CentralRole empty", c.CentralRole))
+	}
+	c = c.withDefaults()
 	if !strings.Contains(strings.Trim(c.Setting, "."), ".") {
 		// Every server parameter the scope could overwrite — role above
 		// all — is a name without a dot, so this rejects those as well.
 		problems = append(problems, fmt.Errorf("tenancy: config: setting %q needs a prefix and a dot, such as %q: PostgreSQL accepts no other custom parameter, and a name without one is a server parameter such as role", c.Setting, DefaultSetting))
 	}
-	if c.TenantRole == c.CentralRole {
+	if !centralPool && c.TenantRole == c.CentralRole {
 		problems = append(problems, fmt.Errorf("tenancy: config: the tenant role and the central role are both %q, so the central policies would apply inside every tenant transaction", c.TenantRole))
 	}
 	return errors.Join(problems...)
@@ -95,20 +112,40 @@ type DB struct {
 }
 
 // New returns a DB that runs transactions on p with cfg and opts applied.
-// New never opens a connection; it panics when p is nil or cfg fails
-// Validate, both programming errors.
+// New never opens a connection. It panics on a programming error: p is
+// nil, cfg fails Validate, or WithCentralPool is given a nil pool, the
+// pool p itself, or a Config that sets CentralRole.
 func New(p Pool, cfg Config, opts ...Option) *DB {
 	if p == nil {
 		panic("tenancy: New called with a nil Pool")
 	}
-	if err := cfg.Validate(); err != nil {
+	o := &options{rollbackTimeout: defaultRollbackTimeout}
+	for _, opt := range opts {
+		opt(o)
+	}
+	if o.centralPoolSet {
+		switch {
+		case o.centralPool == nil:
+			panic("tenancy: WithCentralPool called with a nil Pool")
+		case samePool(o.centralPool, p):
+			panic("tenancy: WithCentralPool was given the tenant pool, so central transactions would run as the tenant login without a role: give it a pool that logs in as the central login")
+		}
+	}
+	if err := cfg.validate(o.centralPoolSet); err != nil {
 		panic(err.Error())
 	}
-	db := &DB{pool: p, cfg: cfg.withDefaults(), opts: &options{rollbackTimeout: defaultRollbackTimeout}}
-	for _, opt := range opts {
-		opt(db.opts)
+	cfg = cfg.withDefaults()
+	if o.centralPoolSet {
+		cfg.CentralRole = ""
 	}
-	return db
+	return &DB{pool: p, cfg: cfg, opts: o}
+}
+
+// samePool reports whether a and b are the same pool. Pools of a type
+// that cannot be compared are taken to differ.
+func samePool(a, b Pool) bool {
+	ta := reflect.TypeOf(a)
+	return ta == reflect.TypeOf(b) && ta.Comparable() && a == b
 }
 
 // Tx runs fn in a transaction scoped to the tenant in ctx.
@@ -139,7 +176,9 @@ func (db *DB) TxWithOptions(ctx context.Context, opts pgx.TxOptions, fn func(Tx)
 }
 
 // Central runs fn in a transaction under the central role, which the
-// reference schema lets see every tenant's rows. Use it for cross-tenant
+// reference schema lets see every tenant's rows. With WithCentralPool it
+// runs on that pool instead, as the pool's own login, and switches into
+// no role. Use it for cross-tenant
 // queries, administration, and login-time lookups such as "which tenants
 // does this user belong to". Code running in Central must never leak rows
 // into a single tenant's response: it sees data no tenant should see.
@@ -243,12 +282,12 @@ func (db *DB) drive(ctx context.Context, tx pgx.Tx, fn func(pgx.Tx) error) error
 // beginTag is the command tag PostgreSQL answers a BEGIN with.
 const beginTag = "BEGIN"
 
-// beginPlain begins a transaction and scopes it to nothing: the batch is
-// the BEGIN alone.
+// beginPlain begins a transaction on the tenant pool and scopes it to
+// nothing: the batch is the BEGIN alone.
 func (db *DB) beginPlain(ctx context.Context) (pgx.Tx, error) {
 	batch := &pgx.Batch{}
 	batch.BeginTx(pgx.TxOptions{})
-	return db.beginBatch(ctx, batch, "")
+	return db.beginBatch(ctx, db.pool, batch, "", false)
 }
 
 // beginScoped begins a transaction and switches it into the scope's role
@@ -262,29 +301,64 @@ func (db *DB) beginPlain(ctx context.Context) (pgx.Tx, error) {
 // transaction-local: set_config with is_local true reverts at COMMIT or
 // ROLLBACK, which is what makes the pattern safe with pooled connections
 // and behind transaction-mode poolers.
+//
+// A central transaction on a central pool switches into no role: its
+// batch carries the WithSettings settings alone, or nothing after the
+// BEGIN when there are none.
 func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, scope Scope, settings []Setting) (pgx.Tx, error) {
 	batch := &pgx.Batch{}
 	batch.BeginTx(opts)
-	sql := []string{"set_config('role', $1, true)"}
-	args := []any{scope.Role}
-	if !scope.Central {
-		sql = append(sql, "set_config($2, $3, true)")
-		args = append(args, db.cfg.Setting, string(scope.Tenant))
+	sql, args := db.scopeStatement(scope, settings)
+	if sql != "" {
+		batch.Queue(sql, args...)
 	}
-	for _, s := range settings {
-		sql = append(sql, fmt.Sprintf("set_config($%d, $%d, true)", len(args)+1, len(args)+2))
-		args = append(args, s.Name, s.Value)
-	}
-	batch.Queue("SELECT "+strings.Join(sql, ", "), args...)
-	return db.beginBatch(ctx, batch, scope.Role)
+	return db.beginBatch(ctx, db.poolFor(scope), batch, scope.Role, sql != "")
 }
 
-// beginBatch sends a batch that begins a transaction and, when role is
-// not empty, goes on to scope it into that role. It returns the
-// transaction once the pool has answered the BEGIN — and the scope, when
-// there is one.
-func (db *DB) beginBatch(ctx context.Context, batch *pgx.Batch, role string) (pgx.Tx, error) {
-	br := db.pool.SendBatch(ctx, batch)
+// poolFor is the pool a scope's transaction runs on: the central pool for
+// a central scope when WithCentralPool set one, else the pool New was
+// given.
+func (db *DB) poolFor(scope Scope) Pool {
+	if scope.Central && db.opts.centralPool != nil {
+		return db.opts.centralPool
+	}
+	return db.pool
+}
+
+// scopeStatement is the one statement that scopes a transaction: the
+// role, the tenant identifier for a tenant scope, and the WithSettings
+// settings, each a transaction-local set_config with bind parameters. It
+// returns "" when there is nothing to set: a central scope on a central
+// pool, without settings.
+func (db *DB) scopeStatement(scope Scope, settings []Setting) (string, []any) {
+	var sql []string
+	var args []any
+	set := func(name, value string) {
+		sql = append(sql, fmt.Sprintf("set_config($%d, $%d, true)", len(args)+1, len(args)+2))
+		args = append(args, name, value)
+	}
+	if scope.Role != "" {
+		sql = append(sql, "set_config('role', $1, true)")
+		args = append(args, scope.Role)
+	}
+	if !scope.Central {
+		set(db.cfg.Setting, string(scope.Tenant))
+	}
+	for _, s := range settings {
+		set(s.Name, s.Value)
+	}
+	if len(sql) == 0 {
+		return "", nil
+	}
+	return "SELECT " + strings.Join(sql, ", "), args
+}
+
+// beginBatch sends a batch to pool that begins a transaction and, when
+// scoped, goes on to scope it: into role, when role is not empty. It
+// returns the transaction once the pool has answered the BEGIN — and the
+// scope, when there is one.
+func (db *DB) beginBatch(ctx context.Context, pool Pool, batch *pgx.Batch, role string, scoped bool) (pgx.Tx, error) {
+	br := pool.SendBatch(ctx, batch)
 	tx := br.Tx()
 
 	// The first result is the BEGIN. Anything else means the Pool did not
@@ -302,10 +376,13 @@ func (db *DB) beginBatch(ctx context.Context, batch *pgx.Batch, role string) (pg
 		return nil, fmt.Errorf("tenancy: begin transaction: %w", err)
 	}
 
-	if role != "" {
+	if scoped {
 		if _, err := br.Exec(); err != nil {
 			_ = br.Close()
 			db.discard(ctx, tx)
+			if role == "" {
+				return nil, fmt.Errorf("tenancy: set scope (central pool): %w", err)
+			}
 			return nil, fmt.Errorf("tenancy: set tenant scope (role %q): %w", role, err)
 		}
 	}

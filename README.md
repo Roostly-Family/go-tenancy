@@ -234,6 +234,21 @@ err := db.Central(ctx, func(tx pgx.Tx) error {
 
 Use `Central` for login-time lookups, admin tooling, and cross-tenant analytics. It runs under the central role, so never let its results leak into a single tenant's response. `CentralWithOptions` takes transaction options, such as read-only.
 
+### Batches: one round trip
+
+```go
+var lists []List
+batch := &pgx.Batch{}
+batch.Queue(`SELECT id, name FROM lists ORDER BY name LIMIT 25`).Query(func(rows pgx.Rows) error {
+	var err error
+	lists, err = pgx.CollectRows(rows, pgx.RowToStructByPos[List])
+	return err
+})
+err := db.Batch(ctx, batch).Close() // CentralBatch for the central scope
+```
+
+`Batch` and `CentralBatch` send the scope statement and the batch's queries as one pipeline: one round trip, where `Tx` takes three for a single read. PostgreSQL runs a pipeline as a transaction of its own until its Sync, so the scope is transaction-local as in `Tx`, the batch commits when every query succeeds, and a failure leaves nothing. Use it when the statements are known before the first one runs; work that reads, decides in Go, then writes belongs in `Tx`. The batch must not begin a transaction itself, and a DB with an `AfterBegin` or `BeforeCommit` hook refuses batches, since those hooks take a transaction a batch does not have. `Done` runs when the results close.
+
 ### Jobs: iterate tenants
 
 ```go
@@ -449,6 +464,7 @@ What each benchmark measures:
 | `TxQueriesStickyRole` | the role-switch control (see findings) |
 | `TxQueryFloor` | begin, scope and the query in one batch, then commit — the two-round-trip floor, hand-rolled; what is still on the table |
 | `TenReads/{sequenced,batched}` | the application-level batching win |
+| `BatchQuery` | the read of `TxQuery` through `DB.Batch`: scope and query in one pipeline, one round trip |
 
 Measured findings (local: Postgres 17 in Docker on an M4, ~75µs per round trip; your numbers scale with your network):
 
@@ -480,7 +496,8 @@ v0.2.0 breaks the API where v0.1 let a mistake through. [`CHANGELOG.md`](./CHANG
 - **Why roles at all?** `current_setting`-only policies cannot distinguish "tenant code" from "anything else on the same connection". Switching into `tenant_app` inside the transaction, combined with the restrictive deny on the bare login role, means even code that bypasses this package gets default-deny.
 - **Why a marker `Tx` type?** Repositories that accept `tenancy.Tx` cannot be handed a tenantless or central transaction — the compiler enforces what would otherwise be a runtime hope.
 - **What's deliberately absent:** ORM adapters, migration runners, per-tenant schemas/databases, session-level `SET`, and bypass flags. Add them only when a real need appears.
-- **Why does `BEGIN` share the scope's round trip?** pgx v5.12.0 can begin a transaction as the first query of a batch (`pgx.Batch.BeginTx`), so the scope statement follows it in the same round trip. Nothing else moved: the scope is still applied and verified before the callback runs, and begin and scope failures still surface before it. One more round trip is available by deferring the begin to the callback's first statement; that would move those failures inside the callback, so it stays measured (`TxQueryFloor`) rather than built.
+- **Why does `BEGIN` share the scope's round trip?** pgx v5.12.0 can begin a transaction as the first query of a batch (`pgx.Batch.BeginTx`), so the scope statement follows it in the same round trip. Nothing else moved: the scope is still applied and verified before the callback runs, and begin and scope failures still surface before it. One more round trip is available by deferring the begin to the callback's first statement; that would move those failures inside the callback, so it stays measured (`TxQueryFloor`) rather than built for `Tx`.
+- **Why a batch with no BEGIN?** A pipeline that begins no transaction is one already: PostgreSQL commits it at the Sync, or rolls it back when a statement fails, and `set_config(..., true)` lasts until then. So `Batch` needs neither `BEGIN` nor `COMMIT`, and takes one round trip (`BatchQuery`, about a third of `TxQuery` locally). Its failures arrive with the results, which suits a batch: its statements are all queued before any runs. A pipeline that failed leaves its connection idle, where an explicit `BEGIN` in a batch would leave it in a failed transaction for the pool to discard.
 
 ## References
 

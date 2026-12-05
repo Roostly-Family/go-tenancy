@@ -20,6 +20,8 @@ type options struct {
 	settings        func(context.Context) []Setting
 	hooks           Hooks
 	rollbackTimeout time.Duration
+	centralPool     Pool
+	centralPoolSet  bool // WithCentralPool was given, even with a nil pool
 }
 
 // defaultRollbackTimeout bounds the rollback of a transaction whose
@@ -57,7 +59,8 @@ type Scope struct {
 	// Tenant is the transaction's tenant; empty for a central one.
 	Tenant TenantID
 	// Role is the role the transaction switched into: the configured
-	// tenant role or central role.
+	// tenant role or central role. It is empty for a central transaction
+	// on a WithCentralPool pool, which switches into no role.
 	Role string
 	// Central reports a central transaction: one that sees every tenant.
 	Central bool
@@ -85,6 +88,25 @@ type Hooks struct {
 // central, and the ones Verify begins.
 func WithHooks(h Hooks) Option {
 	return func(o *options) { o.hooks = h }
+}
+
+// WithCentralPool runs Central and CentralWithOptions on p instead of the
+// pool New was given, and switches into no role there: the login p
+// connects as is the central identity. Use it when central work already
+// runs as a login of its own, such as the owner of the schema or a role
+// with BYPASSRLS, which the tenant login must never be able to switch
+// into. Tx and ForEachTenant stay on the pool New was given, and so does
+// what Verify reads before it switches into a role.
+//
+// Hooks and WithSettings apply to central transactions on p as to any
+// other; the Scope hooks receive has an empty Role. Leave
+// Config.CentralRole empty: New panics when it is set, since nothing
+// would switch into it, and when p is nil or the pool New was given.
+//
+// Verify does not judge a DB with a central pool yet, and returns an
+// error.
+func WithCentralPool(p Pool) Option {
+	return func(o *options) { o.centralPool, o.centralPoolSet = p, true }
 }
 
 // WithRollbackTimeout bounds the rollback of a transaction that did not

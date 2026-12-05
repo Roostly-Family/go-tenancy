@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -270,6 +271,9 @@ func (d *DB) CentralString(tb testing.TB, sql string, args ...any) string {
 // All transactions share one connection, so tests that need concurrent
 // transactions (leak detectors, pool behavior) must use the harness's
 // real pool instead. Transaction options are ignored in rollback mode.
+// A DB built with tenancy.WithCentralPool runs its central transactions
+// on that pool, outside the outer transaction: they neither see what the
+// savepoints wrote nor are rolled back.
 func (d *DB) Rollback(tb testing.TB) *tenancy.DB {
 	tb.Helper()
 
@@ -294,28 +298,80 @@ type savepointPool struct {
 	setting string // the tenant setting, restored with the role on release
 }
 
-// SendBatch implements tenancy.Pool. tenancy sends two shapes of batch,
-// each a transaction begun with pgx.Batch.BeginTx: one with its scope
+// SendBatch implements tenancy.Pool. tenancy sends two shapes of batch
+// that begin a transaction with pgx.Batch.BeginTx: one with its scope
 // statement after it, and one with nothing after it, for the read of the
 // roles that begins every verification. The begin becomes a savepoint on
 // the outer transaction, and the rest of the batch, when there is one,
 // runs inside it. The options are ignored: savepoints have none.
+//
+// The third shape, from tenancy.DB.Batch and CentralBatch, begins no
+// transaction: it is a pipeline, a transaction of its own until its
+// Sync. It runs in a savepoint too, released with the scope restored when
+// the results close without an error, and rolled back otherwise.
 func (p savepointPool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
-	sp, err := p.outer.Begin(ctx)
-	if err != nil {
-		return pgx.FailedBatchResults(b, err)
+	if len(b.QueuedQueries) == 0 || !strings.HasPrefix(strings.ToLower(b.QueuedQueries[0].SQL), "begin") {
+		return p.sendPipeline(ctx, b)
 	}
-	// What the savepoint begins with, to restore before it is released.
-	var role, tenant string
-	if err := sp.QueryRow(ctx, `SELECT current_setting('role'), COALESCE(current_setting($1, true), '')`, p.setting).Scan(&role, &tenant); err != nil {
-		_ = sp.Rollback(ctx)
+	sp, err := p.savepoint(ctx)
+	if err != nil {
 		return pgx.FailedBatchResults(b, err)
 	}
 	return &savepointBatchResults{
 		BatchResults: sp.SendBatch(ctx, &pgx.Batch{QueuedQueries: b.QueuedQueries[1:]}),
-		tx:           restoringTx{Tx: sp, setting: p.setting, role: role, tenant: tenant},
+		tx:           sp,
 		owesBegin:    true,
 	}
+}
+
+// savepoint begins a savepoint on the outer transaction that restores the
+// role and tenant setting it began with before it is released.
+func (p savepointPool) savepoint(ctx context.Context) (restoringTx, error) {
+	sp, err := p.outer.Begin(ctx)
+	if err != nil {
+		return restoringTx{}, err
+	}
+	var role, tenant string
+	if err := sp.QueryRow(ctx, `SELECT current_setting('role'), COALESCE(current_setting($1, true), '')`, p.setting).Scan(&role, &tenant); err != nil {
+		_ = sp.Rollback(ctx)
+		return restoringTx{}, err
+	}
+	return restoringTx{Tx: sp, setting: p.setting, role: role, tenant: tenant}, nil
+}
+
+// sendPipeline runs a batch that begins no transaction in a savepoint.
+func (p savepointPool) sendPipeline(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	sp, err := p.savepoint(ctx)
+	if err != nil {
+		return pgx.FailedBatchResults(b, err)
+	}
+	return &pipelineBatchResults{BatchResults: sp.SendBatch(ctx, b), sp: sp, ctx: ctx}
+}
+
+// pipelineBatchResults end their savepoint when they close: released
+// after a batch that succeeded, rolled back after one that failed, as the
+// batch's own transaction would commit or roll back.
+type pipelineBatchResults struct {
+	pgx.BatchResults
+	sp     restoringTx
+	ctx    context.Context
+	closed bool
+	err    error
+}
+
+// Close implements pgx.BatchResults.
+func (br *pipelineBatchResults) Close() error {
+	if br.closed {
+		return br.err
+	}
+	br.closed = true
+	br.err = br.BatchResults.Close()
+	if br.err != nil {
+		_ = br.sp.Rollback(br.ctx)
+		return br.err
+	}
+	br.err = br.sp.Commit(br.ctx)
+	return br.err
 }
 
 // restoringTx is a savepoint that puts back the role and the tenant
