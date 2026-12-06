@@ -249,7 +249,7 @@ err := db.ReadOnlyBatch(ctx, batch).Close() // Batch for one that writes
 
 `Batch` and `CentralBatch` send the scope statement and the batch's queries as one pipeline: one round trip, where `Tx` takes three for a single read. PostgreSQL runs a pipeline as a transaction of its own until its Sync, so the scope is transaction-local as in `Tx`, the batch commits when every query succeeds, and a failure leaves nothing. Use it when the statements are known before the first one runs; work that reads, decides in Go, then writes belongs in `Tx`. The batch must not begin a transaction itself, and a DB with an `AfterBegin` or `BeforeCommit` hook refuses batches, since those hooks take a transaction a batch does not have. `Done` runs when the results close.
 
-`ReadOnlyBatch` and `CentralReadOnlyBatch` are the same round trip in a read-only transaction: the scope statement turns `transaction_read_only` on, PostgreSQL refuses any write the batch queues (SQLSTATE 25006), and no statement of the batch can turn it off again. Reach for them whenever a batch is meant only to read, so that a write slipped into a read path fails instead of committing.
+`ReadOnlyBatch` and `CentralReadOnlyBatch` are the same round trip in a read-only transaction: PostgreSQL refuses a write the batch queues (SQLSTATE 25006). Use them for a batch that is meant only to read.
 
 ### Jobs: iterate tenants
 

@@ -54,6 +54,15 @@ docker run --rm -v "$PWD":/src -w /src \
   `go test -run TestReadmeReferenceSQL -update` rewrites the README's
   generated SQL.
 
+## Docs
+
+- **Docs stay slim.** A doc comment, README passage or CHANGELOG entry
+  carries what a caller needs to use the thing: what it does and when to
+  reach for it, said once, in one place. A variant of an existing
+  feature gets a sentence beside it. Rationale, test results and edge
+  cases a caller must go out of their way to hit go in the commit
+  message. Each addition to a doc looks for a line it can replace.
+
 ## The API
 
 - **An exported name is a promise.** `make apidiff` compares the tree

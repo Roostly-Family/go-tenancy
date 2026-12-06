@@ -35,17 +35,10 @@ func (db *DB) Batch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, false, b)
 }
 
-// ReadOnlyBatch sends b as Batch does, in a read-only transaction: the
-// scope statement also turns transaction_read_only on, so PostgreSQL
-// refuses a write the batch queues (SQLSTATE 25006) on top of the
-// row-level security checks, and the round trip stays one. Use it for a
-// batch that is meant only to read, where a write would be a bug.
-//
-// No statement of the batch can take the mode off: PostgreSQL refuses to
-// turn a transaction read-write once it has run a query, and the scope
-// statement is one. Read-only is PostgreSQL's meaning of it: a statement
-// may still write to a temporary table, and a function may still have
-// effects outside the database.
+// ReadOnlyBatch sends b as Batch does, in a read-only transaction and
+// still in one round trip: PostgreSQL refuses a write the batch queues
+// (SQLSTATE 25006), and the batch cannot turn the mode off. Use it for a
+// batch that is meant only to read.
 func (db *DB) ReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	tenant, err := FromContext(ctx)
 	if err != nil {
@@ -62,9 +55,7 @@ func (db *DB) CentralBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, false, b)
 }
 
-// CentralReadOnlyBatch sends b as CentralBatch does, in a read-only
-// transaction, as ReadOnlyBatch does for a tenant: a report across
-// tenants that must not write.
+// CentralReadOnlyBatch is ReadOnlyBatch for the central scope.
 func (db *DB) CentralReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, true, b)
 }
