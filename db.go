@@ -308,7 +308,7 @@ func (db *DB) beginPlain(ctx context.Context) (pgx.Tx, error) {
 func (db *DB) beginScoped(ctx context.Context, opts pgx.TxOptions, scope Scope, settings []Setting) (pgx.Tx, error) {
 	batch := &pgx.Batch{}
 	batch.BeginTx(opts)
-	sql, args := db.scopeStatement(scope, settings)
+	sql, args := db.scopeStatement(scope, settings, false)
 	if sql != "" {
 		batch.Queue(sql, args...)
 	}
@@ -329,8 +329,9 @@ func (db *DB) poolFor(scope Scope) Pool {
 // role, the tenant identifier for a tenant scope, and the WithSettings
 // settings, each a transaction-local set_config with bind parameters. It
 // returns "" when there is nothing to set: a central scope on a central
-// pool, without settings.
-func (db *DB) scopeStatement(scope Scope, settings []Setting) (string, []any) {
+// pool, without settings. With readOnly it also turns
+// transaction_read_only on, for a batch, which has no BEGIN to say so.
+func (db *DB) scopeStatement(scope Scope, settings []Setting, readOnly bool) (string, []any) {
 	var sql []string
 	var args []any
 	set := func(name, value string) {
@@ -346,6 +347,9 @@ func (db *DB) scopeStatement(scope Scope, settings []Setting) (string, []any) {
 	}
 	for _, s := range settings {
 		set(s.Name, s.Value)
+	}
+	if readOnly {
+		sql = append(sql, "set_config('transaction_read_only', 'on', true)")
 	}
 	if len(sql) == 0 {
 		return "", nil

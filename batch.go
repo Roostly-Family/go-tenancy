@@ -32,7 +32,19 @@ func (db *DB) Batch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	if err != nil {
 		return pgx.FailedBatchResults(b, err)
 	}
-	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, b)
+	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, false, b)
+}
+
+// ReadOnlyBatch sends b as Batch does, in a read-only transaction and
+// still in one round trip: PostgreSQL refuses a write the batch queues
+// (SQLSTATE 25006), and the batch cannot turn the mode off. Use it for a
+// batch that is meant only to read.
+func (db *DB) ReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	tenant, err := FromContext(ctx)
+	if err != nil {
+		return pgx.FailedBatchResults(b, err)
+	}
+	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, true, b)
 }
 
 // CentralBatch sends b in one round trip under the central scope, as
@@ -40,7 +52,12 @@ func (db *DB) Batch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 // WithCentralPool, that pool's login), then b's queries, in one implicit
 // transaction. Everything Central says about the rows it sees applies.
 func (db *DB) CentralBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
-	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, b)
+	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, false, b)
+}
+
+// CentralReadOnlyBatch is ReadOnlyBatch for the central scope.
+func (db *DB) CentralReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, true, b)
 }
 
 // errBatchHooks refuses a batch on a DB whose hooks need a transaction.
@@ -48,7 +65,9 @@ var errBatchHooks = errors.New("tenancy: batch: the AfterBegin and BeforeCommit 
 
 // sendScoped queues the scope statement ahead of b's queries, sends them
 // as one batch and hands back the results positioned at b's first query.
-func (db *DB) sendScoped(ctx context.Context, scope Scope, b *pgx.Batch) pgx.BatchResults {
+// A readOnly batch's scope statement also makes its transaction
+// read-only.
+func (db *DB) sendScoped(ctx context.Context, scope Scope, readOnly bool, b *pgx.Batch) pgx.BatchResults {
 	h := db.opts.hooks
 	done := func(err error) {
 		if h.Done != nil {
@@ -69,7 +88,7 @@ func (db *DB) sendScoped(ctx context.Context, scope Scope, b *pgx.Batch) pgx.Bat
 	if err != nil {
 		return fail(err)
 	}
-	sql, args := db.scopeStatement(scope, settings)
+	sql, args := db.scopeStatement(scope, settings, readOnly)
 	if sql == "" {
 		return &scopedBatchResults{BatchResults: db.poolFor(scope).SendBatch(ctx, b), done: done}
 	}

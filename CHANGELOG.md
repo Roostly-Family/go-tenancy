@@ -3,6 +3,16 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.5.0
+
+### Added
+
+- **`DB.ReadOnlyBatch(ctx, b)` and `DB.CentralReadOnlyBatch(ctx, b)`**
+  send a batch as `Batch` and `CentralBatch` do, in a read-only
+  transaction and still in one round trip: PostgreSQL refuses a write
+  the batch queues with SQLSTATE 25006. Reach for them when a batch is
+  meant only to read. `Batch` and `CentralBatch` are unchanged.
+
 ## v0.4.0
 
 ### Added

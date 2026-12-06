@@ -133,7 +133,7 @@ func snippetBatch(ctx context.Context, db *tenancy.DB) ([]List, error) {
 		lists, err = pgx.CollectRows(rows, pgx.RowToStructByPos[List])
 		return err
 	})
-	err := db.Batch(ctx, batch).Close() // CentralBatch for the central scope
+	err := db.ReadOnlyBatch(ctx, batch).Close() // Batch for one that writes
 	return lists, err
 }
 
