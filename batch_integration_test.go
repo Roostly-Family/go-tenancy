@@ -243,6 +243,10 @@ func TestBatchRefusals(t *testing.T) {
 		t.Errorf("Batch without a tenant: %v, want ErrNoTenant", err)
 	}
 
+	if err := plain.ReadOnlyBatch(ctx, &pgx.Batch{}).Close(); !errors.Is(err, tenancy.ErrNoTenant) {
+		t.Errorf("ReadOnlyBatch without a tenant: %v, want ErrNoTenant", err)
+	}
+
 	begun := &pgx.Batch{}
 	begun.BeginTx(pgx.TxOptions{})
 	if err := plain.Batch(tctx, begun).Close(); err == nil || errors.Is(err, errBomb) {

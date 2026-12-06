@@ -2,10 +2,12 @@ package tenancytest_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Roostly-Family/go-tenancy"
 	"github.com/Roostly-Family/go-tenancy/tenancytest"
@@ -344,5 +346,58 @@ func TestRollbackRunsBatches(t *testing.T) {
 	}
 	if n != 1 || role != "tenant_admin" || tenant != "" {
 		t.Fatalf("after the batches: %d items, role %q, tenant %q; want 1, tenant_admin, none", n, role, tenant)
+	}
+}
+
+// TestRollbackRunsReadOnlyBatches: a read-only batch refuses a write
+// inside the bubble as it does outside, and its read-only mode ends with
+// it: PostgreSQL puts back the outer transaction's mode when the batch's
+// savepoint is released, so the test's later writes go through.
+func TestRollbackRunsReadOnlyBatches(t *testing.T) {
+	h := tenancytest.New(t)
+	migrateItems(t, h)
+	db := h.Rollback(t)
+	ctx := context.Background()
+	acme := tenancy.WithTenant(ctx, "acme")
+
+	insert := func() *pgx.Batch {
+		b := &pgx.Batch{}
+		b.Queue(`INSERT INTO items (tenant_id, name) VALUES ('acme', 'kept')`)
+		return b
+	}
+	if err := db.Batch(acme, insert()).Close(); err != nil {
+		t.Fatalf("Batch: %v", err)
+	}
+
+	var pgErr *pgconn.PgError
+	if err := db.ReadOnlyBatch(acme, insert()).Close(); !errors.As(err, &pgErr) || pgErr.Code != "25006" {
+		t.Fatalf("an insert in a read-only batch: %v, want SQLSTATE 25006", err)
+	}
+	var n int64
+	var readOnly string
+	read := &pgx.Batch{}
+	read.Queue(`SELECT count(*) FROM items`).QueryRow(func(row pgx.Row) error { return row.Scan(&n) })
+	read.Queue(`SHOW transaction_read_only`).QueryRow(func(row pgx.Row) error { return row.Scan(&readOnly) })
+	if err := db.ReadOnlyBatch(acme, read).Close(); err != nil {
+		t.Fatalf("ReadOnlyBatch: %v", err)
+	}
+	if n != 1 || readOnly != "on" {
+		t.Fatalf("the read-only batch saw %d items with transaction_read_only %s, want 1 and on", n, readOnly)
+	}
+
+	if err := db.Batch(acme, insert()).Close(); err != nil {
+		t.Fatalf("a Batch after a read-only one: %v", err)
+	}
+	var role, tenant string
+	if err := db.Central(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT current_user::text, COALESCE(current_setting('app.tenant_id', true), '')`).Scan(&role, &tenant); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT count(*) FROM items`).Scan(&n)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 || role != "tenant_admin" || tenant != "" {
+		t.Fatalf("after the batches there are %d items, seen as %q with tenant %q, want 2, tenant_admin and none", n, role, tenant)
 	}
 }

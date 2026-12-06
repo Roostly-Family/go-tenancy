@@ -86,6 +86,9 @@ func FuzzTenantIDIsInert(f *testing.F) {
 			if err == nil {
 				t.Fatalf("unrepresentable tenant ID %q was accepted", id)
 			}
+			if err := db.ReadOnlyBatch(tenancy.WithTenant(ctx, tenant), &pgx.Batch{}).Close(); err == nil {
+				t.Fatalf("a read-only batch accepted the unrepresentable tenant ID %q", id)
+			}
 			if after := fuzzTaggedCount(ctx, t, tag); after != before {
 				t.Fatalf("unrepresentable tenant ID %q left %d row(s) behind", id, after-before)
 			}
@@ -107,6 +110,17 @@ func FuzzTenantIDIsInert(f *testing.F) {
 
 		if got := fuzzCount(ctx, t, tenant); got != 1 {
 			t.Fatalf("tenant %q sees %d rows, want exactly its own 1", id, got)
+		}
+		// The read-only batch's scope statement is its own: the same ID
+		// through it sees the same one row.
+		var seen int64
+		read := &pgx.Batch{}
+		read.Queue(`SELECT count(*) FROM fuzz.widgets`).QueryRow(func(row pgx.Row) error { return row.Scan(&seen) })
+		if err := db.ReadOnlyBatch(tenancy.WithTenant(ctx, tenant), read).Close(); err != nil {
+			t.Fatalf("read-only batch for tenant %q: %v", id, err)
+		}
+		if seen != 1 {
+			t.Fatalf("tenant %q sees %d rows in a read-only batch, want exactly its own 1", id, seen)
 		}
 		if got := fuzzCount(ctx, t, fuzzVictim); got != 1 {
 			t.Fatalf("victim sees %d rows, want 1: tenant %q leaked into its view", got, id)

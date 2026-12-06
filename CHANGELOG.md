@@ -3,6 +3,22 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.5.0
+
+### Added
+
+- **`DB.ReadOnlyBatch(ctx, b)` and `DB.CentralReadOnlyBatch(ctx, b)`**
+  send a batch as `Batch` and `CentralBatch` do, in a read-only
+  transaction and still in one round trip: the scope statement also
+  turns `transaction_read_only` on. PostgreSQL then refuses a write the
+  batch queues with SQLSTATE 25006, and refuses a queued statement that
+  tries to turn the transaction read-write again. Reach for them when a
+  batch is meant only to read, so that a write that slips into a read
+  path fails instead of committing. `Batch` and `CentralBatch` are
+  unchanged. Read-only is PostgreSQL's meaning of it: temporary tables
+  can still be written. `tenancytest`'s rollback mode enforces it too,
+  and the mode ends with the batch there as well.
+
 ## v0.4.0
 
 ### Added
