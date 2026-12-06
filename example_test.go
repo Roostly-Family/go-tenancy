@@ -222,6 +222,15 @@ func snippetRollback(t *testing.T, h *tenancytest.DB) {
 	}
 }
 
+func newHarness(t *testing.T) *tenancytest.DB {
+	return tenancytest.NewFromTemplate(t, tenancytest.Template{
+		Name: "myapp " + migrationsHash, // a new name builds a new template
+		Build: func(ctx context.Context, d *tenancytest.DB) error {
+			return applyMigrations(ctx, d.Super)
+		},
+	}, tenancy.Config{})
+}
+
 // What the snippets assume of the application around them.
 
 type Job struct {
@@ -240,3 +249,6 @@ func sendInvoices(context.Context, tenancy.Tx, Mailer) error                  { 
 func hasColumn(context.Context, pgx.Tx, tenancy.CatalogRelation, string) bool { return true }
 func archive(context.Context, []byte)                                         {}
 func migrate(testing.TB, *pgxpool.Pool)                                       {}
+func applyMigrations(context.Context, *pgxpool.Pool) error                    { return nil }
+
+const migrationsHash = ""

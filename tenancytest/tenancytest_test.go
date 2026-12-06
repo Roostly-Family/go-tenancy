@@ -212,6 +212,65 @@ func TestFreshDatabasePerCall(t *testing.T) {
 	}
 }
 
+func TestNewFromTemplateCopiesWhatBuildLeft(t *testing.T) {
+	ctx := context.Background()
+	builds := 0
+	tpl := tenancytest.Template{
+		Name: t.Name(),
+		Build: func(ctx context.Context, d *tenancytest.DB) error {
+			builds++
+			for _, stmt := range append(itemsMigration(),
+				`INSERT INTO items (tenant_id, name) VALUES ('acme', 'seeded')`,
+				`REVOKE USAGE ON SCHEMA public FROM tenant_admin`) {
+				if _, err := d.Super.Exec(ctx, stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	h1 := tenancytest.NewFromTemplate(t, tpl, tenancy.Config{})
+	h2 := tenancytest.NewFromTemplate(t, tpl, tenancy.Config{})
+	if builds != 1 {
+		t.Fatalf("Build ran %d times for two harnesses, want 1", builds)
+	}
+
+	if err := h1.TenantExec(t, "acme", `INSERT INTO items (tenant_id, name) VALUES ('acme', 'only in the first')`); err != nil {
+		t.Fatal(err)
+	}
+	if got := h1.TenantString(t, "acme", `SELECT count(*)::text FROM items`); got != "2" {
+		t.Errorf("the first copy has %s rows, want the seeded one and its own", got)
+	}
+	if got := h2.TenantString(t, "acme", `SELECT string_agg(name, ',') FROM items`); got != "seeded" {
+		t.Errorf("the second copy has %q, want only the seeded row: a copy is the test's own", got)
+	}
+	var acl string
+	if err := h2.Super.QueryRow(ctx, `SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public'`).Scan(&acl); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(acl, "tenant_admin=") {
+		t.Errorf("schema public's grants in a copy are %s: the harness granted it again over what Build revoked", acl)
+	}
+}
+
+func TestNewFromTemplateBuildsEachNameOnce(t *testing.T) {
+	build := func(table string) tenancytest.Template {
+		return tenancytest.Template{Name: t.Name() + table, Build: func(ctx context.Context, d *tenancytest.DB) error {
+			_, err := d.Super.Exec(ctx, `CREATE TABLE `+table+` (id integer)`)
+			return err
+		}}
+	}
+	a := tenancytest.NewFromTemplate(t, build("a"), tenancy.Config{})
+	b := tenancytest.NewFromTemplate(t, build("b"), tenancy.Config{})
+	for h, want := range map[*tenancytest.DB]string{a: "a", b: "b"} {
+		var got string
+		if err := h.Super.QueryRow(context.Background(),
+			`SELECT string_agg(tablename, ',') FROM pg_tables WHERE schemaname = 'public'`).Scan(&got); err != nil || got != want {
+			t.Errorf("tables %q (%v), want %q", got, err, want)
+		}
+	}
+}
+
 // TestRollbackLeavesNoScopeBehind: a released savepoint keeps what
 // set_config(..., true) set inside it until the outer transaction ends.
 // Rollback mode restores the role and the setting before each release, so

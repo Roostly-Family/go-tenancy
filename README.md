@@ -418,6 +418,21 @@ if err != nil {
 }
 ```
 
+When the schema is large, building it for every test is most of what a suite costs. `NewFromTemplate` builds it once per server and gives each test a copy, which PostgreSQL makes far faster than it runs the migrations:
+
+```go
+func newHarness(t *testing.T) *tenancytest.DB {
+	return tenancytest.NewFromTemplate(t, tenancytest.Template{
+		Name: "myapp " + migrationsHash, // a new name builds a new template
+		Build: func(ctx context.Context, d *tenancytest.DB) error {
+			return applyMigrations(ctx, d.Super)
+		},
+	}, tenancy.Config{})
+}
+```
+
+`Build` runs in whichever process asks first, under a lock, so test binaries that share a server through `TEST_DATABASE_URL` build the template once between them. The template stays on the server under its `Name`. A copy has every table, row, policy and grant `Build` left, and nothing PostgreSQL keeps outside a database, such as roles.
+
 Rollback mode runs on a single connection (sequential tests only) and ignores transaction options; concurrency and pool-behavior tests use the harness's real pool. Importing `tenancytest` pulls in testcontainers-go, so keep it in test files. Set `TEST_DATABASE_URL` to reuse an existing server instead of starting a container (the DSN needs privileges to create roles and databases).
 
 ## Security notes
