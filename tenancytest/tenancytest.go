@@ -12,6 +12,7 @@ package tenancytest
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -95,7 +96,7 @@ func New(tb testing.TB) *DB {
 func NewWithConfig(tb testing.TB, cfg tenancy.Config, opts ...tenancy.Option) *DB {
 	tb.Helper()
 	server := ensureServer(tb, cfg)
-	d, closeDB, err := openDB(context.Background(), server, cfg, opts)
+	d, closeDB, err := openDB(context.Background(), server, cfg, opts, "")
 	if err != nil {
 		tb.Fatalf("tenancytest: %v", err)
 	}
@@ -111,63 +112,83 @@ func Open(ctx context.Context, cfg tenancy.Config, opts ...tenancy.Option) (*DB,
 	if err != nil {
 		return nil, nil, fmt.Errorf("tenancytest: test server not ready (%w); set TEST_DATABASE_URL or start Docker", err)
 	}
-	d, closeDB, err := openDB(ctx, server, cfg, opts)
+	d, closeDB, err := openDB(ctx, server, cfg, opts, "")
 	if err != nil {
 		return nil, nil, fmt.Errorf("tenancytest: %w", err)
 	}
 	return d, closeDB, nil
 }
 
-// openDB creates a fresh database on the server and connects to it twice:
-// as the superuser, and as the Login role.
-func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option) (*DB, func(), error) {
-	maintDSN := withDatabase(serverDSN, "postgres")
-	maint, err := pgxpool.New(ctx, maintDSN)
-	if err != nil {
-		return nil, nil, fmt.Errorf("connect maintenance database: %w", err)
-	}
+// openDB creates a fresh database on the server, as a copy of the
+// template database when one is named, and connects to it twice: as the
+// superuser, and as the Login role.
+func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option, template string) (*DB, func(), error) {
 	dbName := fmt.Sprintf("tenancytest_%s", randomSuffix())
-	_, err = maint.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize())
-	maint.Close()
+	if err := createDatabase(ctx, serverDSN, dbName, template); err != nil {
+		return nil, nil, err
+	}
+	drop := func() { dropDatabase(serverDSN, dbName) }
+	// A copy has the template's grants, as its build left them.
+	d, closePools, err := connect(ctx, serverDSN, dbName, cfg, opts, template == "")
 	if err != nil {
-		return nil, nil, fmt.Errorf("create database: %w", err)
+		drop()
+		return nil, nil, err
 	}
+	// The pools close before the database is dropped.
+	return d, func() { closePools(); drop() }, nil
+}
 
-	drop := func() {
-		drop, err := pgxpool.New(context.Background(), maintDSN)
-		if err != nil {
-			return
-		}
-		defer drop.Close()
-		_, _ = drop.Exec(context.Background(),
-			"DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)")
+func createDatabase(ctx context.Context, serverDSN, name, template string) error {
+	maint, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
+	if err != nil {
+		return fmt.Errorf("connect maintenance database: %w", err)
 	}
+	defer maint.Close(context.WithoutCancel(ctx))
+	stmt := "CREATE DATABASE " + pgx.Identifier{name}.Sanitize()
+	if template != "" {
+		stmt += " TEMPLATE " + pgx.Identifier{template}.Sanitize()
+	}
+	if _, err := maint.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("create database: %w", err)
+	}
+	return nil
+}
 
+func dropDatabase(serverDSN, name string) {
+	ctx := context.Background()
+	maint, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
+	if err != nil {
+		return
+	}
+	defer maint.Close(ctx)
+	_, _ = maint.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+}
+
+// connect opens the harness's two pools on a database of the server. With
+// grant it gives the configured roles the use of schema public.
+func connect(ctx context.Context, serverDSN, dbName string, cfg tenancy.Config, opts []tenancy.Option, grant bool) (*DB, func(), error) {
+	resolved := cfg
+	if err := withDefaults(&resolved); err != nil {
+		return nil, nil, err
+	}
 	superDSN := withDatabase(serverDSN, dbName)
 	loginDSN := withCredentials(superDSN, Login, LoginPassword)
 	super, err := pgxpool.New(ctx, superDSN)
 	if err != nil {
-		drop()
 		return nil, nil, fmt.Errorf("connect superuser pool: %w", err)
 	}
 	// Schema USAGE is per database: it is granted where the tables will
 	// be, not in the maintenance database the roles were made from.
-	resolved := cfg
-	if err := withDefaults(&resolved); err != nil {
-		super.Close()
-		drop()
-		return nil, nil, err
-	}
-	if _, err := super.Exec(ctx, "GRANT USAGE ON SCHEMA public TO "+
-		pgx.Identifier{resolved.TenantRole}.Sanitize()+", "+pgx.Identifier{resolved.CentralRole}.Sanitize()); err != nil {
-		super.Close()
-		drop()
-		return nil, nil, fmt.Errorf("grant schema usage: %w", err)
+	if grant {
+		if _, err := super.Exec(ctx, "GRANT USAGE ON SCHEMA public TO "+
+			pgx.Identifier{resolved.TenantRole}.Sanitize()+", "+pgx.Identifier{resolved.CentralRole}.Sanitize()); err != nil {
+			super.Close()
+			return nil, nil, fmt.Errorf("grant schema usage: %w", err)
+		}
 	}
 	app, err := pgxpool.New(ctx, loginDSN)
 	if err != nil {
 		super.Close()
-		drop()
 		return nil, nil, fmt.Errorf("connect application pool: %w", err)
 	}
 
@@ -180,8 +201,126 @@ func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []te
 		SuperDSN: superDSN,
 		LoginDSN: loginDSN,
 	}
-	// The pools close before the database is dropped.
-	return d, func() { app.Close(); super.Close(); drop() }, nil
+	return d, func() { app.Close(); super.Close() }, nil
+}
+
+// Template is a database the harness builds once on a server and copies
+// for every NewFromTemplate, which costs far less than building a large
+// schema again for each test.
+type Template struct {
+	// Name identifies what Build builds. The harness builds one database
+	// per Name and configuration and keeps it on the server, so a Name
+	// must change whenever Build would build something else: put a hash
+	// of the migrations in it. A server reused through TEST_DATABASE_URL
+	// keeps the templates of earlier Names.
+	Name string
+
+	// Build makes the template from a fresh harness: run the migrations
+	// through d.Super. It runs once per server, in whichever process
+	// asks first, and its connections are closed before the first copy.
+	Build func(ctx context.Context, d *DB) error
+}
+
+// NewFromTemplate is NewWithConfig for a database that starts as a copy
+// of tpl: every table, row, policy and grant its Build left. The copy is
+// the test's own and is dropped when the test finishes. What PostgreSQL
+// keeps outside a database (roles, ALTER DATABASE settings) is not
+// copied.
+func NewFromTemplate(tb testing.TB, tpl Template, cfg tenancy.Config, opts ...tenancy.Option) *DB {
+	tb.Helper()
+	server := ensureServer(tb, cfg)
+	ctx := context.Background()
+	template, err := ensureTemplate(ctx, server, cfg, opts, tpl)
+	if err != nil {
+		tb.Fatalf("tenancytest: template %q: %v", tpl.Name, err)
+	}
+	d, closeDB, err := openDB(ctx, server, cfg, opts, template)
+	if err != nil {
+		tb.Fatalf("tenancytest: %v", err)
+	}
+	tb.Cleanup(closeDB)
+	return d
+}
+
+// templates are the template databases this process knows are built.
+var templates struct {
+	mu    sync.Mutex
+	built map[string]error
+}
+
+// ensureTemplate returns the name of tpl's database on the server,
+// building it first when no process has. An advisory lock in the
+// maintenance database makes the processes sharing the server build it
+// once: the others wait, and then find it.
+func ensureTemplate(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option, tpl Template) (string, error) {
+	if tpl.Name == "" || tpl.Build == nil {
+		return "", errors.New("needs a Name and a Build")
+	}
+	resolved := cfg
+	if err := withDefaults(&resolved); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%+v", tpl.Name, resolved))
+	name := "tenancytest_tpl_" + hex.EncodeToString(sum[:8])
+
+	templates.mu.Lock()
+	defer templates.mu.Unlock()
+	if err, done := templates.built[name]; done {
+		return name, err
+	}
+	err := buildTemplate(ctx, serverDSN, name, cfg, opts, tpl)
+	if templates.built == nil {
+		templates.built = make(map[string]error)
+	}
+	templates.built[name] = err
+	return name, err
+}
+
+func buildTemplate(ctx context.Context, serverDSN, name string, cfg tenancy.Config, opts []tenancy.Option, tpl Template) error {
+	maint, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
+	if err != nil {
+		return fmt.Errorf("connect maintenance database: %w", err)
+	}
+	defer maint.Close(context.WithoutCancel(ctx))
+	// Closing the connection releases the lock.
+	if _, err := maint.Exec(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", name); err != nil {
+		return fmt.Errorf("lock: %w", err)
+	}
+
+	var ready bool
+	err = maint.QueryRow(ctx, "SELECT datistemplate FROM pg_database WHERE datname = $1", name).Scan(&ready)
+	switch {
+	case err == nil && ready:
+		return nil
+	case err == nil:
+		// A build that never finished left it: it is marked a template
+		// only once Build has returned.
+		dropDatabase(serverDSN, name)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("look for the template: %w", err)
+	}
+
+	if err := createDatabase(ctx, serverDSN, name, ""); err != nil {
+		return err
+	}
+	d, closePools, err := connect(ctx, serverDSN, name, cfg, opts, true)
+	if err != nil {
+		dropDatabase(serverDSN, name)
+		return err
+	}
+	err = tpl.Build(ctx, d)
+	closePools()
+	if err != nil {
+		dropDatabase(serverDSN, name)
+		return fmt.Errorf("build: %w", err)
+	}
+	// PostgreSQL copies a database only while nobody is connected to it.
+	if _, err := maint.Exec(ctx, "ALTER DATABASE "+pgx.Identifier{name}.Sanitize()+
+		" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false"); err != nil {
+		dropDatabase(serverDSN, name)
+		return fmt.Errorf("mark the template: %w", err)
+	}
+	return nil
 }
 
 // withDefaults fills cfg's empty fields the way tenancy.New does, and

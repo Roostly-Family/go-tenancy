@@ -3,6 +3,20 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.4.0
+
+### Added
+
+- **`tenancytest.NewFromTemplate(tb, tpl, cfg, opts...)`** returns a
+  harness whose database starts as a copy of a template, for a suite
+  whose schema is too large to build again for every test. A
+  `tenancytest.Template` has a `Name` and a `Build`: the harness runs
+  `Build` once per server and `Name`, in whichever process asks first,
+  and every other harness copies the result with `CREATE DATABASE ...
+  TEMPLATE`, grants included. The template stays on the server, so put a
+  hash of the migrations in `Name`. Roles and `ALTER DATABASE` settings
+  are not part of a copy.
+
 ## v0.3.0
 
 ### Added

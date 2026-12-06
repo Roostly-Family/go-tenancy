@@ -51,7 +51,7 @@ func TestResolveServerBootsContainer(t *testing.T) {
 		}
 
 		// And the harness works on it end to end.
-		h, closeDB, err := openDB(ctx, dsn, tenancy.Config{}, nil)
+		h, closeDB, err := openDB(ctx, dsn, tenancy.Config{}, nil, "")
 		if err != nil {
 			t.Fatalf("open a harness database: %v", err)
 		}
