@@ -1,6 +1,92 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Self-contained Renovate configuration for go-tenancy.",
   "extends": [
-    "local>Roostly-Family/renovate-config"
+    "config:recommended",
+    ":semanticCommits",
+    ":semanticCommitTypeAll(chore)",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "timezone": "America/New_York",
+  "schedule": [
+    "* 0-5 * * 1"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "minimumReleaseAge": "3 days",
+  "internalChecksFilter": "strict",
+  "automerge": false,
+  "platformAutomerge": false,
+  "separateMinorPatch": true,
+  "separateMultipleMajor": false,
+  "packageRules": [
+    {
+      "description": "Merged by hand.",
+      "matchUpdateTypes": [
+        "minor",
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "groupName": "minor updates",
+      "groupSlug": "minor-updates"
+    },
+    {
+      "description": "Merged by hand with extra release-age buffer.",
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "patch updates",
+      "groupSlug": "patch-updates",
+      "minimumReleaseAge": "14 days"
+    },
+    {
+      "description": "Docker updates grouped separately from app and workflow updates.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "groupName": "docker updates",
+      "groupSlug": "docker-updates"
+    },
+    {
+      "description": "GitHub Actions version updates grouped separately.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "groupName": "github-actions updates",
+      "groupSlug": "github-actions-updates"
+    },
+    {
+      "description": "Pin GitHub Actions to commit SHAs in a dedicated PR.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "pin",
+        "pinDigest"
+      ],
+      "groupName": "github-actions pin digests",
+      "groupSlug": "github-actions-pin-digests"
+    },
+    {
+      "description": "Opened only after approval on the Dependency Dashboard.",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    }
   ]
 }
