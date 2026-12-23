@@ -16,6 +16,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -713,24 +715,51 @@ func randomSuffix() string {
 // withDatabase rewrites the DSN's database, keeping credentials and
 // parameters. Supports both URL and libpq keyword/value DSNs.
 func withDatabase(dsn, database string) string {
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		panic("tenancytest: parse DSN " + dsn + ": " + err.Error())
-	}
-	cfg.Database = database
-	return cfg.ConnString()
+	return rewriteDSN(dsn, func(u *url.URL) { u.Path = "/" + database })
 }
 
 // withCredentials rewrites the DSN's user and password. Supports both URL
 // and libpq keyword/value DSNs.
 func withCredentials(dsn, user, password string) string {
+	return rewriteDSN(dsn, func(u *url.URL) { u.User = url.UserPassword(user, password) })
+}
+
+// rewriteDSN converts either a postgres:// URL or a libpq keyword/value
+// DSN to a URL, applies mutate, and returns the resulting URL string.
+func rewriteDSN(dsn string, mutate func(*url.URL)) string {
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		mutate(u)
+		return u.String()
+	}
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		panic("tenancytest: parse DSN " + dsn + ": " + err.Error())
 	}
-	cfg.User = user
-	cfg.Password = password
-	return cfg.ConnString()
+	host := cfg.Host
+	if cfg.Port != 0 {
+		host = net.JoinHostPort(host, fmt.Sprint(cfg.Port))
+	}
+	q := url.Values{}
+	for k, v := range cfg.RuntimeParams {
+		q.Set(k, v)
+	}
+	if cfg.TLSConfig == nil && q.Get("sslmode") == "" {
+		q.Set("sslmode", "disable")
+	}
+	u := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.User, cfg.Password),
+		Host:     host,
+		Path:     "/" + cfg.Database,
+		RawQuery: q.Encode(),
+	}
+	if cfg.Port == 0 && strings.HasPrefix(cfg.Host, "/") {
+		q.Set("host", cfg.Host)
+		u.Host = ""
+		u.RawQuery = q.Encode()
+	}
+	mutate(u)
+	return u.String()
 }
 
 // rollbackOptions are the options DB was built with.

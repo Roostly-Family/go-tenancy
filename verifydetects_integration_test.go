@@ -83,7 +83,10 @@ func TestVerifyDetects(t *testing.T) {
 			name: "a partition with a policy of its own USING (true)",
 			setup: func(t *testing.T, schema string) (tenancy.VerifyOptions, *tenancy.DB) {
 				partitioned(t, schema)
-				execSchema(t, nil, []string{`CREATE POLICY open_read ON ` + schema + `.events_a TO tenant_app USING (true)`})
+				execSchema(t, nil, []string{
+					`CREATE POLICY bare_login_deny ON ` + schema + `.events_a AS RESTRICTIVE TO ` + loginRole + ` USING (false) WITH CHECK (false)`,
+					`CREATE POLICY open_read ON ` + schema + `.events_a TO tenant_app USING (true)`,
+				})
 				return tenancy.VerifyOptions{Schemas: []string{schema}}, nil
 			},
 			fails: []want{{tenancy.CheckPolicyUsing, tenancy.RoleTenant, ".events_a"}},
@@ -92,7 +95,10 @@ func TestVerifyDetects(t *testing.T) {
 			name: "a partition with a policy of its own TO PUBLIC",
 			setup: func(t *testing.T, schema string) (tenancy.VerifyOptions, *tenancy.DB) {
 				partitioned(t, schema)
-				execSchema(t, nil, []string{`CREATE POLICY anyone ON ` + schema + `.events_b USING (true)`})
+				execSchema(t, nil, []string{
+					`CREATE POLICY bare_login_deny ON ` + schema + `.events_b AS RESTRICTIVE TO ` + loginRole + ` USING (false) WITH CHECK (false)`,
+					`CREATE POLICY anyone ON ` + schema + `.events_b USING (true)`,
+				})
 				return tenancy.VerifyOptions{Schemas: []string{schema}}, nil
 			},
 			fails: []want{{tenancy.CheckPolicyPublic, "", ".events_b"}},
