@@ -179,13 +179,26 @@ func TestScopeScopesTheCallersTransaction(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 
-	// Before the scope: the caller's own statement, unscoped.
-	var before int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&before); err != nil {
-		t.Fatalf("count before the scope: %v", err)
+	// Before the scope: the caller's own statement, unscoped. Run inside a
+	// savepoint because the bare login has no grant on widgets (SQLSTATE 42501),
+	// which would otherwise abort the transaction before Scope runs.
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		t.Fatalf("savepoint before the scope: %v", err)
 	}
-	if before != 0 {
+	var before int64
+	err = sp.QueryRow(ctx, `SELECT count(*) FROM widgets`).Scan(&before)
+	var beforePgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &beforePgErr) && beforePgErr.Code == "42501":
+		// Expected on a hardened bare login with no table grants.
+	case err != nil:
+		t.Fatalf("count before the scope: %v", err)
+	case before != 0:
 		t.Fatalf("the transaction saw %d widgets before the scope, want 0: an unscoped statement must read no tenant's rows", before)
+	}
+	if err := sp.Rollback(ctx); err != nil {
+		t.Fatalf("rollback savepoint before the scope: %v", err)
 	}
 
 	stx, err := db.Scope(tenancy.WithTenant(ctx, a), tx)
@@ -375,12 +388,24 @@ func TestScopeScopesADatabaseSQLTransaction(t *testing.T) {
 	}
 	defer sqlTx.Rollback()
 
-	var before int64
-	if err := sqlTx.QueryRowContext(ctx, `SELECT count(*) FROM widgets`).Scan(&before); err != nil {
-		t.Fatalf("count before the scope: %v", err)
+	// Before the scope, run inside a savepoint because the bare login has no
+	// grant on widgets (SQLSTATE 42501).
+	if _, err := sqlTx.ExecContext(ctx, `SAVEPOINT before_scope`); err != nil {
+		t.Fatalf("savepoint before the scope: %v", err)
 	}
-	if before != 0 {
+	var before int64
+	err = sqlTx.QueryRowContext(ctx, `SELECT count(*) FROM widgets`).Scan(&before)
+	var beforePgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &beforePgErr) && beforePgErr.Code == "42501":
+		// Expected on a hardened bare login with no table grants.
+	case err != nil:
+		t.Fatalf("count before the scope: %v", err)
+	case before != 0:
 		t.Fatalf("the database/sql transaction saw %d widgets before the scope, want 0", before)
+	}
+	if _, err := sqlTx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT before_scope`); err != nil {
+		t.Fatalf("rollback savepoint before the scope: %v", err)
 	}
 
 	stx, err := db.Scope(tenancy.WithTenant(ctx, a), sqlTxAsPgx{tx: sqlTx})
