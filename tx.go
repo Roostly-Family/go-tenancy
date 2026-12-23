@@ -35,7 +35,7 @@ type Tx struct {
 type pgxTx = pgx.Tx
 
 // Tenant returns the tenant this transaction is scoped to. It is empty for
-// central transactions, which are unscoped by design.
+// the zero Tx.
 func (t Tx) Tenant() TenantID { return t.tenant }
 
 // Commit returns ErrManagedTx for a transaction the package manages (DB.Tx,

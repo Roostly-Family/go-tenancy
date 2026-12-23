@@ -119,8 +119,8 @@ func snippetScope(ctx context.Context, pool *pgxpool.Pool, db *tenancy.DB) error
 	if err != nil {
 		return err
 	}
-	_ = scoped
-	return nil
+	_ = scoped // run tenant queries through scoped
+	return tx.Commit(ctx)
 }
 
 func snippetCentral(ctx context.Context, db *tenancy.DB, userID string) ([]string, error) {

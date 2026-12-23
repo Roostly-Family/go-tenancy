@@ -9,7 +9,6 @@ contributors. See [CONTRIBUTING.md](CONTRIBUTING.md) for full details and
 Before pushing:
 
 ```sh
-gofmt -l .
 go mod tidy -diff
 make lint
 make test
@@ -17,7 +16,25 @@ make vulncheck
 make apidiff
 ```
 
-Use `make test-unit` when Docker is unavailable.
+Use `make test-unit` when Docker is unavailable. Run one test with
+`go test -run TestName ./...` (set `TEST_DATABASE_URL` or `TENANCYTEST_IMAGE`
+to pick the server).
+
+## Code Map & Invariants
+
+- **One scope statement:** `db.scopeStatement` (`db.go`) builds the
+  transaction-local `set_config(..., true)` statement for `Tx`, `Batch`,
+  `Central`, and `Scope` using bind parameters only.
+- **No `tenancy.Tx` escape:** `Central` and `Hooks` receive `managedTx`
+  (`tx.go`), never `tenancy.Tx`. `Scope` refuses `Tx`/`managedTx` and
+  `AfterBegin`/`BeforeCommit` hooks.
+- **Read, then judge:** `verifysnapshot.go` reads the catalog into a
+  snapshot; `verifyrules.go` evaluates pure rules with no DB access. Exact
+  finding strings are pinned by `report_golden_test.go`.
+- **Single-source SQL:** `reference.go` owns the reference role/grant/table
+  SQL; reuse it instead of hand-rolling copies in tests or examples.
+- **Harness coupling:** `tenancytest/tenancytest.go` matches the batch
+  shapes emitted by `db.go` in savepoint rollback mode.
 
 ## Tests
 
@@ -46,6 +63,10 @@ Use `make test-unit` when Docker is unavailable.
 - `make apidiff` compares the tree with the latest release tag. Additions pass;
   breaking changes require a minor version bump and a `### Breaking changes`
   entry in `CHANGELOG.md` naming every affected exported symbol in backticks.
+  **Do not use `## Unreleased`:** `scripts/apidiff.sh` parses the first
+  `## v...` heading.
 - Every consumer-visible change gets a `CHANGELOG.md` entry under the next
-  release heading.
-- Releases are tagged on `main` after CI passes.
+  `## v0.(x+1).0` heading.
+- **Approval gates:** a maintainer decides when to cut/tag a release, accept
+  an incompatible API change, or delete/weaken a test. Never push a release
+  tag on your own.

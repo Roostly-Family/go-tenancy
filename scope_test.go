@@ -574,3 +574,56 @@ func TestScopeForwardsCommitRollbackAndAppliesSettings(t *testing.T) {
 		t.Fatalf("Scope with invalid setting returned %+v, want zero Tx", stx)
 	}
 }
+
+func TestScopeRefusesLifecycleHooksAndNestedTx(t *testing.T) {
+	pool := &scopeSpyPool{}
+	ctx := tenancy.WithTenant(t.Context(), "acme")
+
+	for _, tc := range []struct {
+		name  string
+		hooks tenancy.Hooks
+	}{
+		{"AfterBegin", tenancy.Hooks{AfterBegin: func(context.Context, pgx.Tx, tenancy.Scope) error { return nil }}},
+		{"BeforeCommit", tenancy.Hooks{BeforeCommit: func(context.Context, pgx.Tx, tenancy.Scope) error { return nil }}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &scopeSpyTx{}
+			db := tenancy.New(pool, tenancy.Config{}, tenancy.WithHooks(tc.hooks))
+			if _, err := db.Scope(ctx, tx); err == nil {
+				t.Fatalf("Scope with %s hook returned nil, want error", tc.name)
+			}
+			if len(tx.statements) != 0 {
+				t.Fatalf("Scope with %s hook touched tx: %v", tc.name, tx.statements)
+			}
+		})
+	}
+
+	t.Run("Done hook allowed and not called", func(t *testing.T) {
+		called := false
+		tx := &scopeSpyTx{}
+		db := tenancy.New(pool, tenancy.Config{}, tenancy.WithHooks(tenancy.Hooks{
+			Done: func(context.Context, tenancy.Scope, error) { called = true },
+		}))
+		if _, err := db.Scope(ctx, tx); err != nil {
+			t.Fatalf("Scope with Done hook failed: %v", err)
+		}
+		if called {
+			t.Fatal("Hooks.Done must not run for Scope")
+		}
+	})
+
+	t.Run("nested Scope refused", func(t *testing.T) {
+		raw := &scopeSpyTx{}
+		db := tenancy.New(pool, tenancy.Config{})
+		first, err := db.Scope(ctx, raw)
+		if err != nil {
+			t.Fatalf("first Scope failed: %v", err)
+		}
+		if _, err := db.Scope(tenancy.WithTenant(t.Context(), "globex"), first); err == nil {
+			t.Fatal("second Scope on tenancy.Tx returned nil, want error")
+		}
+		if len(raw.statements) != 1 {
+			t.Fatalf("nested Scope sent %d statements, want only the first 1", len(raw.statements))
+		}
+	})
+}

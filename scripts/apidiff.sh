@@ -140,6 +140,11 @@ if [ -n "$failed" ]; then
 	exit 1
 fi
 if [ -n "$changed" ]; then
+	declared=$(sed -n 's/^## \(v[0-9][0-9.]*\)\([[:space:]].*\)\{0,1\}$/\1/p' CHANGELOG.md 2>/dev/null | head -n 1)
+	if [ -z "$declared" ] || [ "$declared" = "$tag" ]; then
+		echo "apidiff: API changed since $tag, but CHANGELOG.md's first release heading is still '${declared:-none}'; add the next release heading (e.g. ## v0.x.0)" >&2
+		exit 1
+	fi
 	echo "apidiff: compatible with $tag"
 else
 	echo "apidiff: no API change since $tag"

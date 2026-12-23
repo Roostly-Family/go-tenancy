@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestWithSettingsRejectsCaseVariantTenantSetting(t *testing.T) {
@@ -134,7 +135,7 @@ func TestReportAndFindingErrorNilSafe(t *testing.T) {
 func TestVerifyCustomOutcomesAndNilRule(t *testing.T) {
 	s := &snapshot{
 		cfg:   Config{Setting: DefaultSetting, TenantRole: DefaultTenantRole, CentralRole: DefaultCentralRole}.withDefaults(),
-		roles: roleSnapshot{login: roleName{name: "app_user"}, switched: [2]switchedRole{{actingRole: actingRole{name: DefaultTenantRole}}, {actingRole: actingRole{name: DefaultCentralRole}}}},
+		roles: healthyRoles(),
 		catalog: &catalogSnapshot{
 			all: true,
 		},
@@ -151,6 +152,10 @@ func TestVerifyCustomOutcomesAndNilRule(t *testing.T) {
 	}
 	if got["c_warn"] != OutcomeWarn || got["c_err"] != OutcomeError || got["c_pass"] != OutcomePass {
 		t.Fatalf("unexpected custom outcomes: %+v", got)
+	}
+	var fe FindingError
+	if len(e.problems) != 1 || !errors.As(e.problems[0], &fe) || fe.Finding.Check != "c_err" {
+		t.Fatalf("expected only c_err in problems (not OutcomeWarn), got %+v", e.problems)
 	}
 }
 
@@ -204,5 +209,152 @@ func TestHooksDoneReportsPanic(t *testing.T) {
 	}()
 	if !errors.Is(doneErr, errTxPanicked) {
 		t.Fatalf("Hooks.Done err = %v, want %v", doneErr, errTxPanicked)
+	}
+}
+
+func TestViewsLoginOnlyAttribution(t *testing.T) {
+	tbl := &relation{oid: 1, qualified: "public.widgets", display: "public.widgets", kind: kindTable}
+	view := &relation{oid: 2, qualified: "public.widget_view", display: "public.widget_view", kind: kindView, loginReadable: true}
+	for _, server := range []int{140014, 170002} {
+		s := &snapshot{
+			cfg:   Config{Setting: DefaultSetting, TenantRole: DefaultTenantRole, CentralRole: DefaultCentralRole}.withDefaults(),
+			roles: roleSnapshot{server: server, login: roleName{name: "app_user", quoted: "app_user"}, switched: [2]switchedRole{{actingRole: actingRole{name: DefaultTenantRole}}, {actingRole: actingRole{name: DefaultCentralRole}}}},
+			catalog: &catalogSnapshot{
+				all:      true,
+				existing: []string{"public"},
+				rels:     []*relation{tbl, view},
+				byOID:    map[uint32]*relation{1: tbl, 2: view},
+				reaches:  map[uint32][]uint32{2: {1}},
+			},
+		}
+		e := evaluate(s, VerifyOptions{})
+		var found []Finding
+		for _, f := range e.list {
+			if f.Check == CheckViewInvoker && f.Object == "public.widget_view" {
+				found = append(found, f)
+			}
+		}
+		if len(found) != 1 || found[0].Role != RoleLogin || found[0].Outcome != OutcomeFail {
+			t.Fatalf("server %d: got %+v, want single RoleLogin fail", server, found)
+		}
+		if server < 150000 && !strings.Contains(found[0].Message, "NOINHERIT") {
+			t.Fatalf("PG < 15 login-only view fix hint should mention NOINHERIT, got %q", found[0].Message)
+		}
+	}
+}
+
+func TestRuleLargeObjectsGroupedAndDeduplicated(t *testing.T) {
+	var los []largeObjectReach
+	for oid := uint32(1); oid <= 8; oid++ {
+		los = append(los, largeObjectReach{
+			oid:        oid,
+			owner:      roleName{name: "tenant_app", quoted: "tenant_app"},
+			tenantOwns: true,
+			loginOwns:  true,
+		})
+	}
+	s := &snapshot{
+		cfg:   Config{}.withDefaults(),
+		roles: healthyRoles(),
+		catalog: &catalogSnapshot{
+			all:          true,
+			schemas:      []string{"public"},
+			existing:     []string{"public"},
+			byOID:        map[uint32]*relation{},
+			largeObjects: los,
+		},
+	}
+	e := evaluate(s, VerifyOptions{})
+	var lo []Finding
+	for _, f := range e.list {
+		if f.Check == CheckLargeObjectPrivilege {
+			lo = append(lo, f)
+		}
+	}
+	if len(lo) != 1 || lo[0].Outcome != OutcomeFail || !strings.Contains(lo[0].Message, "8 large objects") || !strings.Contains(lo[0].Message, "e.g. oids 1, 2, 3, 4, 5, ...") {
+		t.Fatalf("expected 1 grouped finding for 8 large objects, got %+v", lo)
+	}
+
+	// Same role for tenant and login emits only one OutcomePass.
+	sPass := &snapshot{
+		cfg:   Config{TenantRole: "shared_role"}.withDefaults(),
+		roles: roleSnapshot{server: 170002, login: roleName{name: "shared_role", quoted: "shared_role"}, switched: [2]switchedRole{{actingRole: actingRole{name: "shared_role"}}, {actingRole: actingRole{name: DefaultCentralRole}}}},
+		catalog: &catalogSnapshot{
+			all:      true,
+			schemas:  []string{"public"},
+			existing: []string{"public"},
+			byOID:    map[uint32]*relation{},
+		},
+	}
+	ePass := evaluate(sPass, VerifyOptions{})
+	passCount := 0
+	for _, f := range ePass.list {
+		if f.Check == CheckLargeObjectPrivilege && f.Outcome == OutcomePass {
+			passCount++
+		}
+	}
+	if passCount != 1 {
+		t.Fatalf("expected 1 deduplicated pass when tenantRole == loginRole, got %d", passCount)
+	}
+}
+
+func TestVerifyAllRejectsTablesWithSchemasOrShared(t *testing.T) {
+	db := New(&fakePool{}, Config{})
+	if _, err := db.VerifyAllWithReport(context.Background(), VerifyOptions{Tables: []string{"widgets"}, Schemas: []string{"public"}}); err == nil {
+		t.Fatal("expected error combining Tables and Schemas")
+	}
+	if _, err := db.VerifyAllWithReport(context.Background(), VerifyOptions{Tables: []string{"widgets"}, Shared: []string{"tenants"}}); err == nil {
+		t.Fatal("expected error combining Tables and Shared")
+	}
+}
+
+type failingSavepointTx struct {
+	fakeTx
+	failRollback bool
+}
+
+func (t *failingSavepointTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if t.failRollback && strings.HasPrefix(sql, "ROLLBACK TO SAVEPOINT") {
+		return pgconn.CommandTag{}, errors.New("connection lost")
+	}
+	return t.fakeTx.Exec(ctx, sql, args...)
+}
+
+func TestRunRulesGuardsEmitAndStopsOnRollbackError(t *testing.T) {
+	var leakedEmit func(Finding)
+	var ops []string
+	secondRan := false
+	tx := &failingSavepointTx{fakeTx: fakeTx{ops: &ops}, failRollback: true}
+	s := &snapshot{
+		cfg:     Config{}.withDefaults(),
+		roles:   healthyRoles(),
+		catalog: &catalogSnapshot{all: true, byOID: map[uint32]*relation{}},
+	}
+	s.runRules(context.Background(), tx, []Rule{
+		{
+			Check: "r1",
+			Run: func(_ context.Context, _ *Catalog, _ pgx.Tx, emit func(Finding)) error {
+				leakedEmit = emit
+				return errors.New("rule boom")
+			},
+		},
+		{
+			Check: "r2",
+			Run: func(_ context.Context, _ *Catalog, _ pgx.Tx, _ func(Finding)) error {
+				secondRan = true
+				return nil
+			},
+		},
+	})
+	if secondRan {
+		t.Fatal("second rule must not run after ROLLBACK TO SAVEPOINT fails")
+	}
+	before := len(s.custom)
+	leakedEmit(Finding{Check: "r1", Outcome: OutcomeFail, Message: "late"})
+	if len(s.custom) != before {
+		t.Fatal("emit called after Rule.Run returned must be ignored")
+	}
+	if len(s.custom) != 1 || !strings.Contains(s.custom[0].err.Error(), "rollback to savepoint failed") {
+		t.Fatalf("unexpected custom findings: %+v", s.custom)
 	}
 }

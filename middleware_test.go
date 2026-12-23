@@ -282,11 +282,11 @@ func TestMiddlewareSetsVary(t *testing.T) {
 		}
 	})
 
-	t.Run("default 404 and 500 carry no Vary", func(t *testing.T) {
+	t.Run("default 404 and 500 carry Vary", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		Middleware(Header("X-Tenant-ID"))(okHandler).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
-		if w.Code != http.StatusNotFound || w.Header().Get("Vary") != "" {
-			t.Fatalf("default 404: code=%d vary=%q, want 404 and empty", w.Code, w.Header().Get("Vary"))
+		if w.Code != http.StatusNotFound || w.Header().Get("Vary") != "X-Tenant-ID" {
+			t.Fatalf("default 404: code=%d vary=%q, want 404 and X-Tenant-ID", w.Code, w.Header().Get("Vary"))
 		}
 
 		w500 := httptest.NewRecorder()
@@ -295,8 +295,32 @@ func TestMiddlewareSetsVary(t *testing.T) {
 			r.Header.Set("X-Tenant-ID", "acme")
 			return r
 		}())
-		if w500.Code != http.StatusInternalServerError || w500.Header().Get("Vary") != "" {
-			t.Fatalf("default 500: code=%d vary=%q, want 500 and empty", w500.Code, w500.Header().Get("Vary"))
+		if w500.Code != http.StatusInternalServerError || w500.Header().Get("Vary") != "X-Tenant-ID" {
+			t.Fatalf("default 500: code=%d vary=%q, want 500 and X-Tenant-ID", w500.Code, w500.Header().Get("Vary"))
+		}
+	})
+
+	t.Run("1xx response keeps Vary merging open", func(t *testing.T) {
+		h := Middleware(Header("X-Tenant-ID"))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Set("Vary", "Accept-Language")
+			w.WriteHeader(http.StatusOK)
+		}))
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Tenant-ID", "acme")
+		h.ServeHTTP(w, r)
+		if got := w.Header().Get("Vary"); got != "Accept-Language, X-Tenant-ID" {
+			t.Fatalf("Vary after 103 = %q, want %q", got, "Accept-Language, X-Tenant-ID")
+		}
+	})
+
+	t.Run("empty header names are skipped", func(t *testing.T) {
+		h := Middleware(customVaryResolver{vary: []string{"", "   "}, id: "acme"})(okHandler)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if _, present := w.Header()["Vary"]; present {
+			t.Fatalf("Vary header should not be set for blank names, got %q", w.Header().Values("Vary"))
 		}
 	})
 

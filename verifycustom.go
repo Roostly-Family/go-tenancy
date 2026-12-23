@@ -132,16 +132,28 @@ func (s *snapshot) runRules(ctx context.Context, tx pgx.Tx, rules []Rule) {
 				continue
 			}
 		}
+		done := false
 		emit := func(f Finding) {
+			if done {
+				return
+			}
 			if f.Check == "" {
 				f.Check = rule.Check
 			}
 			s.custom = append(s.custom, customFinding{Finding: f})
 		}
-		if err := rule.Run(ctx, c, tx, emit); err != nil {
+		err := rule.Run(ctx, c, tx, emit)
+		done = true
+		if err != nil {
 			if tx != nil {
-				_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+ruleSavepoint)
-				_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+ruleSavepoint)
+				if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+ruleSavepoint); rollbackErr != nil {
+					s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: %v (and rollback to savepoint failed: %w)", rule.Check, err, rollbackErr)})
+					return
+				}
+				if _, releaseErr := tx.Exec(ctx, "RELEASE SAVEPOINT "+ruleSavepoint); releaseErr != nil {
+					s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: %v (and release savepoint failed: %w)", rule.Check, err, releaseErr)})
+					return
+				}
 			}
 			s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: %w", rule.Check, err)})
 			continue

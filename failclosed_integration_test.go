@@ -15,12 +15,12 @@ import (
 	"github.com/Roostly-Family/go-tenancy"
 )
 
-// These are the fail-closed probes of roadmap 0.2.12: what the reference
-// schema does when code inside a tenant transaction undoes its scope —
-// RESET ROLE, RESET of the tenant setting — or when the catalog gives a
-// connection a default for either, and what tx.LargeObjects() isolates.
-// Each test states what PostgreSQL 17.12 does, closed or open, and the
-// Security notes of the README say the same.
+// These are the fail-closed probes: what the reference schema does when
+// code inside a tenant transaction undoes its scope — RESET ROLE, RESET of
+// the tenant setting — or when the catalog gives a connection a default
+// for either, and what tx.LargeObjects() isolates. Each test states what
+// PostgreSQL 17.12 does, closed or open, and the Security notes of the
+// README say the same.
 
 // seen is what a tenant transaction sees of a table after a statement ran
 // inside it: every row, its own tenant's and another tenant's; and as

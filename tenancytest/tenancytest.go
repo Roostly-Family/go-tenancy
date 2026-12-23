@@ -365,7 +365,7 @@ func (d *DB) TenantExec(tb testing.TB, tenant tenancy.TenantID, sql string, args
 	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		return fmt.Errorf("%s: %s", pgErr.Code, pgErr.Message)
+		return fmt.Errorf("%s: %w", pgErr.Code, pgErr)
 	}
 	return err
 }
@@ -413,9 +413,9 @@ func (d *DB) CentralString(tb testing.TB, sql string, args ...any) string {
 // All transactions share one connection, so tests that need concurrent
 // transactions (leak detectors, pool behavior) must use the harness's
 // real pool instead. Transaction options are ignored in rollback mode.
-// A DB built with tenancy.WithCentralPool runs its central transactions
-// on that pool, outside the outer transaction: they neither see what the
-// savepoints wrote nor are rolled back.
+// tenancytest does not support tenancy.WithCentralPool yet (its defaults
+// populate Config.CentralRole, which tenancy.New rejects with
+// WithCentralPool).
 func (d *DB) Rollback(tb testing.TB) *tenancy.DB {
 	tb.Helper()
 

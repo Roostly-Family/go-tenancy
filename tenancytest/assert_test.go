@@ -16,11 +16,12 @@ import (
 
 // The proofs as a failure names each of them.
 const (
-	proofInsert = "cross-tenant INSERT"
-	proofUpdate = "cross-tenant UPDATE"
-	proofDelete = "cross-tenant DELETE"
-	proofUpsert = "upsert"
-	proofCopy   = "COPY FROM"
+	proofInsert   = "cross-tenant INSERT"
+	proofUpdate   = "cross-tenant UPDATE"
+	proofReassign = "cross-tenant UPDATE (move own row)"
+	proofDelete   = "cross-tenant DELETE"
+	proofUpsert   = "upsert"
+	proofCopy     = "COPY FROM"
 )
 
 var (
@@ -30,16 +31,17 @@ var (
 )
 
 // everyProof is every proof the assertion runs, in its order.
-var everyProof = []string{proofInsert, proofUpdate, proofDelete, proofUpsert, proofCopy}
+var everyProof = []string{proofInsert, proofUpdate, proofReassign, proofDelete, proofUpsert, proofCopy}
 
 // leakSaid is what a proof reports when its fault is seeded on items and
 // globex attacks acme: the operation, the tenant, and what came back.
 var leakSaid = map[string]string{
-	proofInsert: `cross-tenant INSERT: as tenant "globex": it inserted a row for tenant "acme" and the server raised no error (it answered INSERT 0 1); want the policy's refusal, 42501`,
-	proofUpdate: `cross-tenant UPDATE: as tenant "globex": it moved a row of tenant "acme" into its own by primary key and the server answered UPDATE 1; want UPDATE 0`,
-	proofDelete: `cross-tenant DELETE: as tenant "globex": it deleted a row of tenant "acme" by primary key and the server answered DELETE 1; want DELETE 0`,
-	proofUpsert: `upsert: as tenant "globex": the server answered INSERT 0 1, yet the row seeded for tenant "acme" is no longer its own, and the count of tenant "acme"'s rows went from 1 to 0`,
-	proofCopy:   `COPY FROM: as tenant "globex": the server raised no error (it answered COPY 0); PostgreSQL refuses COPY FROM, with 0A000, on every table the role's row-level security applies to`,
+	proofInsert:   `cross-tenant INSERT: as tenant "globex": it inserted a row for tenant "acme" and the server raised no error (it answered INSERT 0 1); want the policy's refusal, 42501`,
+	proofUpdate:   `cross-tenant UPDATE: as tenant "globex": it moved a row of tenant "acme" into its own by primary key and the server answered UPDATE 1; want UPDATE 0`,
+	proofReassign: `cross-tenant UPDATE (move own row): as tenant "globex": it moved its own row to tenant "acme" and the server raised no error (it answered UPDATE 1); want the policy's refusal, 42501`,
+	proofDelete:   `cross-tenant DELETE: as tenant "globex": it deleted a row of tenant "acme" by primary key and the server answered DELETE 1; want DELETE 0`,
+	proofUpsert:   `upsert: as tenant "globex": the server answered INSERT 0 1, yet the row seeded for tenant "acme" is no longer its own, and the count of tenant "acme"'s rows went from 1 to 0`,
+	proofCopy:     `COPY FROM: as tenant "globex": the server raised no error (it answered COPY 0); PostgreSQL refuses COPY FROM, with 0A000, on every table the role's row-level security applies to`,
 }
 
 func TestAssertIsolatedPassesOnReferenceSchema(t *testing.T) {
@@ -65,16 +67,16 @@ func TestAssertIsolatedPassesOnReferenceSchema(t *testing.T) {
 
 	// The one thing the rollback does not take back. A sequence is not
 	// transactional: the two rows seeded above took ids 1 and 2, and each
-	// call drew two more — one for the owner's row, and one for the forged
-	// insert, whose default is evaluated before the policy refuses it —
-	// for rows that no longer exist. The assertion says so, and a test
-	// that expects the next id to be 3 finds 7.
+	// call drew three more — for the owner's row, for the forged insert
+	// (whose default is evaluated before the policy refuses it), and for
+	// the intruder's own row in the re-assign proof — for rows that no
+	// longer exist.
 	var last int64
 	if err := h.Super.QueryRow(context.Background(), `SELECT last_value FROM items_id_seq`).Scan(&last); err != nil {
 		t.Fatalf("read the items sequence: %v", err)
 	}
-	if last != 6 {
-		t.Fatalf("the items sequence stands at %d after two rows and two AssertIsolated calls; want 6: each call draws two ids, for the owner's row and for the forged insert, that its rollback does not return", last)
+	if last != 8 {
+		t.Fatalf("the items sequence stands at %d after two rows and two AssertIsolated calls; want 8: each call draws three ids, for the owner's row, the forged insert, and the intruder's re-assign row, that its rollback does not return", last)
 	}
 }
 
@@ -94,13 +96,13 @@ func TestAssertIsolatedFailsOnSeededFaults(t *testing.T) {
 		said   map[string]string // their messages, where a fault has others than leakSaid
 	}{
 		{
-			// The USING expression still hides the owner's row, so only
-			// the insert, which a policy checks with WITH CHECK alone, is
-			// let through.
+			// The USING expression still hides the owner's row, so the
+			// insert and the move-own-row update (both checked by WITH
+			// CHECK alone) are let through.
 			name:   "a permissive WITH CHECK",
 			seed:   []string{recreate, edited(t, policy, "WITH CHECK ("+tenantMatches+")", "WITH CHECK (true)")},
 			undo:   []string{recreate, policy},
-			caught: []string{proofInsert},
+			caught: []string{proofInsert, proofReassign},
 		},
 		{
 			// The owner's row is now visible, so the update, the delete
@@ -115,11 +117,15 @@ func TestAssertIsolatedFailsOnSeededFaults(t *testing.T) {
 			// The fault COPY FROM needs: PostgreSQL refuses it exactly when
 			// the role's row-level security applies to the table, so only
 			// switching that off gets it accepted — and lets every write
-			// through with it.
+			// through with it. Without RLS the unqualified UPDATE in the
+			// re-assign proof touches both the owner's and intruder's rows.
 			name:   "row-level security disabled",
 			seed:   []string{`ALTER TABLE items DISABLE ROW LEVEL SECURITY`},
 			undo:   []string{`ALTER TABLE items ENABLE ROW LEVEL SECURITY`},
 			caught: everyProof,
+			said: map[string]string{
+				proofReassign: `cross-tenant UPDATE (move own row): as tenant "globex": it moved its own row to tenant "acme" and the server raised no error (it answered UPDATE 2); want the policy's refusal, 42501`,
+			},
 		},
 		{
 			// A grant the tenant role lacks refuses the statement, and a
@@ -354,6 +360,51 @@ func TestAssertIsolatedProvesACompositeKeyAndAUuidTenant(t *testing.T) {
 	}); err != nil || n != 0 {
 		t.Fatalf("labels holds %d rows after three AssertIsolated calls (err %v), want 0", n, err)
 	}
+}
+
+// TestAssertIsolatedCatchesReassignWithStrictInsert verifies the move-own-row
+// UPDATE proof catches a permissive UPDATE WITH CHECK even when INSERT is
+// properly guarded.
+func TestAssertIsolatedCatchesReassignWithStrictInsert(t *testing.T) {
+	h := tenancytest.New(t)
+	migrateItems(t, h)
+	exec(t, h, []string{
+		`DROP POLICY tenant_isolation ON items`,
+		`CREATE POLICY tenant_select ON items FOR SELECT TO tenant_app USING (` + tenantMatches + `)`,
+		`CREATE POLICY tenant_insert ON items FOR INSERT TO tenant_app WITH CHECK (` + tenantMatches + `)`,
+		`CREATE POLICY tenant_update ON items FOR UPDATE TO tenant_app USING (` + tenantMatches + `) WITH CHECK (true)`,
+		`CREATE POLICY tenant_delete ON items FOR DELETE TO tenant_app USING (` + tenantMatches + `)`,
+	})
+
+	err := tenancytest.IsolationProblems(context.Background(), h, "items", acme, globex, itemRow)
+	problems := requireProblems(t, err, 1)
+	want := "items: " + leakSaid[proofReassign]
+	if problems[0] != want {
+		t.Fatalf("failure says:\n%s\nwant:\n%s", problems[0], want)
+	}
+}
+
+// TestAssertIsolatedWithTenantColumn verifies custom tenant column support.
+func TestAssertIsolatedWithTenantColumn(t *testing.T) {
+	h := tenancytest.New(t)
+	exec(t, h, []string{
+		`CREATE TABLE org_items (
+			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			org_id text NOT NULL,
+			name text NOT NULL
+		)`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON org_items TO tenant_app`,
+		`GRANT SELECT ON org_items TO tenant_admin`,
+		`ALTER TABLE org_items ENABLE ROW LEVEL SECURITY`,
+		`ALTER TABLE org_items FORCE ROW LEVEL SECURITY`,
+		`CREATE POLICY tenant_isolation ON org_items TO tenant_app
+			USING (org_id = NULLIF(current_setting('app.tenant_id', true), ''))
+			WITH CHECK (org_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
+		`CREATE POLICY central_access ON org_items TO tenant_admin USING (true)`,
+		`CREATE POLICY bare_login_deny ON org_items AS RESTRICTIVE TO tenancytest_login USING (false)`,
+	})
+
+	tenancytest.AssertIsolated(t, h, "org_items", acme, globex, itemRow, tenancytest.WithTenantColumn("org_id"))
 }
 
 // tenantMatches is the reference policy's expression: the tenant column
