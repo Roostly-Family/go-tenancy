@@ -674,7 +674,6 @@ func TestVerifyAllPartitionsWithoutDirectGrants(t *testing.T) {
 func TestVerifyAllReportsANonLeakingViewToo(t *testing.T) {
 	requireDB(t)
 	const schema = "verify_views_owner"
-	const owner = "verify_views_owner_role"
 	// Created before the schema, so its cleanup runs after the schema's
 	// and finds the role owning nothing.
 	execSchema(t,

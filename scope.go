@@ -68,6 +68,9 @@ func (db *DB) Scope(ctx context.Context, tx pgx.Tx) (Tx, error) {
 	if err != nil {
 		return Tx{}, err
 	}
+	if err := db.checkTenantGuard(ctx, tenant); err != nil {
+		return Tx{}, err
+	}
 	if db.opts.hooks.AfterBegin != nil || db.opts.hooks.BeforeCommit != nil {
 		return Tx{}, errScopeHooks
 	}

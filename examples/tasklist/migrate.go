@@ -27,8 +27,10 @@ var baseStatements = []string{
 	// The control plane: central tables, readable through the central role.
 	`CREATE TABLE IF NOT EXISTS tenants (
 		id text PRIMARY KEY,
-		name text NOT NULL
+		name text NOT NULL,
+		status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended'))
 	)`,
+	`ALTER TABLE tenants ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active'`,
 	`CREATE TABLE IF NOT EXISTS members (
 		tenant_id text NOT NULL REFERENCES tenants(id),
 		user_id text NOT NULL,

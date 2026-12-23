@@ -257,10 +257,13 @@ func describeProofTable(ctx context.Context, h *DB, table, tenantColumn string, 
 		c, ok := t.columns[column]
 		switch {
 		case !ok:
+			//lint:ignore ST1005 refers to the Row parameter name
 			return nil, fmt.Errorf("Row names column %q, which the table does not have", column)
 		case column == tenantColumn:
+			//lint:ignore ST1005 refers to the Row parameter name
 			return nil, fmt.Errorf("Row names %s; the two tenants supply it", column)
 		case c.generated:
+			//lint:ignore ST1005 refers to the Row parameter name
 			return nil, fmt.Errorf("Row names column %q, which the table generates; leave it out", column)
 		}
 		t.row = append(t.row, column)

@@ -41,7 +41,7 @@ func TestTenantIsolationBehindPgBouncer(t *testing.T) {
 	// testcontainers' own discovery returns an error when no daemon
 	// answers — so the reachability distinction is a checked fact, not an
 	// inference from the shape of a later error.
-	if _, err := testcontainers.NewDockerClient(); err != nil {
+	if _, err := testcontainers.NewDockerClientWithOpts(ctx); err != nil {
 		t.Skipf("Docker daemon unreachable (%v); cannot run the pgbouncer topology", err)
 	}
 
@@ -266,5 +266,115 @@ func connectWithRetry(t *testing.T, dsn string, timeout time.Duration) *pgxpool.
 			t.Fatalf("connect to %s: %v", dsn, lastErr)
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// TestPgBouncerWithoutPreparedStatements runs the isolation check behind
+// PgBouncer 1.26.1 with max_prepared_statements = 0, recording whether
+// pgx's default extended protocol fails and proving QueryExecModeExec
+// works cleanly with full isolation.
+func TestPgBouncerWithoutPreparedStatements(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	if _, err := testcontainers.NewDockerClientWithOpts(ctx); err != nil {
+		t.Skipf("Docker daemon unreachable (%v); cannot run the pgbouncer topology", err)
+	}
+	u, err := url.Parse(superDSN)
+	if err != nil {
+		t.Fatalf("parse super DSN: %v", err)
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	iniPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
+	ini := fmt.Sprintf(`[databases]
+%[1]s = host=host.docker.internal port=%[2]s user=%[3]s password=%[4]s
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = trust
+auth_file = /etc/pgbouncer/userlist.txt
+pool_mode = transaction
+max_client_conn = 50
+default_pool_size = 2
+max_prepared_statements = 0
+`, dbName, u.Port(), tenancytest.Login, tenancytest.LoginPassword)
+	if err := os.WriteFile(iniPath, []byte(ini), 0o644); err != nil {
+		t.Fatalf("write pgbouncer.ini: %v", err)
+	}
+	userlistPath := filepath.Join(t.TempDir(), "userlist.txt")
+	if err := os.WriteFile(userlistPath, []byte(fmt.Sprintf("%q %q\n", tenancytest.Login, tenancytest.LoginPassword)), 0o644); err != nil {
+		t.Fatalf("write userlist.txt: %v", err)
+	}
+	pb, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        pgbouncerImage,
+			ExposedPorts: []string{"6432/tcp"},
+			Files: []testcontainers.ContainerFile{
+				{HostFilePath: iniPath, ContainerFilePath: "/etc/pgbouncer/pgbouncer.ini", FileMode: 0o644},
+				{HostFilePath: userlistPath, ContainerFilePath: "/etc/pgbouncer/userlist.txt", FileMode: 0o644},
+			},
+			HostConfigModifier: func(hc *container.HostConfig) {
+				hc.ExtraHosts = append(hc.ExtraHosts, "host.docker.internal:host-gateway")
+			},
+			WaitingFor: wait.ForListeningPort("6432/tcp").WithStartupTimeout(30 * time.Second),
+		},
+		Started: true,
+	})
+	if err != nil {
+		t.Fatalf("start pgbouncer container: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = pb.Terminate(context.Background(), testcontainers.StopTimeout(2*time.Second))
+	})
+	mapped, err := pb.MappedPort(ctx, "6432")
+	if err != nil {
+		t.Fatalf("mapped port: %v", err)
+	}
+
+	// Default extended protocol fails or warns when max_prepared_statements = 0
+	// once two queries reuse pooled server connections.
+	defaultDSN := fmt.Sprintf("postgres://%s:%s@localhost:%s/%s?sslmode=disable",
+		url.QueryEscape(tenancytest.Login), url.QueryEscape(tenancytest.LoginPassword), mapped.Port(), dbName)
+	defaultPool := connectWithRetry(t, defaultDSN, 15*time.Second)
+	defer defaultPool.Close()
+	defaultDB := tenancy.New(defaultPool, tenancy.Config{})
+	a, b := uniqueTenant(t, "pb0a"), uniqueTenant(t, "pb0b")
+	var extErr error
+	for range 4 {
+		extErr = defaultDB.Tx(tenancy.WithTenant(ctx, a), func(tx tenancy.Tx) error {
+			var n int64
+			return tx.QueryRow(ctx, `SELECT count(*) FROM widgets WHERE tenant_id = $1`, string(a)).Scan(&n)
+		})
+		if extErr != nil {
+			break
+		}
+	}
+	t.Logf("max_prepared_statements=0 default extended protocol err: %v", extErr)
+
+	// QueryExecModeExec (unnamed prepared statements) succeeds and isolates.
+	execCfg, err := pgxpool.ParseConfig(defaultDSN)
+	if err != nil {
+		t.Fatalf("parse exec DSN: %v", err)
+	}
+	execCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	execPool, err := pgxpool.NewWithConfig(ctx, execCfg)
+	if err != nil {
+		t.Fatalf("connect exec pool: %v", err)
+	}
+	defer execPool.Close()
+	execDB := tenancy.New(execPool, tenancy.Config{})
+	for _, ten := range []tenancy.TenantID{a, b} {
+		if err := execDB.Tx(tenancy.WithTenant(ctx, ten), func(tx tenancy.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO widgets (tenant_id, name) VALUES ($1, 'pb0')`, string(ten))
+			return err
+		}); err != nil {
+			t.Fatalf("QueryExecModeExec insert for %q: %v", ten, err)
+		}
+	}
+	var seen int64
+	if err := execDB.Tx(tenancy.WithTenant(ctx, a), func(tx tenancy.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM widgets WHERE tenant_id IN ($1, $2)`, string(a), string(b)).Scan(&seen)
+	}); err != nil || seen != 1 {
+		t.Fatalf("QueryExecModeExec tenant a saw %d rows (err %v), want 1", seen, err)
 	}
 }

@@ -27,6 +27,10 @@ import (
 //
 // A resolver that reads the tenant from a request header should also
 // implement Varyer, so shared caches are told.
+//
+// Resolver is a frozen one-method interface: no method will be added after
+// v1.0.0. Future capabilities arrive only through separate optional
+// interfaces (like Varyer) detected by type assertion.
 type Resolver interface {
 	ResolveTenant(r *http.Request) (TenantID, error)
 }
@@ -122,6 +126,9 @@ func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error)
 // tenant reaches the database. Without that, any client can read any
 // tenant's data by sending its identifier.
 func Header(name string) Resolver {
+	if strings.TrimSpace(name) == "" {
+		panic("tenancy: Header called with an empty name")
+	}
 	return varyingResolverFunc{
 		ResolverFunc: func(r *http.Request) (TenantID, error) {
 			return TenantID(r.Header.Get(name)), nil
@@ -138,6 +145,9 @@ func Header(name string) Resolver {
 // Cookies are client-readable and client-settable: unless your application
 // signs the value, wrap Cookie in Validating like Header.
 func Cookie(name string) Resolver {
+	if strings.TrimSpace(name) == "" {
+		panic("tenancy: Cookie called with an empty name")
+	}
 	return varyingResolverFunc{
 		ResolverFunc: func(r *http.Request) (TenantID, error) {
 			c, err := r.Cookie(name)
@@ -165,6 +175,9 @@ func Cookie(name string) Resolver {
 // tenant reaches the database. Without that, any client can read any
 // tenant's data by sending its identifier.
 func QueryParam(name string) Resolver {
+	if strings.TrimSpace(name) == "" {
+		panic("tenancy: QueryParam called with an empty name")
+	}
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		// Not r.URL.Query(): it drops the pairs it cannot decode and hands
 		// back the rest, so a first value that does not decode would let a
@@ -220,6 +233,9 @@ func Subdomain(domain string) Resolver {
 // path value exists: PathParam mounted that way declines, and the request
 // gets the uniform 404.
 func PathParam(name string) Resolver {
+	if strings.TrimSpace(name) == "" {
+		panic("tenancy: PathParam called with an empty name")
+	}
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		return TenantID(r.PathValue(name)), nil
 	})

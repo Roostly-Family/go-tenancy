@@ -38,6 +38,64 @@ func TestRewriteDSNPreservesLibpqTLSParams(t *testing.T) {
 	}
 }
 
+func TestRewriteDSNRoundTripSpecialCharsAndIPv6(t *testing.T) {
+	cases := []struct {
+		name     string
+		dsn      string
+		wantHost string
+		wantUser string
+		wantPass string
+		wantDB   string
+	}{
+		{
+			name:     "special chars in credentials",
+			dsn:      "postgres://user%2B1:p%23ss%2B%25%40word@127.0.0.1:5432/orig?sslmode=disable",
+			wantHost: "127.0.0.1",
+			wantUser: "user+1",
+			wantPass: "p#ss+%@word",
+			wantDB:   "nextdb",
+		},
+		{
+			name:     "ipv6 URL",
+			dsn:      "postgres://app:secret@[::1]:5433/orig?sslmode=disable",
+			wantHost: "::1",
+			wantUser: "app",
+			wantPass: "secret",
+			wantDB:   "nextdb",
+		},
+		{
+			name:     "ipv6 keyword DSN",
+			dsn:      "host=::1 port=5434 user=app password='p#1 +2' dbname=orig sslmode=disable",
+			wantHost: "::1",
+			wantUser: "app",
+			wantPass: "p#1 +2",
+			wantDB:   "nextdb",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withDatabase(tc.dsn, tc.wantDB)
+			u, err := url.Parse(got)
+			if err != nil {
+				t.Fatalf("url.Parse(%q): %v", got, err)
+			}
+			if u.Hostname() != tc.wantHost {
+				t.Fatalf("host = %q, want %q", u.Hostname(), tc.wantHost)
+			}
+			if u.Path != "/"+tc.wantDB {
+				t.Fatalf("db path = %q, want /%s", u.Path, tc.wantDB)
+			}
+			if u.User.Username() != tc.wantUser {
+				t.Fatalf("user = %q, want %q", u.User.Username(), tc.wantUser)
+			}
+			pass, _ := u.User.Password()
+			if pass != tc.wantPass {
+				t.Fatalf("password = %q, want %q", pass, tc.wantPass)
+			}
+		})
+	}
+}
+
 func writeSelfSignedCA(t *testing.T, path string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

@@ -109,15 +109,30 @@ func (s *TaskStore) TenantsForUser(ctx context.Context, user string) ([]Tenant, 
 }
 
 // IsMember answers the membership question both the picker and the
-// middleware ask.
+// middleware ask: an active membership in an active tenant.
 func (s *TaskStore) IsMember(ctx context.Context, user string, tenant tenancy.TenantID) (bool, error) {
 	var member bool
 	err := s.db.Central(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
-			`SELECT EXISTS (SELECT 1 FROM members WHERE user_id = $1 AND tenant_id = $2)`,
+			`SELECT EXISTS (
+				SELECT 1 FROM members m
+				JOIN tenants t ON t.id = m.tenant_id
+				WHERE m.user_id = $1 AND m.tenant_id = $2 AND t.status = 'active'
+			)`,
 			user, string(tenant)).Scan(&member)
 	})
 	return member, err
+}
+
+// IsActive reports whether tenant exists and has status 'active'.
+func (s *TaskStore) IsActive(ctx context.Context, tenant tenancy.TenantID) (bool, error) {
+	var active bool
+	err := s.db.Central(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1 AND status = 'active')`,
+			string(tenant)).Scan(&active)
+	})
+	return active, err
 }
 
 // checkMembership is what the tenancy.Validating hook asks: whether user,

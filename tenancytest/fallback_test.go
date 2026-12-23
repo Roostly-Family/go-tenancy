@@ -30,7 +30,7 @@ func TestResolveServerBootsContainer(t *testing.T) {
 	t.Run("no DSN boots a throwaway server", func(t *testing.T) {
 		// This is the default path: without a reachable Docker daemon
 		// there is no test database, which is a failure, not a skip.
-		if _, err := testcontainers.NewDockerClient(); err != nil {
+		if _, err := testcontainers.NewDockerClientWithOpts(ctx); err != nil {
 			t.Fatalf("Docker daemon unreachable (%v); cannot boot the throwaway server", err)
 		}
 		ctx := t.Context()

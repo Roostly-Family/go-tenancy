@@ -36,13 +36,15 @@ jobs:
         with:
           go-version: stable
       - run: |
-          for mod in . tenancytest integration examples; do
+          for mod in . tenancytest integration examples examples/routers examples/river; do
             (cd "$mod" && go mod download)
           done
       # go.mod and go.sum say exactly what the code needs.
       - run: make tidy-diff
       - run: make lint
       - run: make test-unit
+      - run: make test-cover
+        if: matrix.go == 'stable'
 
   test:
     runs-on: ubuntu-latest
@@ -65,7 +67,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: |
-          for mod in . tenancytest integration examples; do
+          for mod in . tenancytest integration examples examples/routers examples/river; do
             (cd "$mod" && go mod download)
           done
       # `make test` starts a throwaway PostgreSQL per test binary
@@ -74,6 +76,8 @@ jobs:
       # Keep the benchmarks compiling and running; full timing runs stay
       # local (make bench-stat) where the hardware is known.
       - run: make bench BENCHTIME=10x
+        if: matrix.postgres == '19'
+      - run: make check-allocs
         if: matrix.postgres == '19'
       # A short fuzz session keeps the tenant-ID property under continuous
       # search; its seed corpus already runs in `make test`.
@@ -94,7 +98,7 @@ jobs:
         with:
           go-version: stable
       - run: |
-          for mod in . tenancytest integration examples; do
+          for mod in . tenancytest integration examples examples/routers examples/river; do
             (cd "$mod" && go mod download)
           done
       - run: make vulncheck

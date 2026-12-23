@@ -3,6 +3,38 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.9.0
+
+### Added
+
+- **`WithTenantGuard(fn)`** (`TEN-4`): optional guard run after
+  `FromContext` succeeds and before touching the pool across `Tx`,
+  `TxWithOptions`, `Batch`, `ReadOnlyBatch`, `Scope`, and `ForEachTenant`.
+- **`WithCentralGate(fn)`, `WithActor`, and `ActorFromContext`** (`TEN-5`):
+  optional gate invoked before `Central`, `CentralWithOptions`,
+  `CentralBatch`, and `CentralReadOnlyBatch` (never on tenant paths).
+- **`tenancyslog` subpackage** (`TEN-12`): zero-dependency `slog.Handler`
+  wrapper emitting a bounded, printable tenant attribute when present.
+- **`VERSIONING.md`** (`TEN-23`) and frozen one-method interface docs on
+  `Pool` and `Resolver` (`TEN-2`).
+- **Runnable examples & docs** (`TEN-6`, `TEN-9`–`TEN-11`, `TEN-19`–`TEN-21`,
+  `TEN-24`): `examples/routers` (Gin/Echo/Fiber), `examples/river` (River
+  transactional enqueue), `tenants.status` lifecycle check in
+  `examples/tasklist`, 7 more `Example*` funcs for pkg.go.dev, and concise
+  README tables covering tool fit, routers, background work, operations,
+  staff access, PgBouncer `max_prepared_statements=0`, and audit evidence.
+- **Proofs & CI gates** (`TEN-13`, `TEN-16`–`TEN-18`): `tenancytest`
+  `wait.ForListeningPort` + `NewDockerClientWithOpts` + special-char/IPv6
+  DSN round-trip tests; `staticcheck`, coverage floor (`make test-cover`),
+  and `BenchmarkTxEmpty` allocation gate (`make check-allocs`);
+  `TestTenantQueryUsesIndexCond` (`EXPLAIN`) + `BenchmarkAlternatingRoleQuery`
+  + `TestPgBouncerWithoutPreparedStatements` + `integration/operations_test.go`.
+
+### Behaviour changes
+
+- **`Header`, `Cookie`, `QueryParam`, and `PathParam` now panic on empty or
+  whitespace names**, matching `Subdomain`.
+
 ## v0.8.0
 
 ### Breaking changes
