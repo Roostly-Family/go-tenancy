@@ -1,5 +1,9 @@
 # go-tenancy
 
+[![CI](https://github.com/Roostly-Family/go-tenancy/actions/workflows/ci.yml/badge.svg)](https://github.com/Roostly-Family/go-tenancy/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Roostly-Family/go-tenancy.svg)](https://pkg.go.dev/github.com/Roostly-Family/go-tenancy)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Multi-tenant PostgreSQL access for Go services built on [pgx](https://github.com/jackc/pgx), with isolation enforced by the database itself through [row-level security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) (RLS).
 
 One database, one schema, a `tenant_id` column on every tenant table. The package's job is to make the tenant reach PostgreSQL safely:
@@ -12,14 +16,6 @@ One database, one schema, a `tenant_id` column on every tenant table. The packag
 - **Extensible.** Options add settings to every transaction and hooks around it; Verify takes checks of your own.
 
 ## Install
-
-Private module — configure access once:
-
-```
-go env -w GOPRIVATE=github.com/Roostly-Family/*
-```
-
-Then:
 
 ```
 go get github.com/Roostly-Family/go-tenancy
