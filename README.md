@@ -178,7 +178,9 @@ tenantScoped := tenancy.MiddlewareWithOptions(tenancy.MiddlewareOptions{
 }, resolver)
 ```
 
-Mount auth middleware first — `Validating`'s check reads the identity your auth middleware stored in the request context. Built-in resolvers: `Header`, `Cookie`, `Subdomain`, `PathParam`. For anything else, implement `tenancy.Resolver` or wrap a function with `tenancy.ResolverFunc`. **Never use `Header` or `Cookie` alone**: their values are client-controlled, and an unvalidated tenant identifier reads another tenant's data. `Subdomain` needs no check only when the session is scoped to the host; see [Security notes](#security-notes).
+Mount auth middleware first — `Validating`'s check reads the identity your auth middleware stored in the request context. Built-in resolvers: `Header`, `Cookie`, `QueryParam`, `Subdomain`, `PathParam`. `QueryParam` reads a URL query parameter, and declines when it is absent, empty, or the query string does not parse. `PathParam` reads the path value a router sets, so mount it where a route has already matched, a ServeMux pattern handler for instance. For anything else, implement `tenancy.Resolver` or wrap a function with `tenancy.ResolverFunc`. **Never use `Header`, `Cookie` or `QueryParam` alone**: their values are client-controlled, and an unvalidated tenant identifier reads another tenant's data. `Subdomain` needs no check only when the session is scoped to the host; see [Security notes](#security-notes).
+
+`Middleware` also sets a `Vary` header naming every request header its resolvers read — the header for `Header`, `Cookie` for `Cookie` — so a shared cache keeps one entry per value instead of serving one tenant's response to another. A custom resolver that reads a request header declares it by implementing `Varyer`; `Validating` passes its inner resolver's declaration through.
 
 ### Queries: everything runs in `db.Tx`
 
@@ -464,10 +466,10 @@ Rollback mode runs on a single connection (sequential tests only) and ignores tr
 
 ## Security notes
 
-- **Client-controlled tenant sources.** `Header` and `Cookie` values come from the client. Always wrap them in `Validating` with a membership check. `Subdomain` needs none only when the host itself carries the authorization: a session scoped to that host, or a sign-in that checks membership. The `Host` header is the client's too, so a session shared across subdomains makes `Subdomain` a client-controlled source like the others — wrap it as well. `tenancy.WithTenant` itself performs no authorization — the tenant in the context is whatever your code put there.
+- **Client-controlled tenant sources.** `Header`, `Cookie` and `QueryParam` values come from the client. Always wrap them in `Validating` with a membership check. `Subdomain` needs none only when the host itself carries the authorization: a session scoped to that host, or a sign-in that checks membership. The `Host` header is the client's too, so a session shared across subdomains makes `Subdomain` a client-controlled source like the others — wrap it as well. `tenancy.WithTenant` itself performs no authorization — the tenant in the context is whatever your code put there.
 - **Membership is checked once, at resolution.** If a user is removed from a tenant mid-request, the change is not re-checked before `Tx` runs. Window is request-lifetime; re-check inside the transaction if your threat model needs it.
 - **Large objects bypass RLS.** `pg_largeobject` is a shared catalog with no tenant policies. Anything routed through `tx.LargeObjects()` is not tenant-isolated.
-- **HTTP caching.** When the tenant resolves from a cookie or header, responses must not be served from a shared cache without a matching `Vary` header — otherwise tenant A's cached response can reach tenant B. Subdomain-based tenants are in the host, which caches already key on.
+- **HTTP caching.** When the tenant resolves from a cookie or header, responses must not be served from a shared cache without a matching `Vary` header — otherwise tenant A's cached response can reach tenant B. Subdomain-based tenants are in the host, which caches already key on. `Middleware` sets `Vary` for resolvers that read a cookie or a header. The default `404` and `500` carry none: a shared cache that stores them needs custom `NotFound` or `OnError` handlers that add `Cache-Control: no-store`.
 - **Never connect as a superuser or `BYPASSRLS` role**, and keep migrations on a separate role from the service login. `Verify` and `VerifyAll` check all of this at startup.
 - **RLS fails silently by design.** Cross-tenant reads and updates return zero rows without error; cross-tenant *inserts* raise `42501`. Return the same response for every tenant lookup failure so identifiers cannot be probed.
 

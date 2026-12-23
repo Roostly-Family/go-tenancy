@@ -1,11 +1,16 @@
 package tenancy
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -215,4 +220,203 @@ func mustTenant(t *testing.T, ctx context.Context) (TenantID, bool) {
 	t.Helper()
 	id, err := FromContext(ctx)
 	return id, err == nil
+}
+
+type customVaryResolver struct {
+	vary []string
+	id   TenantID
+}
+
+func (c customVaryResolver) ResolveTenant(*http.Request) (TenantID, error) { return c.id, nil }
+func (c customVaryResolver) Vary() []string                                { return c.vary }
+
+func TestMiddlewareSetsVary(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t.Run("merges Header and handler Vary without duplicates", func(t *testing.T) {
+		h := Middleware(Header("X-Tenant-ID"), Cookie("tenant"))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Add("Vary", "Accept-Encoding, x-tenant-id")
+			w.WriteHeader(http.StatusOK)
+		}))
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Tenant-ID", "acme")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+
+		got := w.Header().Values("Vary")
+		want := "Accept-Encoding, x-tenant-id, Cookie"
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("Vary = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("star wins in handler or resolver", func(t *testing.T) {
+		h := Middleware(customVaryResolver{vary: []string{"*"}, id: "acme"})(okHandler)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if got := w.Header().Get("Vary"); got != "*" {
+			t.Fatalf("resolver star Vary = %q, want *", got)
+		}
+
+		h2 := Middleware(Header("X-Tenant-ID"))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Vary", "*")
+			w.WriteHeader(http.StatusOK)
+		}))
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Tenant-ID", "acme")
+		w2 := httptest.NewRecorder()
+		h2.ServeHTTP(w2, r)
+		if got := w2.Header().Get("Vary"); got != "*" {
+			t.Fatalf("handler star Vary = %q, want *", got)
+		}
+	})
+
+	t.Run("absent for host path query resolvers", func(t *testing.T) {
+		r := httptest.NewRequest("GET", "/?tenant=acme", nil)
+		w := httptest.NewRecorder()
+		Middleware(QueryParam("tenant"))(okHandler).ServeHTTP(w, r)
+		if got := w.Header().Get("Vary"); got != "" {
+			t.Fatalf("QueryParam Vary = %q, want empty", got)
+		}
+	})
+
+	t.Run("default 404 and 500 carry no Vary", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		Middleware(Header("X-Tenant-ID"))(okHandler).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if w.Code != http.StatusNotFound || w.Header().Get("Vary") != "" {
+			t.Fatalf("default 404: code=%d vary=%q, want 404 and empty", w.Code, w.Header().Get("Vary"))
+		}
+
+		w500 := httptest.NewRecorder()
+		Middleware(Validating(Header("X-Tenant-ID"), func(context.Context, TenantID) error { return errors.New("boom") }))(okHandler).ServeHTTP(w500, func() *http.Request {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.Header.Set("X-Tenant-ID", "acme")
+			return r
+		}())
+		if w500.Code != http.StatusInternalServerError || w500.Header().Get("Vary") != "" {
+			t.Fatalf("default 500: code=%d vary=%q, want 500 and empty", w500.Code, w500.Header().Get("Vary"))
+		}
+	})
+
+	t.Run("custom NotFound and OnError receive Vary", func(t *testing.T) {
+		opts := MiddlewareOptions{
+			NotFound: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+			}),
+			OnError: func(w http.ResponseWriter, _ *http.Request, _ error) {
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+		}
+		w := httptest.NewRecorder()
+		MiddlewareWithOptions(opts, Header("X-Tenant-ID"))(okHandler).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if got := w.Header().Get("Vary"); got != "X-Tenant-ID" {
+			t.Fatalf("custom NotFound Vary = %q, want X-Tenant-ID", got)
+		}
+
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Tenant-ID", "acme")
+		w2 := httptest.NewRecorder()
+		MiddlewareWithOptions(opts, Validating(Header("X-Tenant-ID"), func(context.Context, TenantID) error {
+			return errors.New("db down")
+		}))(okHandler).ServeHTTP(w2, r)
+		if got := w2.Header().Get("Vary"); got != "X-Tenant-ID" {
+			t.Fatalf("custom OnError Vary = %q, want X-Tenant-ID", got)
+		}
+	})
+
+	t.Run("merges again after an empty ReadFrom copy", func(t *testing.T) {
+		h := Middleware(Header("X-Tenant-ID"))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.Copy(w, bytes.NewReader(nil))
+			w.Header().Set("Vary", "Accept-Language")
+			_, _ = w.Write([]byte("ok"))
+		}))
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Tenant-ID", "acme")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if got := w.Header().Get("Vary"); got != "Accept-Language, X-Tenant-ID" {
+			t.Fatalf("Vary after empty copy = %q, want %q", got, "Accept-Language, X-Tenant-ID")
+		}
+	})
+
+	t.Run("Flush, Hijack, and Unwrap forward to underlying writer", func(t *testing.T) {
+		srv := httptest.NewServer(Middleware(Header("X-Tenant-ID"))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/flush":
+				rc := http.NewResponseController(w)
+				if err := rc.Flush(); err != nil {
+					t.Errorf("Flush: %v", err)
+				}
+				_, _ = io.WriteString(w, "flushed")
+			case "/hijack":
+				conn, buf, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Errorf("Hijack: %v", err)
+					return
+				}
+				defer conn.Close()
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+				_ = buf.Flush()
+			}
+		})))
+		defer srv.Close()
+
+		req, _ := http.NewRequest("GET", srv.URL+"/flush", nil)
+		req.Header.Set("X-Tenant-ID", "acme")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("flush GET: %v", err)
+		}
+		_ = resp.Body.Close()
+		if got := resp.Header.Get("Vary"); got != "X-Tenant-ID" {
+			t.Fatalf("flush Vary = %q, want X-Tenant-ID", got)
+		}
+
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(conn, "GET /hijack HTTP/1.1\r\nHost: example\r\nX-Tenant-ID: acme\r\n\r\n")
+		raw, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil || !strings.HasPrefix(raw, "HTTP/1.1 200 OK") {
+			t.Fatalf("hijack response = %q (err=%v), want HTTP/1.1 200 OK", raw, err)
+		}
+	})
+}
+
+func TestMiddlewareServeMuxMountRule(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, err := FromContext(r.Context())
+		if err != nil {
+			t.Errorf("FromContext: %v", err)
+		}
+		_, _ = w.Write([]byte(id))
+	})
+
+	// Mounted on the pattern handler: both PathParam and QueryParam resolve.
+	mux := http.NewServeMux()
+	mux.Handle("GET /t/{tenant}/widgets", Middleware(PathParam("tenant"))(okHandler))
+	mux.Handle("GET /widgets", Middleware(QueryParam("tenant"))(okHandler))
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/t/acme/widgets", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "acme" {
+		t.Fatalf("pattern PathParam: code=%d body=%q, want 200 acme", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/widgets?tenant=acme", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "acme" {
+		t.Fatalf("pattern QueryParam: code=%d body=%q, want 200 acme", w.Code, w.Body.String())
+	}
+
+	// Wrapped around the mux: PathParam sees no route value and returns 404.
+	w = httptest.NewRecorder()
+	Middleware(PathParam("tenant"))(mux).ServeHTTP(w, httptest.NewRequest("GET", "/t/acme/widgets", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("outer PathParam: code=%d, want 404", w.Code)
+	}
 }

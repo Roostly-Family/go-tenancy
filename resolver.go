@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +24,9 @@ import (
 // Resolve from a source the client cannot freely choose, or validate the
 // choice with Validating before it reaches the database. This package
 // makes no assumptions about your authentication.
+//
+// A resolver that reads the tenant from a request header should also
+// implement Varyer, so shared caches are told.
 type Resolver interface {
 	ResolveTenant(r *http.Request) (TenantID, error)
 }
@@ -31,6 +36,28 @@ type ResolverFunc func(r *http.Request) (TenantID, error)
 
 // ResolveTenant implements Resolver.
 func (f ResolverFunc) ResolveTenant(r *http.Request) (TenantID, error) { return f(r) }
+
+// Varyer is implemented by resolvers that read the tenant from request
+// headers. Vary returns the names of those headers; Middleware lists them
+// in the response's Vary header, so a shared cache keeps one entry per
+// value instead of serving one tenant's response to another.
+//
+// Implement it on a custom Resolver whenever the tenant depends on a
+// request header, as Header and Cookie do. Resolvers that read the host,
+// the path or the query — Subdomain, PathParam, QueryParam — leave it out:
+// caches key on those already.
+type Varyer interface {
+	Vary() []string
+}
+
+// varyingResolverFunc is a ResolverFunc that also implements Varyer.
+type varyingResolverFunc struct {
+	ResolverFunc
+	vary []string
+}
+
+// Vary implements Varyer.
+func (r varyingResolverFunc) Vary() []string { return slices.Clone(r.vary) }
 
 // Validating wraps inner so its result is checked by fn before the tenant
 // is accepted.
@@ -53,6 +80,9 @@ func (f ResolverFunc) ResolveTenant(r *http.Request) (TenantID, error) { return 
 //	        return assertMembership(ctx, db, auth.FromContext(ctx), id)
 //	    },
 //	)
+//
+// The result declares through Varyer whatever the inner resolver declares,
+// so wrapping Header or Cookie changes nothing in the response's Vary.
 func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error) Resolver {
 	if inner == nil {
 		panic("tenancy: Validating called with a nil Resolver")
@@ -60,7 +90,7 @@ func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error)
 	if fn == nil {
 		panic("tenancy: Validating called with a nil validation function")
 	}
-	return ResolverFunc(func(r *http.Request) (TenantID, error) {
+	resolve := ResolverFunc(func(r *http.Request) (TenantID, error) {
 		id, err := inner.ResolveTenant(r)
 		if err != nil || id == "" {
 			// Decline or propagate: either way the next resolver (or the
@@ -75,36 +105,73 @@ func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error)
 		}
 		return id, nil
 	})
+	if v, ok := inner.(Varyer); ok {
+		return varyingResolverFunc{ResolverFunc: resolve, vary: slices.Clone(v.Vary())}
+	}
+	return resolve
 }
 
 // Header resolves the tenant from an HTTP header, declining with ("", nil)
-// when the header is absent.
+// when the header is absent. It declares the header through Varyer, so
+// responses carry it in Vary.
 //
 // Warning: the value is client-controlled. Never use Header as the only
 // resolver — wrap it in Validating so a membership check runs before the
 // tenant reaches the database. Without that, any client can read any
 // tenant's data by sending its identifier.
 func Header(name string) Resolver {
-	return ResolverFunc(func(r *http.Request) (TenantID, error) {
-		return TenantID(r.Header.Get(name)), nil
-	})
+	return varyingResolverFunc{
+		ResolverFunc: func(r *http.Request) (TenantID, error) {
+			return TenantID(r.Header.Get(name)), nil
+		},
+		vary: []string{name},
+	}
 }
 
 // Cookie resolves the tenant from a cookie, declining with ("", nil) when
 // the cookie is absent. A cookie written by your application right after
-// a tenant picker is the usual source.
+// a tenant picker is the usual source. All cookies travel in the one
+// Cookie header, so that whole header goes into Vary.
 //
 // Cookies are client-readable and client-settable: unless your application
 // signs the value, wrap Cookie in Validating like Header.
 func Cookie(name string) Resolver {
+	return varyingResolverFunc{
+		ResolverFunc: func(r *http.Request) (TenantID, error) {
+			c, err := r.Cookie(name)
+			if err != nil {
+				// Only http.ErrNoCookie is expected here; anything else still
+				// means "no tenant from this source".
+				return "", nil
+			}
+			return TenantID(c.Value), nil
+		},
+		vary: []string{"Cookie"},
+	}
+}
+
+// QueryParam resolves the tenant from a URL query parameter, declining
+// with ("", nil) when the parameter is absent or empty. When the parameter
+// is repeated the first value wins. The value is decoded as a query
+// component, so "+" in it is a space.
+//
+// A query string that does not parse — an invalid escape or a semicolon
+// anywhere in it — declines the same way, rather than failing the request.
+//
+// Warning: the value is client-controlled. Never use QueryParam as the only
+// resolver — wrap it in Validating so a membership check runs before the
+// tenant reaches the database. Without that, any client can read any
+// tenant's data by sending its identifier.
+func QueryParam(name string) Resolver {
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
-		c, err := r.Cookie(name)
+		// Not r.URL.Query(): it drops the pairs it cannot decode and hands
+		// back the rest, so a first value that does not decode would let a
+		// later one through.
+		values, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
-			// Only http.ErrNoCookie is expected here; anything else still
-			// means "no tenant from this source".
 			return "", nil
 		}
-		return TenantID(c.Value), nil
+		return TenantID(values.Get(name)), nil
 	})
 }
 
@@ -142,9 +209,14 @@ func Subdomain(domain string) Resolver {
 }
 
 // PathParam resolves the tenant from a path segment captured by the
-// ServeMux pattern of the enclosing route, such as "/t/{tenant}/..." (Go
-// 1.22+ path patterns). It declines with ("", nil) when the pattern did not
-// capture a value.
+// enclosing route's pattern, such as "/t/{tenant}/..." (Go 1.22+ path
+// patterns). It reads Request.PathValue, so it needs a router that sets
+// path values, such as a ServeMux pattern handler or chi's r.With, and it
+// declines with ("", nil) when the pattern did not capture a value.
+//
+// A middleware mounted before routing, such as chi's r.Use, runs before any
+// path value exists: PathParam mounted that way declines, and the request
+// gets the uniform 404.
 func PathParam(name string) Resolver {
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		return TenantID(r.PathValue(name)), nil
