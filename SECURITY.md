@@ -16,8 +16,8 @@ Security fixes are released on the latest minor version line:
 
 | Version | Supported |
 | --- | --- |
-| `v0.7.x` | Yes |
-| `< v0.7.0` | No |
+| `v0.8.x` | Yes |
+| `< v0.8.0` | No |
 
 ## Threat Model & Scope
 

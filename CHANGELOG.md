@@ -3,6 +3,19 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.8.0
+
+### Breaking changes
+
+- **`github.com/Roostly-Family/go-tenancy/tenancytest` is now a separate
+  nested Go module** (`tenancytest/go.mod`, tagged `tenancytest/v0.8.0`).
+  The import path is unchanged, and the root module `go.mod` now requires
+  only `github.com/jackc/pgx/v5` (no `testcontainers-go`, `moby/moby/api`,
+  or OpenTelemetry transitive dependencies for core consumers).
+  Database integration tests and runnable examples live in nested
+  `integration/` and `examples/` modules. Upgrade tests with
+  `go get github.com/Roostly-Family/go-tenancy/tenancytest@v0.8.0`.
+
 ## v0.7.0
 
 ### Added

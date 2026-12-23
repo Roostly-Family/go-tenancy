@@ -60,10 +60,15 @@ func TestReadmeSnippetsCompile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := os.ReadFile("example_test.go")
+	srcA, err := os.ReadFile("example_test.go")
 	if err != nil {
 		t.Fatal(err)
 	}
+	srcB, err := os.ReadFile("integration/readme_snippets_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := append(srcA, srcB...)
 	lines := strings.Split(string(src), "\n")
 	for i, l := range lines {
 		lines[i] = strings.TrimPrefix(l, "\t")

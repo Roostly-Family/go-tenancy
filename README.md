@@ -417,7 +417,7 @@ make apidiff       # fail on an incompatible API change since the latest tag
 
 ### Your application
 
-`tenancytest` gives your app's tests the same foundation in three lines. `tenancytest.New(t)` returns a `*tenancytest.DB`: it embeds the `*tenancy.DB` the test runs as the login role `tenancytest_login`, and carries `Super`, a pool that owns the schema, `Pool`, the login's own, and the `Config` they run with:
+`tenancytest` is its own Go module (`go get github.com/Roostly-Family/go-tenancy/tenancytest`) so the root `go.mod` carries only `pgx/v5` and never pulls `testcontainers-go` into production builds. `tenancytest.New(t)` returns a `*tenancytest.DB`: it embeds the `*tenancy.DB` the test runs as the login role `tenancytest_login`, and carries `Super`, a pool that owns the schema, `Pool`, the login's own, and the `Config` they run with:
 
 ```go
 h := tenancytest.New(t) // real Postgres, reference roles, fresh database
