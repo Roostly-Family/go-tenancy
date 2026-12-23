@@ -53,6 +53,11 @@ var partitionRules = []func(*evaluation, *relation, *relation){
 	// A partition queried by name answers with its own policies, so
 	// they are held to what the table's are.
 	func(e *evaluation, _ *relation, p *relation) { rulePolicyPublic(e, p) },
+	func(e *evaluation, _ *relation, p *relation) {
+		if countPolicies(p, func(pol policy) bool { return pol.permissive }) > 0 {
+			ruleRestrictivePolicy(e, p)
+		}
+	},
 	func(e *evaluation, _ *relation, p *relation) { rulePolicyUsing(e, p) },
 	func(e *evaluation, _ *relation, p *relation) { rulePolicyWithCheck(e, p) },
 }
@@ -97,6 +102,10 @@ func evaluate(s *snapshot, opts VerifyOptions) *evaluation {
 			e.errored(f.Check, f.Object, f.Role, f.err)
 		case f.Outcome == OutcomePass:
 			e.pass(f.Check, f.Object, f.Role)
+		case f.Outcome == OutcomeWarn:
+			e.record(f.Check, f.Object, f.Role, OutcomeWarn, f.problem())
+		case f.Outcome == OutcomeError:
+			e.errored(f.Check, f.Object, f.Role, f.problem())
 		default:
 			e.fail(f.Check, f.Object, f.Role, f.problem())
 		}
@@ -141,13 +150,10 @@ func (e *evaluation) evaluateSchemas() {
 			// but the roles must hold nothing on it.
 			e.privileges(r)
 		case c.exempt[c.rootOf(r).oid]:
-			// A shared table is exempt from the tenant checks only: the
-			// roles must still hold nothing on it, and a tenant
+			// A shared table — and each of its partitions, since REVOKE on
+			// a parent does not cascade — is exempt from tenant checks only:
+			// the roles must still hold nothing on it, and a tenant
 			// transaction must not write it.
-			if r.partition && c.rootOf(r).oid != r.oid {
-				e.privileges(r)
-				continue
-			}
 			for _, rule := range sharedRules {
 				rule(e, r)
 			}
@@ -413,7 +419,7 @@ func tenantPolicies(t *relation) []policy {
 // looked for. A policy that reaches the setting only through a function
 // of its own is not seen: downgrade or skip the check for it.
 func (e *evaluation) readsSetting(expr string) bool {
-	return strings.Contains(expr, "current_setting("+quoteLiteral(e.s.cfg.Setting))
+	return strings.Contains(strings.ToLower(expr), "current_setting("+strings.ToLower(quoteLiteral(e.s.cfg.Setting)))
 }
 
 // ruleSharedWrite: a shared table holds no tenant rows and carries no
@@ -508,16 +514,17 @@ func ownership(role, relation string, owner roleName, quoted string, owns bool) 
 func (e *evaluation) views() {
 	c := e.s.catalog
 	// tenant holds every table that belongs to a tenant table: the table
-	// itself and each of its partitions.
+	// itself and each of its partitions (including partitions in schemas
+	// outside the verified set).
 	tenant := make(map[uint32]bool)
-	for _, r := range c.rels {
+	for _, r := range c.byOID {
 		if r.isTable() && !c.exempt[c.rootOf(r).oid] {
 			tenant[r.oid] = true
 		}
 	}
 	var suspect []*relation
 	for _, r := range c.rels {
-		if r.kind != kindView || !r.readable {
+		if r.kind != kindView || (!r.readable && !r.loginReadable) {
 			continue
 		}
 		if r.invoker {

@@ -54,6 +54,12 @@ func (f ResolverFunc) ResolveTenant(r *http.Request) (TenantID, error) { return 
 //	    },
 //	)
 func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error) Resolver {
+	if inner == nil {
+		panic("tenancy: Validating called with a nil Resolver")
+	}
+	if fn == nil {
+		panic("tenancy: Validating called with a nil validation function")
+	}
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		id, err := inner.ResolveTenant(r)
 		if err != nil || id == "" {
@@ -114,7 +120,10 @@ func Cookie(name string) Resolver {
 // in Validating like any other resolver unless the session is scoped to
 // the host or the sign-in already checks membership.
 func Subdomain(domain string) Resolver {
-	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	domain = strings.ToLower(strings.Trim(domain, "."))
+	if domain == "" {
+		panic("tenancy: Subdomain called with an empty domain")
+	}
 	return ResolverFunc(func(r *http.Request) (TenantID, error) {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(r.Host); err == nil {

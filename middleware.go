@@ -2,7 +2,9 @@ package tenancy
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 )
 
 // ErrTenantDenied is what a resolver returns, wrapped or not, to refuse a
@@ -52,6 +54,12 @@ func Middleware(resolvers ...Resolver) func(http.Handler) http.Handler {
 func MiddlewareWithOptions(opts MiddlewareOptions, resolvers ...Resolver) func(http.Handler) http.Handler {
 	if len(resolvers) == 0 {
 		panic("tenancy: Middleware needs at least one Resolver")
+	}
+	resolvers = slices.Clone(resolvers)
+	for i, res := range resolvers {
+		if res == nil {
+			panic(fmt.Sprintf("tenancy: Middleware resolver at index %d is nil", i))
+		}
 	}
 	notFound := opts.NotFound
 	if notFound == nil {

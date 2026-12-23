@@ -270,7 +270,7 @@ func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Conte
 		return nil, err
 	}
 	if central := s.roles.central(); central.member && central.canSet {
-		readErr := db.Central(ctx, func(tx pgx.Tx) error {
+		readErr := db.CentralWithOptions(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 			if err := load(ctx, s, tx); err != nil {
 				return err
 			}

@@ -16,8 +16,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -192,6 +194,7 @@ func connect(ctx context.Context, serverDSN, dbName string, cfg tenancy.Config, 
 		return nil, nil, fmt.Errorf("connect application pool: %w", err)
 	}
 
+	opts = slices.Clone(opts)
 	d := &DB{
 		DB:       tenancy.New(app, resolved, opts...),
 		Config:   resolved,
@@ -472,7 +475,7 @@ func (p savepointPool) savepoint(ctx context.Context) (restoringTx, error) {
 	}
 	var role, tenant string
 	if err := sp.QueryRow(ctx, `SELECT current_setting('role'), COALESCE(current_setting($1, true), '')`, p.setting).Scan(&role, &tenant); err != nil {
-		_ = sp.Rollback(ctx)
+		_ = sp.Rollback(context.WithoutCancel(ctx))
 		return restoringTx{}, err
 	}
 	return restoringTx{Tx: sp, setting: p.setting, role: role, tenant: tenant}, nil
@@ -506,7 +509,7 @@ func (br *pipelineBatchResults) Close() error {
 	br.closed = true
 	br.err = br.BatchResults.Close()
 	if br.err != nil {
-		_ = br.sp.Rollback(br.ctx)
+		_ = br.sp.Rollback(context.WithoutCancel(br.ctx))
 		return br.err
 	}
 	br.err = br.sp.Commit(br.ctx)
@@ -523,7 +526,7 @@ type restoringTx struct {
 // Commit restores the scope the savepoint began with, then releases it.
 func (t restoringTx) Commit(ctx context.Context) error {
 	if _, err := t.Tx.Exec(ctx, `SELECT set_config('role', $1, true), set_config($2, $3, true)`, t.role, t.setting, t.tenant); err != nil {
-		_ = t.Tx.Rollback(ctx)
+		_ = t.Tx.Rollback(context.WithoutCancel(ctx))
 		return err
 	}
 	return t.Tx.Commit(ctx)
@@ -710,23 +713,52 @@ func randomSuffix() string {
 }
 
 // withDatabase rewrites the DSN's database, keeping credentials and
-// parameters.
+// parameters. Supports both URL and libpq keyword/value DSNs.
 func withDatabase(dsn, database string) string {
-	u, err := url.Parse(dsn)
-	if err != nil {
-		panic("tenancytest: parse DSN " + dsn + ": " + err.Error())
-	}
-	u.Path = "/" + database
-	return u.String()
+	return rewriteDSN(dsn, func(u *url.URL) { u.Path = "/" + database })
 }
 
-// withCredentials rewrites the DSN's user and password.
+// withCredentials rewrites the DSN's user and password. Supports both URL
+// and libpq keyword/value DSNs.
 func withCredentials(dsn, user, password string) string {
-	u, err := url.Parse(dsn)
+	return rewriteDSN(dsn, func(u *url.URL) { u.User = url.UserPassword(user, password) })
+}
+
+// rewriteDSN converts either a postgres:// URL or a libpq keyword/value
+// DSN to a URL, applies mutate, and returns the resulting URL string.
+func rewriteDSN(dsn string, mutate func(*url.URL)) string {
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		mutate(u)
+		return u.String()
+	}
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		panic("tenancytest: parse DSN " + dsn + ": " + err.Error())
 	}
-	u.User = url.UserPassword(user, password)
+	host := cfg.Host
+	if cfg.Port != 0 {
+		host = net.JoinHostPort(host, fmt.Sprint(cfg.Port))
+	}
+	q := url.Values{}
+	for k, v := range cfg.RuntimeParams {
+		q.Set(k, v)
+	}
+	if cfg.TLSConfig == nil && q.Get("sslmode") == "" {
+		q.Set("sslmode", "disable")
+	}
+	u := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.User, cfg.Password),
+		Host:     host,
+		Path:     "/" + cfg.Database,
+		RawQuery: q.Encode(),
+	}
+	if cfg.Port == 0 && strings.HasPrefix(cfg.Host, "/") {
+		q.Set("host", cfg.Host)
+		u.Host = ""
+		u.RawQuery = q.Encode()
+	}
+	mutate(u)
 	return u.String()
 }
 

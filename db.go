@@ -121,6 +121,9 @@ func New(p Pool, cfg Config, opts ...Option) *DB {
 	}
 	o := &options{rollbackTimeout: defaultRollbackTimeout}
 	for _, opt := range opts {
+		if opt == nil {
+			panic("tenancy: New called with a nil Option")
+		}
 		opt(o)
 	}
 	if o.centralPoolSet {
@@ -193,9 +196,7 @@ func (db *DB) Central(ctx context.Context, fn func(pgx.Tx) error) error {
 // options: pgx.TxOptions{AccessMode: pgx.ReadOnly} for a report that must
 // not write.
 func (db *DB) CentralWithOptions(ctx context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
-	return db.begin(ctx, opts, Scope{Role: db.cfg.CentralRole, Central: true}, func(tx Tx) error {
-		return fn(tx)
-	})
+	return db.beginCentral(ctx, opts, Scope{Role: db.cfg.CentralRole, Central: true}, fn)
 }
 
 // ForEachTenant runs fn once for each tenant in ids, in order, each in its
@@ -216,39 +217,69 @@ func (db *DB) ForEachTenant(ctx context.Context, ids []TenantID, fn func(context
 	return nil
 }
 
-// begin starts a transaction, applies the scope, then drives fn to commit
-// or rollback, with the hooks around it.
+// begin runs a tenant transaction, applying the scope and hooks.
 func (db *DB) begin(ctx context.Context, opts pgx.TxOptions, scope Scope, fn func(Tx) error) (err error) {
+	return db.beginWith(ctx, opts, scope, func(tx pgx.Tx) error {
+		return fn(Tx{pgxTx: tx, tenant: scope.Tenant})
+	})
+}
+
+// beginCentral runs a central transaction with a managedTx (never a
+// tenancy.Tx, so callbacks cannot type-assert a central transaction into a
+// tenant-scoped repository parameter).
+func (db *DB) beginCentral(ctx context.Context, opts pgx.TxOptions, scope Scope, fn func(pgx.Tx) error) (err error) {
+	return db.beginWith(ctx, opts, scope, func(tx pgx.Tx) error {
+		return fn(managedTx{pgxTx: tx})
+	})
+}
+
+var errTxPanicked = errors.New("tenancy: transaction callback panicked")
+
+// beginWith starts a transaction, applies the scope, then drives fn to
+// commit or rollback, with the hooks around it.
+func (db *DB) beginWith(ctx context.Context, opts pgx.TxOptions, scope Scope, fn func(pgx.Tx) error) (err error) {
 	h := db.opts.hooks
+	panicking := true
 	if h.Done != nil {
-		defer func() { h.Done(ctx, scope, err) }()
+		defer func() {
+			if panicking && err == nil {
+				h.Done(ctx, scope, errTxPanicked)
+				return
+			}
+			h.Done(ctx, scope, err)
+		}()
 	}
 	settings, err := db.settingsFor(ctx)
 	if err != nil {
+		panicking = false
 		return err
 	}
 	tx, err := db.beginScoped(ctx, opts, scope, settings)
 	if err != nil {
+		panicking = false
 		return err
 	}
-	return db.drive(ctx, tx, func(tx pgx.Tx) error {
+	err = db.drive(ctx, tx, func(raw pgx.Tx) error {
+		mtx := managedTx{pgxTx: raw}
 		if h.AfterBegin != nil {
-			if err := h.AfterBegin(ctx, tx, scope); err != nil {
+			if err := h.AfterBegin(ctx, mtx, scope); err != nil {
 				return err
 			}
 		}
-		if err := fn(Tx{pgxTx: tx, tenant: scope.Tenant}); err != nil {
+		if err := fn(raw); err != nil {
 			return err
 		}
 		if h.BeforeCommit != nil {
-			return h.BeforeCommit(ctx, tx, scope)
+			return h.BeforeCommit(ctx, mtx, scope)
 		}
 		return nil
 	})
+	panicking = false
+	return err
 }
 
-// unscoped runs fn in a transaction that switches into no role: for the
-// reads that must be answered whoever the login can switch into.
+// unscoped runs fn in a read-only transaction that switches into no role:
+// for the reads that must be answered whoever the login can switch into.
 func (db *DB) unscoped(ctx context.Context, fn func(pgx.Tx) error) error {
 	tx, err := db.beginPlain(ctx)
 	if err != nil {
@@ -282,11 +313,11 @@ func (db *DB) drive(ctx context.Context, tx pgx.Tx, fn func(pgx.Tx) error) error
 // beginTag is the command tag PostgreSQL answers a BEGIN with.
 const beginTag = "BEGIN"
 
-// beginPlain begins a transaction on the tenant pool and scopes it to
-// nothing: the batch is the BEGIN alone.
+// beginPlain begins a read-only transaction on the tenant pool and scopes
+// it to nothing: the batch is the BEGIN alone.
 func (db *DB) beginPlain(ctx context.Context) (pgx.Tx, error) {
 	batch := &pgx.Batch{}
-	batch.BeginTx(pgx.TxOptions{})
+	batch.BeginTx(pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	return db.beginBatch(ctx, db.pool, batch, "", false)
 }
 
@@ -371,7 +402,7 @@ func (db *DB) beginBatch(ctx context.Context, pool Pool, batch *pgx.Batch, role 
 	switch {
 	case err == nil && tx == nil:
 		err = errors.New("the pool returned no transaction for a batch that begins one")
-	case err == nil && tag.String() != beginTag:
+	case err == nil && tag.String() != beginTag && tag.String() != "START TRANSACTION":
 		err = fmt.Errorf("the batch's first result is %q, want %s", tag, beginTag)
 	}
 	if err != nil {

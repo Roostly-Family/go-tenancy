@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -30,8 +31,7 @@ import (
 func ReferenceRolesSQL(cfg Config, login string) []string {
 	cfg = cfg.withDefaults()
 	tenant, central, user := quoteIdent(cfg.TenantRole), quoteIdent(cfg.CentralRole), quoteIdent(login)
-	return []string{
-		`DO $do$
+	createBody := `
 BEGIN
 	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ` + quoteLiteral(cfg.TenantRole) + `) THEN
 		CREATE ROLE ` + tenant + ` NOLOGIN;
@@ -43,14 +43,8 @@ BEGIN
 		CREATE ROLE ` + user + ` LOGIN NOINHERIT;
 	END IF;
 END
-$do$`,
-		`ALTER ROLE ` + user + ` NOINHERIT`,
-		// From PostgreSQL 16 the INHERIT attribute only sets the default
-		// for new grants: a grant made before the login became NOINHERIT
-		// keeps inheriting, and the plain GRANT changes nothing on it. The
-		// grant there says INHERIT FALSE itself; before 16 the attribute
-		// decides, and the option does not exist.
-		`DO $do$
+`
+	grantBody := `
 BEGIN
 	IF current_setting('server_version_num')::int >= 160000 THEN
 		EXECUTE ` + quoteLiteral(`GRANT `+tenant+`, `+central+` TO `+user+` WITH INHERIT FALSE, SET TRUE`) + `;
@@ -58,8 +52,27 @@ BEGIN
 		EXECUTE ` + quoteLiteral(`GRANT `+tenant+`, `+central+` TO `+user) + `;
 	END IF;
 END
-$do$`,
+`
+	return []string{
+		`DO ` + dollarQuote(createBody),
+		`ALTER ROLE ` + user + ` NOINHERIT`,
+		// From PostgreSQL 16 the INHERIT attribute only sets the default
+		// for new grants: a grant made before the login became NOINHERIT
+		// keeps inheriting, and the plain GRANT changes nothing on it. The
+		// grant there says INHERIT FALSE itself; before 16 the attribute
+		// decides, and the option does not exist.
+		`DO ` + dollarQuote(grantBody),
 	}
+}
+
+// dollarQuote wraps body in a dollar-quote tag that does not appear in body,
+// preventing identifier values containing "$do$" from breaking out of DO blocks.
+func dollarQuote(body string) string {
+	tag := "$do$"
+	for i := 1; strings.Contains(body, tag); i++ {
+		tag = fmt.Sprintf("$do%d$", i)
+	}
+	return tag + body + tag
 }
 
 // ReferenceGrantsSQL returns the reference grants on schema: USAGE for

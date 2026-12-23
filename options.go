@@ -137,7 +137,7 @@ func (db *DB) settingsFor(ctx context.Context) ([]Setting, error) {
 		switch {
 		case !strings.Contains(strings.Trim(s.Name, "."), "."):
 			return nil, fmt.Errorf("tenancy: setting %q needs a prefix and a dot, such as %q", s.Name, "app.user_id")
-		case s.Name == db.cfg.Setting:
+		case strings.EqualFold(s.Name, db.cfg.Setting):
 			return nil, fmt.Errorf("tenancy: setting %q is the tenant's, which the package sets", s.Name)
 		}
 	}
