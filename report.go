@@ -133,7 +133,12 @@ type FindingError struct {
 }
 
 // Error is the finding's Message.
-func (e FindingError) Error() string { return e.err.Error() }
+func (e FindingError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
 
 // Unwrap is the error the finding was made from: a failed read's, for a
 // finding with OutcomeError.
@@ -198,4 +203,4 @@ type Report struct {
 
 // OK reports a run with no fault and no check that could not decide:
 // the run whose error is nil. Warnings do not count against it.
-func (r *Report) OK() bool { return r.Summary.Fail == 0 && r.Summary.Error == 0 }
+func (r *Report) OK() bool { return r != nil && r.Summary.Fail == 0 && r.Summary.Error == 0 }

@@ -640,7 +640,7 @@ func TestVerifyPartitionPolicies(t *testing.T) {
 			got = append(got, f.Check)
 		}
 	}
-	if want := []Check{CheckPolicyPublic, CheckPolicyUsing}; !slices.Equal(got, want) {
+	if want := []Check{CheckPolicyPublic, CheckRestrictivePolicy, CheckPolicyUsing}; !slices.Equal(got, want) {
 		t.Fatalf("faults on the partition %v, want %v", got, want)
 	}
 }

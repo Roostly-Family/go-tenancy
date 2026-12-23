@@ -72,12 +72,12 @@ func TestHooksRunAroundTheCallback(t *testing.T) {
 	var done error = errors.New("Done never ran")
 	hooks := WithHooks(Hooks{
 		AfterBegin: func(_ context.Context, tx pgx.Tx, s Scope) error {
-			tx.(*fakeTx).log("after-begin")
+			tx.(managedTx).pgxTx.(*fakeTx).log("after-begin")
 			scopes = append(scopes, s)
 			return nil
 		},
 		BeforeCommit: func(_ context.Context, tx pgx.Tx, s Scope) error {
-			tx.(*fakeTx).log("before-commit")
+			tx.(managedTx).pgxTx.(*fakeTx).log("before-commit")
 			scopes = append(scopes, s)
 			return nil
 		},

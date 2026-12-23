@@ -111,6 +111,10 @@ func (f customFinding) problem() error {
 	return problem("%s", strings.TrimPrefix(msg, "tenancy: verify: "))
 }
 
+// ruleSavepoint isolates each custom Rule.Run so a failed query cannot
+// abort the shared central transaction.
+const ruleSavepoint = "tenancy_verify_rule"
+
 // runRules runs the caller's rules over what s read, in tx.
 func (s *snapshot) runRules(ctx context.Context, tx pgx.Tx, rules []Rule) {
 	if len(rules) == 0 {
@@ -118,6 +122,16 @@ func (s *snapshot) runRules(ctx context.Context, tx pgx.Tx, rules []Rule) {
 	}
 	c := s.exported()
 	for _, rule := range rules {
+		if rule.Run == nil {
+			s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: nil Run", rule.Check)})
+			continue
+		}
+		if tx != nil {
+			if _, err := tx.Exec(ctx, "SAVEPOINT "+ruleSavepoint); err != nil {
+				s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: %w", rule.Check, err)})
+				continue
+			}
+		}
 		emit := func(f Finding) {
 			if f.Check == "" {
 				f.Check = rule.Check
@@ -125,7 +139,17 @@ func (s *snapshot) runRules(ctx context.Context, tx pgx.Tx, rules []Rule) {
 			s.custom = append(s.custom, customFinding{Finding: f})
 		}
 		if err := rule.Run(ctx, c, tx, emit); err != nil {
+			if tx != nil {
+				_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+ruleSavepoint)
+				_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+ruleSavepoint)
+			}
 			s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: %w", rule.Check, err)})
+			continue
+		}
+		if tx != nil {
+			if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+ruleSavepoint); err != nil {
+				s.custom = append(s.custom, customFinding{Finding: Finding{Check: rule.Check}, err: problem("rule %s: %w", rule.Check, err)})
+			}
 		}
 	}
 }

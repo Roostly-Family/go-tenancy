@@ -30,7 +30,7 @@ import (
 func (db *DB) Batch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	tenant, err := FromContext(ctx)
 	if err != nil {
-		return pgx.FailedBatchResults(b, err)
+		return failedBatch(b, err)
 	}
 	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, false, b)
 }
@@ -42,7 +42,7 @@ func (db *DB) Batch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 func (db *DB) ReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	tenant, err := FromContext(ctx)
 	if err != nil {
-		return pgx.FailedBatchResults(b, err)
+		return failedBatch(b, err)
 	}
 	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, true, b)
 }
@@ -76,13 +76,18 @@ func (db *DB) sendScoped(ctx context.Context, scope Scope, readOnly bool, b *pgx
 	}
 	fail := func(err error) pgx.BatchResults {
 		done(err)
-		return pgx.FailedBatchResults(b, err)
+		return failedBatch(b, err)
+	}
+	if b == nil {
+		return fail(errors.New("tenancy: batch: nil batch"))
 	}
 	if h.AfterBegin != nil || h.BeforeCommit != nil {
 		return fail(errBatchHooks)
 	}
-	if len(b.QueuedQueries) > 0 && beginsTx(b.QueuedQueries[0].SQL) {
-		return fail(errors.New("tenancy: batch: the batch begins a transaction of its own; queue only its statements"))
+	for _, q := range b.QueuedQueries {
+		if q != nil && hasTxControl(q.SQL) {
+			return fail(errors.New("tenancy: batch: the batch contains transaction-control SQL; queue only its statements"))
+		}
 	}
 	settings, err := db.settingsFor(ctx)
 	if err != nil {
@@ -98,16 +103,72 @@ func (db *DB) sendScoped(ctx context.Context, scope Scope, readOnly bool, b *pgx
 	br := db.poolFor(scope).SendBatch(ctx, &pgx.Batch{QueuedQueries: queries})
 	if _, err := br.Exec(); err != nil {
 		_ = br.Close()
+		if scope.Role == "" {
+			return fail(fmt.Errorf("tenancy: batch: set scope (central pool): %w", err))
+		}
 		return fail(fmt.Errorf("tenancy: batch: set scope (role %q): %w", scope.Role, err))
 	}
 	return &scopedBatchResults{BatchResults: br, done: done}
 }
 
-// beginsTx reports whether sql begins a transaction, as pgx's BeginTx and
-// a queued BEGIN or START TRANSACTION do.
-func beginsTx(sql string) bool {
-	s := strings.ToLower(strings.TrimSpace(sql))
-	return strings.HasPrefix(s, "begin") || strings.HasPrefix(s, "start")
+// hasTxControl reports whether sql starts with a PostgreSQL transaction-
+// control statement after skipping leading whitespace and SQL comments.
+func hasTxControl(sql string) bool {
+	s := stripLeadingComments(sql)
+	if s == "" {
+		return false
+	}
+	end := 0
+	for end < len(s) && s[end] >= 'a' && s[end] <= 'z' || (end < len(s) && s[end] >= 'A' && s[end] <= 'Z') {
+		end++
+	}
+	switch strings.ToLower(s[:end]) {
+	case "begin", "start", "commit", "end", "rollback", "abort", "prepare":
+		return end == len(s) || s[end] == ';' || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r' || s[end] == '\f' || s[end] == '\v' || s[end] == '/' || s[end] == '-'
+	}
+	return false
+}
+
+func stripLeadingComments(s string) string {
+	for {
+		s = strings.TrimLeft(s, " \t\n\r\f\v")
+		switch {
+		case strings.HasPrefix(s, "--"):
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				s = s[i+1:]
+				continue
+			}
+			return ""
+		case strings.HasPrefix(s, "/*"):
+			depth := 1
+			i := 2
+			for i < len(s) && depth > 0 {
+				switch {
+				case i+1 < len(s) && s[i] == '/' && s[i+1] == '*':
+					depth++
+					i += 2
+				case i+1 < len(s) && s[i] == '*' && s[i+1] == '/':
+					depth--
+					i += 2
+				default:
+					i++
+				}
+			}
+			if depth > 0 {
+				return ""
+			}
+			s = s[i:]
+		default:
+			return s
+		}
+	}
+}
+
+func failedBatch(b *pgx.Batch, err error) pgx.BatchResults {
+	if b == nil {
+		b = &pgx.Batch{}
+	}
+	return pgx.FailedBatchResults(b, err)
 }
 
 // scopedBatchResults are a scoped batch's results past the scope

@@ -3,6 +3,50 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.5.1
+
+### Security
+
+- **`WithSettings` rejects case-variant overrides of the tenant setting.**
+  PostgreSQL parameter names are ASCII case-insensitive, so `"APP.TENANT_ID"`
+  previously passed the check and overwrote `app.tenant_id`.
+- **`Batch`, `ReadOnlyBatch`, `CentralBatch`, and `CentralReadOnlyBatch`
+  reject transaction-control SQL anywhere in the batch**, including after
+  leading whitespace or comments, and reject nil batches. Queuing `COMMIT` or
+  `ROLLBACK` mid-batch previously ended the implicit transaction and ran later
+  queries unscoped and read-write.
+- **`ReferenceRolesSQL` picks a collision-free dollar-quote tag**, preventing
+  role names containing `$do$` from breaking out of generated `DO` blocks.
+- **`Central` and `CentralWithOptions` pass an unexported managed transaction
+  instead of `tenancy.Tx`**, so callers cannot type-assert a central
+  transaction into a repository expecting `tenancy.Tx`. `Hooks.AfterBegin` and
+  `Hooks.BeforeCommit` receive the same managed wrapper.
+- **`Verify` / `VerifyAll` close four false-pass gaps:** shared-table
+  partitions are checked for `shared_write`, column-level `INSERT`/`UPDATE`
+  grants on shared tables are detected, `view_invoker` considers partitions in
+  other schemas and views readable by the login role, and partitions with
+  permissive policies of their own are checked for `restrictive_policy`.
+  `readsSetting` is now case-insensitive.
+
+### Fixed
+
+- **`Hooks.Done` receives a non-nil error when a callback panics** instead of
+  reporting `err == nil`.
+- **`Verify` runs catalog reads, custom rules, and probes in read-only
+  transactions**, isolates each custom `Rule.Run` in a savepoint, guards nil
+  `Rule.Run`, preserves `OutcomeWarn`/`OutcomeError` from custom rules, and
+  releases `measureRows` savepoints after each table to avoid subtransaction
+  overflow on schemas with more than 64 tables.
+- **`Batch` empty-role error** names `(central pool)` instead of `role ""`.
+- **`beginBatch` accepts `START TRANSACTION` command tags.**
+- **Eager nil checks and defensive copies** in `New`, `MiddlewareWithOptions`,
+  `Validating`, and `Subdomain` (which also trims leading dots and rejects an
+  empty domain). Zero `FindingError.Error` and nil `(*Report).OK` no longer
+  panic.
+- **`tenancytest`**: clones option slices, uses `context.WithoutCancel` when
+  rolling back savepoints, and parses libpq keyword/value DSNs via
+  `pgx.ParseConfig`.
+
 ## v0.5.0
 
 ### Added

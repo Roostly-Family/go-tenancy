@@ -45,3 +45,15 @@ func (Tx) Rollback(context.Context) error { return ErrManagedTx }
 
 // Tx always satisfies pgx.Tx.
 var _ pgx.Tx = Tx{}
+
+// managedTx wraps a non-tenant transaction (Central or Hooks) so Commit and
+// Rollback return ErrManagedTx without exposing a tenancy.Tx value that
+// callers could type-assert and pass to tenant repositories.
+type managedTx struct {
+	pgxTx
+}
+
+func (managedTx) Commit(context.Context) error   { return ErrManagedTx }
+func (managedTx) Rollback(context.Context) error { return ErrManagedTx }
+
+var _ pgx.Tx = managedTx{}

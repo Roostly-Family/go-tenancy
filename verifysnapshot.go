@@ -343,7 +343,7 @@ func (s *snapshot) loadSchemas(ctx context.Context, tx pgx.Tx, schemas, shared [
 
 	// A view the tenant role can read and that runs as its owner needs
 	// the walk through what it is built on.
-	if slices.ContainsFunc(c.rels, func(r *relation) bool { return r.kind == kindView && r.readable && !r.invoker }) {
+	if slices.ContainsFunc(c.rels, func(r *relation) bool { return r.kind == kindView && (r.readable || r.loginReadable) && !r.invoker }) {
 		if c.reaches, err = viewReaches(ctx, tx, existing); err != nil {
 			return err
 		}
@@ -390,7 +390,7 @@ func (s *snapshot) loadRelations(ctx context.Context, tx pgx.Tx, schemas []strin
 		       c.relforcerowsecurity,
 		       COALESCE((SELECT o.option_value::boolean FROM pg_options_to_table(c.reloptions) AS o WHERE o.option_name = 'security_invoker'), false),
 		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege($2, c.oid, 'SELECT'),
-		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_table_privilege($2::name, c.oid, 'INSERT, UPDATE, DELETE'),
+		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND (has_any_column_privilege($2, c.oid, 'INSERT, UPDATE') OR has_table_privilege($2::name, c.oid, 'DELETE')),
 		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege(session_user, c.oid, 'SELECT'),
 		       `+roleColumns+`
 		FROM pg_class c
@@ -533,8 +533,12 @@ func (s *snapshot) measureRows(ctx context.Context, tx pgx.Tx, tables []*relatio
 			if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+countSavepoint); rollbackErr != nil {
 				return problem("table %q: the count failed (%v) and the rollback to its savepoint failed: %w", t.display, err, rollbackErr)
 			}
+			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+countSavepoint)
 			t.rowsErr = problem("reading rows of table %q: %w", t.display, err)
 			continue
+		}
+		if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+countSavepoint); err != nil {
+			return problem("table %q: %w", t.display, err)
 		}
 		t.rows = any
 		if t.rows {
@@ -562,7 +566,7 @@ func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probe
 	// the unknown tenant is built. The value is read as text, which is
 	// what the setting carries whatever the column's type.
 	var probeTenant, typ string
-	err := db.Central(ctx, func(tx pgx.Tx) error {
+	err := db.CentralWithOptions(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `SELECT CASE WHEN t.typtype = 'd' THEN b.typname ELSE t.typname END
 			FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type b ON b.oid = t.typbasetype
 			WHERE a.attrelid = $1 AND a.attname = $2 AND a.attnum > 0 AND NOT a.attisdropped`, t.oid, column).Scan(&typ)
@@ -589,7 +593,7 @@ func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probe
 	// A policy expression that reads a different session setting
 	// filters everything out, and one that does not compare the tenant
 	// column lets other tenants' rows through: either fails here.
-	if p.seenErr = db.begin(ctx, pgx.TxOptions{}, Scope{Tenant: TenantID(probeTenant), Role: db.cfg.TenantRole}, func(tx Tx) error {
+	if p.seenErr = db.begin(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, Scope{Tenant: TenantID(probeTenant), Role: db.cfg.TenantRole}, func(tx Tx) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`), EXISTS (SELECT 1 FROM `+t.ident()+` WHERE `+col+`::text IS DISTINCT FROM $1)`, pgx.QueryExecModeSimpleProtocol, probeTenant).
 			Scan(&p.seenOwn, &p.seenOther)
 	}); p.seenErr != nil {
@@ -600,7 +604,7 @@ func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probe
 	if sentinel, p.sentinelErr = unknownTenant(typ); p.sentinelErr != nil {
 		return p
 	}
-	p.leakedErr = db.begin(ctx, pgx.TxOptions{}, Scope{Tenant: sentinel, Role: db.cfg.TenantRole}, func(tx Tx) error {
+	p.leakedErr = db.begin(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, Scope{Tenant: sentinel, Role: db.cfg.TenantRole}, func(tx Tx) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+t.ident()+`)`, pgx.QueryExecModeSimpleProtocol).Scan(&p.leaked)
 	})
 	return p

@@ -16,8 +16,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -192,6 +192,7 @@ func connect(ctx context.Context, serverDSN, dbName string, cfg tenancy.Config, 
 		return nil, nil, fmt.Errorf("connect application pool: %w", err)
 	}
 
+	opts = slices.Clone(opts)
 	d := &DB{
 		DB:       tenancy.New(app, resolved, opts...),
 		Config:   resolved,
@@ -472,7 +473,7 @@ func (p savepointPool) savepoint(ctx context.Context) (restoringTx, error) {
 	}
 	var role, tenant string
 	if err := sp.QueryRow(ctx, `SELECT current_setting('role'), COALESCE(current_setting($1, true), '')`, p.setting).Scan(&role, &tenant); err != nil {
-		_ = sp.Rollback(ctx)
+		_ = sp.Rollback(context.WithoutCancel(ctx))
 		return restoringTx{}, err
 	}
 	return restoringTx{Tx: sp, setting: p.setting, role: role, tenant: tenant}, nil
@@ -506,7 +507,7 @@ func (br *pipelineBatchResults) Close() error {
 	br.closed = true
 	br.err = br.BatchResults.Close()
 	if br.err != nil {
-		_ = br.sp.Rollback(br.ctx)
+		_ = br.sp.Rollback(context.WithoutCancel(br.ctx))
 		return br.err
 	}
 	br.err = br.sp.Commit(br.ctx)
@@ -523,7 +524,7 @@ type restoringTx struct {
 // Commit restores the scope the savepoint began with, then releases it.
 func (t restoringTx) Commit(ctx context.Context) error {
 	if _, err := t.Tx.Exec(ctx, `SELECT set_config('role', $1, true), set_config($2, $3, true)`, t.role, t.setting, t.tenant); err != nil {
-		_ = t.Tx.Rollback(ctx)
+		_ = t.Tx.Rollback(context.WithoutCancel(ctx))
 		return err
 	}
 	return t.Tx.Commit(ctx)
@@ -710,24 +711,26 @@ func randomSuffix() string {
 }
 
 // withDatabase rewrites the DSN's database, keeping credentials and
-// parameters.
+// parameters. Supports both URL and libpq keyword/value DSNs.
 func withDatabase(dsn, database string) string {
-	u, err := url.Parse(dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		panic("tenancytest: parse DSN " + dsn + ": " + err.Error())
 	}
-	u.Path = "/" + database
-	return u.String()
+	cfg.Database = database
+	return cfg.ConnString()
 }
 
-// withCredentials rewrites the DSN's user and password.
+// withCredentials rewrites the DSN's user and password. Supports both URL
+// and libpq keyword/value DSNs.
 func withCredentials(dsn, user, password string) string {
-	u, err := url.Parse(dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		panic("tenancytest: parse DSN " + dsn + ": " + err.Error())
 	}
-	u.User = url.UserPassword(user, password)
-	return u.String()
+	cfg.User = user
+	cfg.Password = password
+	return cfg.ConnString()
 }
 
 // rollbackOptions are the options DB was built with.
