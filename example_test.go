@@ -231,6 +231,13 @@ func newHarness(t *testing.T) *tenancytest.DB {
 	}, tenancy.Config{})
 }
 
+func snippetAssertIsolated(t *testing.T, h *tenancytest.DB) {
+	tenancytest.AssertIsolated(t, h, "invoices", "acme", "globex", map[string]any{
+		"customer_id": 7,
+		"number":      "INV-001",
+	})
+}
+
 // What the snippets assume of the application around them.
 
 type Job struct {
