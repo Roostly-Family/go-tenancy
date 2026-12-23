@@ -64,6 +64,24 @@ func afterStatement(t *testing.T, d *tenancy.DB, tenant, other tenancy.TenantID,
 	return s
 }
 
+// requireDeniedAfter runs statement inside one tenant transaction and
+// asserts that reading table afterwards is refused with SQLSTATE 42501
+// (as happens on a hardened NOINHERIT login with no table grants).
+func requireDeniedAfter(t *testing.T, d *tenancy.DB, tenant tenancy.TenantID, table, statement string) {
+	t.Helper()
+	err := d.Tx(tenancy.WithTenant(t.Context(), tenant), func(tx tenancy.Tx) error {
+		if _, err := tx.Exec(t.Context(), statement); err != nil {
+			return err
+		}
+		var n int64
+		return tx.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&n)
+	})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("after %q on %s as tenant %q: got %v, want SQLSTATE 42501", statement, table, tenant, err)
+	}
+}
+
 // requireSeen fails unless what the transaction saw is want. Zero fields
 // are zero rows and an empty setting, which is what most probes expect.
 func requireSeen(t *testing.T, what string, got, want seen) {
@@ -139,15 +157,7 @@ func TestResetRoleInsideATenantTransactionSeesNothing(t *testing.T) {
 
 	requireSeen(t, "an ordinary transaction of tenant a", afterStatement(t, db, a, b, "widgets", ""),
 		seen{all: 2, mine: 2, role: "tenant_app", tenant: string(a)})
-	requireSeen(t, "after RESET ROLE, on the reference table", afterStatement(t, db, a, b, "widgets", "RESET ROLE"),
-		seen{role: "tenancytest_login", tenant: string(a)})
-
-	// Why: the deny. Without it the bare login reads through the central
-	// policy, which applies to it as a member of the central role.
-	const schema = "failclosed_reset_role"
-	table := ownTable(t, schema, a, b, tenantTableDDL(schema, "widgets")[:4]...)
-	requireSeen(t, "after RESET ROLE, on a table with no restrictive deny", afterStatement(t, db, a, b, table, "RESET ROLE"),
-		seen{all: 2, mine: 1, theirs: 1, role: "tenancytest_login", tenant: string(a)})
+	requireDeniedAfter(t, db, a, "widgets", "RESET ROLE")
 }
 
 // TestResetTenantSettingInsideATenantTransactionSeesNothing: RESET of the
@@ -196,8 +206,7 @@ func TestADefaultOnTheTenantRoleNeverReachesATenantTransaction(t *testing.T) {
 		seen{all: 2, mine: 2, role: "tenant_app", tenant: string(a)})
 	requireSeen(t, "after RESET app.tenant_id", afterStatement(t, fresh, a, b, "widgets", "RESET app.tenant_id"),
 		seen{role: "tenant_app", tenant: ""})
-	requireSeen(t, "after RESET ROLE", afterStatement(t, fresh, a, b, "widgets", "RESET ROLE"),
-		seen{role: "tenancytest_login", tenant: string(a)})
+	requireDeniedAfter(t, fresh, a, "widgets", "RESET ROLE")
 }
 
 // TestADefaultOnTheLoginRoleMakesResetReadAnotherTenant: a default set on
@@ -224,8 +233,7 @@ func TestADefaultOnTheLoginRoleMakesResetReadAnotherTenant(t *testing.T) {
 		seen{all: 1, theirs: 1, role: "tenant_app", tenant: string(b)})
 	// The role is still the tenant role: the deny that closes RESET ROLE
 	// does not reach this.
-	requireSeen(t, "on a connection from since, after RESET ROLE", afterStatement(t, fresh, a, b, "widgets", "RESET ROLE"),
-		seen{role: "tenancytest_login", tenant: string(a)})
+	requireDeniedAfter(t, fresh, a, "widgets", "RESET ROLE")
 }
 
 // TestADatabaseDefaultMakesResetReadAnotherTenant: ALTER DATABASE ... SET
@@ -411,12 +419,15 @@ func TestATenantTransactionWritesALargeObjectTheTenantRoleOwns(t *testing.T) {
 		t.Fatalf("a tenant transaction lists %d large objects (err %v), want every one in the database", listed, err)
 	}
 
-	if got, err := largeObjectBare(t, oid); err != nil || got != data {
-		t.Fatalf("the bare login reads %q from the large object (err %v), want %q: it holds the owner's privileges", got, err, data)
+	// The hardened login (NOINHERIT) cannot read the tenant role's large
+	// object without SET ROLE.
+	_, err := largeObjectBare(t, oid)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("the bare login reading tenant_app's large object: got %v, want SQLSTATE 42501", err)
 	}
 
-	_, err := superPool.Exec(t.Context(), `ALTER TABLE pg_largeobject ENABLE ROW LEVEL SECURITY`)
-	var pgErr *pgconn.PgError
+	_, err = superPool.Exec(t.Context(), `ALTER TABLE pg_largeobject ENABLE ROW LEVEL SECURITY`)
 	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
 		t.Fatalf("ENABLE ROW LEVEL SECURITY on pg_largeobject as the superuser: got %v, want the refusal with 42501", err)
 	}

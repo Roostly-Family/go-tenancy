@@ -90,11 +90,11 @@ func TestVerifyAllReportsALargeObjectATenantTransactionWrote(t *testing.T) {
 	if got := largeObjectFaults(t, report); len(got) != 1 || got[0] != want[0] {
 		t.Fatalf("the report holds %+v for the check, want %+v", got, want)
 	}
-	// The login reaches the object through the tenant role, whose finding
-	// ends both: it is recorded neither as at fault nor as reaching none.
+	// The hardened NOINHERIT login does not inherit tenant_app's ownership,
+	// so it records a pass on RoleLogin.
 	for _, f := range report.Findings {
-		if f.Check == tenancy.CheckLargeObjectPrivilege && f.Role == tenancy.RoleLogin {
-			t.Fatalf("the login is recorded on the large object as %+v, want nothing: it reaches the object through the tenant role", f)
+		if f.Check == tenancy.CheckLargeObjectPrivilege && f.Role == tenancy.RoleLogin && f.Outcome != tenancy.OutcomePass {
+			t.Fatalf("the NOINHERIT login is recorded on the large object as %+v, want pass", f)
 		}
 	}
 
@@ -145,7 +145,7 @@ func TestVerifyAllReportsEachWayARoleReachesALargeObject(t *testing.T) {
 		{
 			name:        "it is granted to the tenant role",
 			seed:        func(oid string) string { return `GRANT SELECT ON LARGE OBJECT ` + oid + ` TO tenant_app` },
-			tenantReads: true, bareReads: true,
+			tenantReads: true, bareReads: false,
 			role: tenancy.RoleTenant,
 			line: func(oid string) string {
 				return `tenancy: verify: large object ` + oid + ` is granted to role "tenant_app": no row-level security policy filters a large object, so every tenant's transaction reads and rewrites it, whoever wrote it (REVOKE SELECT, UPDATE ON LARGE OBJECT ` + oid + ` FROM tenant_app)`
@@ -177,12 +177,10 @@ func TestVerifyAllReportsEachWayARoleReachesALargeObject(t *testing.T) {
 		{
 			name:        "the central role owns it",
 			seed:        func(oid string) string { return `ALTER LARGE OBJECT ` + oid + ` OWNER TO tenant_admin` },
-			tenantReads: false, bareReads: true,
-			role: tenancy.RoleLogin,
-			line: func(oid string) string {
-				return `tenancy: verify: role "tenancytest_login" holds the privileges of the owner of large object ` + oid + `, "tenant_admin": no row-level security policy filters a large object, so any connection outside db.Tx reads and rewrites it (ALTER LARGE OBJECT ` + oid + ` OWNER TO a role that runs no request code)`
-			},
-			fix: func(oid string) string { return `ALTER LARGE OBJECT ` + oid + ` OWNER TO postgres` },
+			tenantReads: false, bareReads: false,
+			role: "",
+			line: nil,
+			fix:  func(oid string) string { return `ALTER LARGE OBJECT ` + oid + ` OWNER TO postgres` },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,6 +217,14 @@ func TestVerifyAllReportsEachWayARoleReachesALargeObject(t *testing.T) {
 			}
 
 			// The finding, with the statement that ends it, and nothing else.
+			// When line is nil (central role on a NOINHERIT login), VerifyAll
+			// must stay clean.
+			if tc.line == nil {
+				if err := db.VerifyAll(t.Context(), opts); err != nil {
+					t.Fatalf("VerifyAll must stay clean for NOINHERIT login: %v", err)
+				}
+				return
+			}
 			finding := tc.line(oid)
 			if err := db.VerifyAll(t.Context(), opts); err == nil || err.Error() != finding {
 				t.Fatalf("VerifyAll must report the large object alone, with its fix, got %v", err)
@@ -253,6 +259,13 @@ func TestVerifyAllReportsEachWayARoleReachesALargeObject(t *testing.T) {
 // change of hands that ends it. The decision is pinned on both sides.
 func TestVerifyAllReadsAMembershipWithoutInheritAsReachingNothing(t *testing.T) {
 	requireDB(t)
+	var version int
+	if err := superPool.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatalf("server_version_num: %v", err)
+	}
+	if version < 160000 {
+		t.Skip("GRANT ... WITH INHERIT requires PostgreSQL 16+")
+	}
 	sweepLargeObjects(t)
 	const owner = "verify_large_object_owner"
 	// Registered before anything the role comes to own, so its cleanup
