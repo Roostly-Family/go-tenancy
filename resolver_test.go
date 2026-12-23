@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -122,5 +123,96 @@ func TestValidating(t *testing.T) {
 
 	if len(checked) != 2 {
 		t.Fatalf("membership checks ran %d times (%v), want exactly 2 for non-empty candidates", len(checked), checked)
+	}
+}
+
+func TestQueryParamResolver(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+		want TenantID
+	}{
+		{"present", "/widgets?tenant=acme", "acme"},
+		{"absent", "/widgets?other=1", ""},
+		{"empty", "/widgets?tenant=", ""},
+		{"repeated first wins", "/widgets?tenant=acme&tenant=evil", "acme"},
+		{"url encoded", "/widgets?tenant=acme%2Dcorp", "acme-corp"},
+		{"plus decodes to space", "/widgets?tenant=a+b", "a b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id, err := QueryParam("tenant").ResolveTenant(httptest.NewRequest("GET", tt.url, nil))
+			if err != nil || id != tt.want {
+				t.Fatalf("%s: got (%q, %v), want (%q, nil)", tt.url, id, err, tt.want)
+			}
+		})
+	}
+
+	malformed := []struct {
+		name string
+		url  string
+	}{
+		{"bad escape in unrelated param", "/?tenant=acme&page=%zz"},
+		{"bad escape in first value", "/?tenant=%zz&tenant=acme"},
+		{"bad escape in tenant", "/?tenant=%E0%A4%A"},
+		{"semicolon separator", "/?tenant=acme;other=1"},
+	}
+	for _, tt := range malformed {
+		t.Run(tt.name, func(t *testing.T) {
+			id, err := QueryParam("tenant").ResolveTenant(httptest.NewRequest("GET", tt.url, nil))
+			if err != nil || id != "" {
+				t.Fatalf("%s: got (%q, %v), want a decline: (\"\", nil)", tt.url, id, err)
+			}
+		})
+	}
+}
+
+func TestResolversDeclareWhatTheyRead(t *testing.T) {
+	allow := func(context.Context, TenantID) error { return nil }
+
+	declares := []struct {
+		name string
+		res  Resolver
+		want []string
+	}{
+		{"Header", Header("X-Tenant-ID"), []string{"X-Tenant-ID"}},
+		{"Cookie", Cookie("tenant"), []string{"Cookie"}},
+		{"Validating over Header", Validating(Header("X-Tenant-ID"), allow), []string{"X-Tenant-ID"}},
+		{"Validating over Cookie", Validating(Cookie("tenant"), allow), []string{"Cookie"}},
+	}
+	for _, tt := range declares {
+		v, ok := tt.res.(Varyer)
+		if !ok {
+			t.Fatalf("%s does not implement Varyer", tt.name)
+		}
+		if got := v.Vary(); !slices.Equal(got, tt.want) {
+			t.Fatalf("%s.Vary() = %v, want %v", tt.name, got, tt.want)
+		}
+		// Returned slice must be defensive so callers cannot mutate the resolver.
+		s := v.Vary()
+		s[0] = "Mutated"
+		if got := v.Vary(); !slices.Equal(got, tt.want) {
+			t.Fatalf("%s.Vary() mutated to %v, want %v", tt.name, got, tt.want)
+		}
+	}
+
+	bare := ResolverFunc(func(r *http.Request) (TenantID, error) {
+		return TenantID(r.Header.Get("X-Tenant-ID")), nil
+	})
+	declaresNothing := []struct {
+		name string
+		res  Resolver
+	}{
+		{"Subdomain", Subdomain("example.com")},
+		{"PathParam", PathParam("tenant")},
+		{"QueryParam", QueryParam("tenant")},
+		{"Validating over Subdomain", Validating(Subdomain("example.com"), allow)},
+		{"Validating over QueryParam", Validating(QueryParam("tenant"), allow)},
+		{"a ResolverFunc", bare},
+	}
+	for _, tt := range declaresNothing {
+		if v, ok := tt.res.(Varyer); ok && len(v.Vary()) != 0 {
+			t.Fatalf("%s declared Vary %v, want none", tt.name, v.Vary())
+		}
 	}
 }

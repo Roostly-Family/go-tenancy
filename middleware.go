@@ -1,10 +1,14 @@
 package tenancy
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"slices"
+	"strings"
 )
 
 // ErrTenantDenied is what a resolver returns, wrapped or not, to refuse a
@@ -49,6 +53,13 @@ func Middleware(resolvers ...Resolver) func(http.Handler) http.Handler {
 // authentication middleware first: resolvers commonly read identity from
 // the request context that auth middleware sets.
 //
+// When a resolver reads the tenant from a request header — Header, Cookie,
+// or a custom one implementing Varyer — the response carries a Vary header
+// naming what was read, so a shared cache keeps one entry per value rather
+// than serving tenant A's response to tenant B. Custom NotFound and OnError
+// handlers receive the same Vary wrapper; the default 404 and 500 stay
+// unchanged.
+//
 // It panics when given no resolver: middleware that can resolve nothing
 // would answer every request with a 404.
 func MiddlewareWithOptions(opts MiddlewareOptions, resolvers ...Resolver) func(http.Handler) http.Handler {
@@ -61,6 +72,7 @@ func MiddlewareWithOptions(opts MiddlewareOptions, resolvers ...Resolver) func(h
 			panic(fmt.Sprintf("tenancy: Middleware resolver at index %d is nil", i))
 		}
 	}
+	vary := declaredVary(resolvers)
 	notFound := opts.NotFound
 	if notFound == nil {
 		notFound = http.HandlerFunc(uniformNotFound)
@@ -77,17 +89,29 @@ func MiddlewareWithOptions(opts MiddlewareOptions, resolvers ...Resolver) func(h
 				id, err := res.ResolveTenant(r)
 				switch {
 				case errors.Is(err, ErrTenantDenied), errors.Is(err, ErrNoTenant):
-					notFound.ServeHTTP(w, r)
+					if opts.NotFound != nil {
+						notFound.ServeHTTP(varying(w, vary), r)
+					} else {
+						notFound.ServeHTTP(w, r)
+					}
 					return
 				case err != nil:
-					onError(w, r, err)
+					if opts.OnError != nil {
+						onError(varying(w, vary), r, err)
+					} else {
+						onError(w, r, err)
+					}
 					return
 				case id != "":
-					next.ServeHTTP(w, r.WithContext(WithTenant(r.Context(), id)))
+					next.ServeHTTP(varying(w, vary), r.WithContext(WithTenant(r.Context(), id)))
 					return
 				}
 			}
-			notFound.ServeHTTP(w, r)
+			if opts.NotFound != nil {
+				notFound.ServeHTTP(varying(w, vary), r)
+			} else {
+				notFound.ServeHTTP(w, r)
+			}
 		})
 	}
 }
@@ -97,4 +121,122 @@ func MiddlewareWithOptions(opts MiddlewareOptions, resolvers ...Resolver) func(h
 // exist" from "you are not a member".
 func uniformNotFound(w http.ResponseWriter, _ *http.Request) {
 	http.Error(w, "not found", http.StatusNotFound)
+}
+
+// declaredVary lists the request headers the resolvers read. Every resolver
+// counts, not only the one that resolves a given request: whether the
+// request carries the header an earlier resolver reads decides which tenant
+// the later ones are even asked for.
+func declaredVary(resolvers []Resolver) []string {
+	var names []string
+	for _, res := range resolvers {
+		if v, ok := res.(Varyer); ok {
+			names = append(names, v.Vary()...)
+		}
+	}
+	return names
+}
+
+// varying returns w wrapped so the response carries Vary for names, or w
+// itself when no resolver reads a request header.
+func varying(w http.ResponseWriter, names []string) http.ResponseWriter {
+	if len(names) == 0 {
+		return w
+	}
+	return &varyWriter{ResponseWriter: w, names: names}
+}
+
+// varyWriter adds the resolvers' headers to Vary as the response is
+// written, not before the handler runs: a handler or a later middleware
+// that sets Vary itself would otherwise replace the declaration instead of
+// extending it.
+type varyWriter struct {
+	http.ResponseWriter
+	names []string
+
+	// sent says the headers have gone out, with Vary merged or without
+	// it: nothing a later write puts in the header map reaches the client.
+	sent bool
+}
+
+func (w *varyWriter) WriteHeader(code int) {
+	w.vary()
+	w.sent = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *varyWriter) Write(p []byte) (int, error) {
+	w.vary()
+	w.sent = true
+	return w.ResponseWriter.Write(p)
+}
+
+// Flush, FlushError, Hijack and ReadFrom keep what handlers expect of the
+// writer underneath: a streaming response, a protocol upgrade or a file
+// copy must not notice the wrapping.
+func (w *varyWriter) Flush() {
+	_ = w.FlushError()
+}
+
+func (w *varyWriter) FlushError() error {
+	w.vary()
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	w.sent = w.sent || err == nil
+	return err
+}
+
+func (w *varyWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *varyWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.vary()
+	n, err := io.Copy(w.ResponseWriter, r)
+	if n > 0 {
+		w.sent = true
+	}
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the rest of the writer
+// underneath.
+func (w *varyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// vary merges into whatever the header map holds now, and stops once the
+// headers have gone out. It cannot be done once, before the handler: a
+// handler may set its own Vary, and io.Copy with an empty source reaches
+// ReadFrom without a byte being sent, so the headers can still change
+// after that.
+func (w *varyWriter) vary() {
+	if w.sent {
+		return
+	}
+	addVary(w.Header(), w.names)
+}
+
+// addVary adds names to the Vary already on h, as one value and once each.
+// A "*" in either means the response varies by everything, which cannot be
+// combined with field names.
+func addVary(h http.Header, names []string) {
+	var fields []string
+	for _, v := range h.Values("Vary") {
+		for field := range strings.SplitSeq(v, ",") {
+			if field = strings.TrimSpace(field); field == "*" {
+				return
+			}
+			if field != "" {
+				fields = append(fields, field)
+			}
+		}
+	}
+	if slices.Contains(names, "*") {
+		h.Set("Vary", "*")
+		return
+	}
+	for _, name := range names {
+		if !slices.ContainsFunc(fields, func(field string) bool { return strings.EqualFold(field, name) }) {
+			fields = append(fields, name)
+		}
+	}
+	h.Set("Vary", strings.Join(fields, ", "))
 }
