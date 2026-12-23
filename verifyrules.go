@@ -343,7 +343,7 @@ func ruleLoginAttributes(e *evaluation) {
 // and from PostgreSQL 16 with the SET option.
 func ruleRoleMembership(e *evaluation) {
 	r := &e.s.roles
-	for _, role := range r.switched {
+	for _, role := range e.s.switchedRoles() {
 		e.verdict(CheckRoleMembership, "", role.position, when(!role.member, "role %q is not granted to %q; SET ROLE will fail at runtime", role.name, r.login.name))
 		if role.member && r.server >= firstVersionWithSetOption {
 			// The right to switch is judged of a member only: of a role
@@ -359,7 +359,7 @@ func ruleRoleMembership(e *evaluation) {
 // BYPASSRLS. A transaction runs as the role it switches into, and an
 // attribute on it is worth what it would be on the login: every row.
 func ruleSwitchedAttributes(e *evaluation) {
-	for _, role := range e.s.roles.switched {
+	for _, role := range e.s.switchedRoles() {
 		e.verdict(CheckRoleSuperuser, "", role.position, when(role.super, "role %q is a superuser, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOSUPERUSER)", role.name, role.quoted))
 		e.verdict(CheckRoleBypassRLS, "", role.position, when(role.bypass, "role %q has BYPASSRLS, which bypasses every row-level security policy in each transaction that switches into it (ALTER ROLE %s NOBYPASSRLS)", role.name, role.quoted))
 	}
@@ -370,6 +370,19 @@ func ruleSwitchedAttributes(e *evaluation) {
 // tenant transaction.
 func ruleTenantInheritsCentral(e *evaluation) {
 	r := &e.s.roles
+	if e.s.centralPool {
+		if r.centralLogin.name == "" {
+			return
+		}
+		tenant := r.switched[0]
+		e.verdict(CheckTenantInheritsCentral, "", RoleLogin, when(r.loginReachesCentral,
+			"the tenant login %q is a member of the central pool login %q, so a tenant connection can switch into it (REVOKE %s FROM %s)",
+			r.login.name, r.centralLogin.name, r.centralLogin.quoted, r.login.quoted))
+		e.verdict(CheckTenantInheritsCentral, "", RoleTenant, when(r.tenantReachesCentralLogin,
+			"the tenant role %q is a member of the central pool login %q, so tenant transactions can reach it (REVOKE %s FROM %s)",
+			tenant.name, r.centralLogin.name, r.centralLogin.quoted, tenant.quoted))
+		return
+	}
 	tenant, central := r.switched[0], r.switched[1]
 	e.verdict(CheckTenantInheritsCentral, "", RoleTenant, when(r.tenantReachesCentral,
 		"the central role %q reaches the tenant role %q, so the central policies apply inside every tenant transaction and a tenant reads every row (REVOKE %s FROM %s)",
@@ -405,7 +418,7 @@ func ruleLoginDefaultRole(e *evaluation) {
 // the tenant tables.
 func ruleLoginInherits(e *evaluation) {
 	r := &e.s.roles
-	for _, role := range r.switched {
+	for _, role := range e.s.switchedRoles() {
 		if !role.member {
 			continue
 		}
@@ -467,7 +480,7 @@ func rulePartitionRLSForced(e *evaluation, t, p *relation) {
 // privileges it holds: without one the role sees nothing. A policy bound
 // to PUBLIC is not counted; rulePolicyPublic reports it.
 func rulePolicyPerRole(e *evaluation, t *relation) {
-	for _, role := range e.s.roles.switched {
+	for _, role := range e.s.switchedRoles() {
 		n := countPolicies(t, func(p policy) bool {
 			reaches := p.reachesTenant
 			if role.position == RoleCentral {
@@ -613,16 +626,19 @@ func countPolicies(t *relation, match func(policy) bool) int {
 func (e *evaluation) privileges(r *relation) {
 	roles := &e.s.roles
 	seen := make(map[string]bool, 3)
-	for _, role := range []struct {
+	type privRole struct {
 		actingRole
 		quoted string
 		above  bool
 		holds  holds
-	}{
-		{roles.switched[0].actingRole, roles.switched[0].quoted, roles.switched[0].above(), r.held.tenant},
-		{roles.switched[1].actingRole, roles.switched[1].quoted, roles.switched[1].above(), r.held.central},
-		{actingRole{roles.login.name, RoleLogin}, roles.login.quoted, roles.loginSuper || roles.loginBypass, r.held.login},
-	} {
+	}
+	checkRoles := make([]privRole, 0, 3)
+	checkRoles = append(checkRoles, privRole{roles.switched[0].actingRole, roles.switched[0].quoted, roles.switched[0].above(), r.held.tenant})
+	if !e.s.centralPool {
+		checkRoles = append(checkRoles, privRole{roles.switched[1].actingRole, roles.switched[1].quoted, roles.switched[1].above(), r.held.central})
+	}
+	checkRoles = append(checkRoles, privRole{actingRole{roles.login.name, RoleLogin}, roles.login.quoted, roles.loginSuper || roles.loginBypass, r.held.login})
+	for _, role := range checkRoles {
 		// A name two of them share is judged once, and a role already
 		// reported as standing above the policies holds everything on
 		// every relation by definition: said again here, it would only

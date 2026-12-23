@@ -103,8 +103,9 @@ func WithHooks(h Hooks) Option {
 // Config.CentralRole empty: New panics when it is set, since nothing
 // would switch into it, and when p is nil or the pool New was given.
 //
-// Verify does not judge a DB with a central pool yet, and returns an
-// error.
+// Verify and VerifyAll judge a DB with a central pool: role checks run on
+// the tenant pool, central-login reachability and catalog reads run on p,
+// and tenant policies are checked without requiring a central role policy.
 func WithCentralPool(p Pool) Option {
 	return func(o *options) { o.centralPool, o.centralPoolSet = p, true }
 }

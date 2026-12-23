@@ -65,6 +65,50 @@ END
 	}
 }
 
+// ReferenceRolesSeparateCentralSQL returns the statements that create the
+// roles for WithCentralPool: the tenant role (NOLOGIN), login (LOGIN
+// NOINHERIT, granted only the tenant role — never centralLogin), and
+// centralLogin (LOGIN BYPASSRLS), which runs central transactions on its
+// own pool without a role switch.
+//
+// cfg.CentralRole is ignored (leave it empty when calling New with
+// WithCentralPool). Both logins are created without passwords; set
+// credentials outside this SQL.
+func ReferenceRolesSeparateCentralSQL(cfg Config, login, centralLogin string) []string {
+	tenantName := cfg.TenantRole
+	if tenantName == "" {
+		tenantName = DefaultTenantRole
+	}
+	tenant, user, central := quoteIdent(tenantName), quoteIdent(login), quoteIdent(centralLogin)
+	createBody := `
+BEGIN
+	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ` + quoteLiteral(tenantName) + `) THEN
+		CREATE ROLE ` + tenant + ` NOLOGIN;
+	END IF;
+	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ` + quoteLiteral(login) + `) THEN
+		CREATE ROLE ` + user + ` LOGIN NOINHERIT;
+	END IF;
+	IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ` + quoteLiteral(centralLogin) + `) THEN
+		CREATE ROLE ` + central + ` LOGIN BYPASSRLS;
+	END IF;
+END
+`
+	grantBody := `
+BEGIN
+	IF current_setting('server_version_num')::int >= 160000 THEN
+		EXECUTE ` + quoteLiteral(`GRANT `+tenant+` TO `+user+` WITH INHERIT FALSE, SET TRUE`) + `;
+	ELSE
+		EXECUTE ` + quoteLiteral(`GRANT `+tenant+` TO `+user) + `;
+	END IF;
+END
+`
+	return []string{
+		`DO ` + dollarQuote(createBody),
+		`ALTER ROLE ` + user + ` NOINHERIT`,
+		`DO ` + dollarQuote(grantBody),
+	}
+}
+
 // dollarQuote wraps body in a dollar-quote tag that does not appear in body,
 // preventing identifier values containing "$do$" from breaking out of DO blocks.
 func dollarQuote(body string) string {

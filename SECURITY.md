@@ -16,8 +16,8 @@ Security fixes are released on the latest minor version line:
 
 | Version | Supported |
 | --- | --- |
-| `v0.6.x` | Yes |
-| `< v0.6.0` | No |
+| `v0.7.x` | Yes |
+| `< v0.7.0` | No |
 
 ## Threat Model & Scope
 
@@ -39,9 +39,8 @@ Out of scope (application responsibilities):
 - Arbitrary SQL injection inside a `db.Tx` callback when the login role holds
   `SET TRUE` on both `tenant_app` and `tenant_admin` (use `WithCentralPool`
   with separate database logins if your threat model includes SQL injection
-  inside tenant transactions; note `Verify` and `tenancytest` do not support
-  `WithCentralPool` yet, and `ReferenceRolesSQL` still grants `CentralRole`
-  when called with a default `Config`).
+  inside tenant transactions; provision roles with
+  `ReferenceRolesSeparateCentralSQL` and verify with `Verify`/`VerifyAll`).
 - Missing `WHERE` clauses on shared (non-RLS) tables.
 - Application-level authorization or membership checks inside `Validating`.
 - Calling `tx.Conn()` or `tx.LargeObjects()` directly and bypassing row-level

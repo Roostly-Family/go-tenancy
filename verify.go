@@ -109,10 +109,6 @@ func (db *DB) VerifyWithReport(ctx context.Context, tables ...string) (*Report, 
 	return db.VerifyAllWithReport(ctx, VerifyOptions{Tables: tables})
 }
 
-// errVerifyCentralPool is what Verify returns for a DB with a central
-// pool, whose roles it cannot judge yet.
-var errVerifyCentralPool = errors.New("tenancy: verify: a DB with WithCentralPool cannot be verified yet")
-
 // VerifyOptions configures a verification.
 type VerifyOptions struct {
 	// Tables, when set, verifies these tables — plain or
@@ -230,9 +226,6 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 // what stopped the rest. Otherwise the findings that are not passes or
 // warnings are the lines of the error, in its order.
 func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
-	if db.opts.centralPoolSet {
-		return nil, errVerifyCentralPool
-	}
 	if len(opts.Tables) > 0 && (len(opts.Schemas) > 0 || len(opts.Shared) > 0) {
 		return nil, errors.New("tenancy: verify: VerifyOptions.Tables cannot be combined with Schemas or Shared")
 	}
@@ -261,7 +254,7 @@ func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Rep
 // central role, and the probes on the tables that hold rows follow. Then
 // the rules judge everything that was read.
 func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Context, *snapshot, pgx.Tx) error) (*Report, error) {
-	s := &snapshot{cfg: db.cfg, column: run.opts.TenantColumn}
+	s := &snapshot{cfg: db.cfg, centralPool: db.opts.centralPoolSet, column: run.opts.TenantColumn}
 	if s.column == "" {
 		s.column = defaultTenantColumn
 	}
@@ -273,8 +266,14 @@ func (db *DB) verify(ctx context.Context, run verifyRun, load func(context.Conte
 		// context. Wrapping here would prefix either a second time.
 		return nil, err
 	}
-	if central := s.roles.central(); central.member && central.canSet {
+	central := s.roles.central()
+	if s.centralPool || (central.member && central.canSet) {
 		readErr := db.CentralWithOptions(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+			if s.centralPool {
+				if err := s.loadCentralLogin(ctx, tx); err != nil {
+					return err
+				}
+			}
 			if err := load(ctx, s, tx); err != nil {
 				return err
 			}

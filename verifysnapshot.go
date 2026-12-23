@@ -23,8 +23,9 @@ import (
 // snapshot is everything one verification read: the roles, and — when the
 // login can switch into the central role — the catalog and the probes.
 type snapshot struct {
-	cfg   Config
-	roles roleSnapshot
+	cfg         Config
+	centralPool bool
+	roles       roleSnapshot
 
 	// column is the tenant column the probes read: VerifyOptions'
 	// TenantColumn, tenant_id by default.
@@ -62,6 +63,12 @@ type roleSnapshot struct {
 	// tenantReachesCentral says whether the tenant role holds the central
 	// role's privileges, and with them the central policies.
 	tenantReachesCentral bool
+
+	// centralLogin, loginReachesCentral, and tenantReachesCentralLogin
+	// are populated when WithCentralPool is used.
+	centralLogin              roleName
+	loginReachesCentral       bool
+	tenantReachesCentralLogin bool
 }
 
 // switchedRole is one of the roles the transactions switch into, and what
@@ -274,16 +281,42 @@ func (s *snapshot) loadRoles(ctx context.Context, tx pgx.Tx) error {
 
 	// USAGE is what the server asks when it applies a policy; a
 	// membership granted without INHERIT gives none.
-	if err := tx.QueryRow(ctx, `SELECT pg_has_role($1::name, $2::name, 'USAGE')`, s.cfg.TenantRole, s.cfg.CentralRole).Scan(&r.tenantReachesCentral); err != nil {
+	if !s.centralPool {
+		if err := tx.QueryRow(ctx, `SELECT pg_has_role($1::name, $2::name, 'USAGE')`, s.cfg.TenantRole, s.cfg.CentralRole).Scan(&r.tenantReachesCentral); err != nil {
+			return problem("%w", err)
+		}
+	}
+	return nil
+}
+
+// loadCentralLogin runs on the WithCentralPool connection and records its
+// login role and whether the tenant login or tenant role can reach it.
+func (s *snapshot) loadCentralLogin(ctx context.Context, tx pgx.Tx) error {
+	r := &s.roles
+	if err := tx.QueryRow(ctx, `SELECT session_user, quote_ident(session_user),
+		       pg_has_role($1::name, session_user, 'MEMBER'),
+		       pg_has_role($2::name, session_user, 'MEMBER')`,
+		r.login.name, s.cfg.TenantRole).Scan(&r.centralLogin.name, &r.centralLogin.quoted, &r.loginReachesCentral, &r.tenantReachesCentralLogin); err != nil {
 		return problem("%w", err)
 	}
 	return nil
 }
 
-// switchedInto are the two roles the transactions switch into — the
-// tenant role and the central role, in that order.
+// switchedInto are the roles transactions switch into — the tenant role
+// and, without WithCentralPool, the central role.
 func (s *snapshot) switchedInto() []actingRole {
+	if s.centralPool {
+		return []actingRole{{s.cfg.TenantRole, RoleTenant}}
+	}
 	return []actingRole{{s.cfg.TenantRole, RoleTenant}, {s.cfg.CentralRole, RoleCentral}}
+}
+
+// switchedRoles returns the roleSnapshot entries active for this snapshot.
+func (s *snapshot) switchedRoles() []switchedRole {
+	if s.centralPool {
+		return s.roles.switched[:1]
+	}
+	return s.roles.switched[:]
 }
 
 // loadTables reads the tables Verify was named, through the central role.
@@ -390,7 +423,7 @@ const largeObjectQuery = `
 		SELECT m.oid,
 		       pg_get_userbyid(m.lomowner) AS owner,
 		       pg_has_role($1::name, m.lomowner, 'USAGE') AS tenant_owns,
-		       pg_has_role(session_user, m.lomowner, 'USAGE') AS login_owns,
+		       pg_has_role($2::name, m.lomowner, 'USAGE') AS login_owns,
 		       tg.name AS tenant_grantee, tg.quoted AS tenant_grantee_sql,
 		       lg.name AS login_grantee, lg.quoted AS login_grantee_sql,
 		       EXISTS (SELECT 1 FROM aclexplode(m.lomacl) a WHERE a.grantee = 0) AS public
@@ -408,9 +441,9 @@ const largeObjectQuery = `
 			SELECT pg_get_userbyid(a.grantee) AS name, quote_ident(pg_get_userbyid(a.grantee)) AS quoted
 			FROM aclexplode(m.lomacl) a
 			WHERE a.grantee <> 0
-			  AND (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = session_user)
-			       OR pg_has_role(session_user, a.grantee, 'USAGE'))
-			ORDER BY (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = session_user)) DESC, a.grantee
+			  AND (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2::name)
+			       OR pg_has_role($2::name, a.grantee, 'USAGE'))
+			ORDER BY (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2::name)) DESC, a.grantee
 			LIMIT 1
 		) lg ON true
 	) reach
@@ -426,7 +459,7 @@ func (s *snapshot) loadLargeObjects(ctx context.Context, tx pgx.Tx) error {
 			&o.tenantGrantee.name, &o.tenantGrantee.quoted,
 			&o.loginGrantee.name, &o.loginGrantee.quoted, &o.public)
 		return o, err
-	}, s.cfg.TenantRole)
+	}, s.cfg.TenantRole, s.roles.login.name)
 	if err != nil {
 		return err
 	}
@@ -474,7 +507,7 @@ func (s *snapshot) loadRelations(ctx context.Context, tx pgx.Tx, schemas []strin
 		       COALESCE((SELECT o.option_value::boolean FROM pg_options_to_table(c.reloptions) AS o WHERE o.option_name = 'security_invoker'), false),
 		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege($2, c.oid, 'SELECT'),
 		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND (has_any_column_privilege($2, c.oid, 'INSERT, UPDATE') OR has_table_privilege($2::name, c.oid, 'DELETE')),
-		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege(session_user, c.oid, 'SELECT'),
+		       c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_any_column_privilege($5::name, c.oid, 'SELECT'),
 		       `+roleColumns+`
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -487,7 +520,7 @@ func (s *snapshot) loadRelations(ctx context.Context, tx pgx.Tx, schemas []strin
 					&r.rel.rls, &r.rel.forced, &r.rel.invoker, &r.rel.readable, &r.rel.writable, &r.rel.loginReadable},
 				&r.rel.owner, &r.rel.held)
 			return r, err
-		}, schemas, s.cfg.TenantRole, s.cfg.CentralRole, oids)
+		}, schemas, s.cfg.TenantRole, s.cfg.CentralRole, oids, s.roles.login.name)
 	if err != nil {
 		return err
 	}
@@ -535,9 +568,9 @@ func (s *snapshot) loadPolicies(ctx context.Context, tx pgx.Tx, oids []uint32) e
 	rows, err := queryAll(ctx, tx, `
 		SELECT p.polrelid, p.polname, p.polpermissive, p.polcmd::text,
 		       ARRAY(SELECT CASE WHEN r = 0 THEN 'public' ELSE pg_get_userbyid(r)::text END FROM unnest(p.polroles) AS r ORDER BY 1),
-		       EXISTS (SELECT 1 FROM unnest(p.polroles) AS r WHERE r = 0 OR pg_has_role(session_user, r, 'USAGE')),
+		       EXISTS (SELECT 1 FROM unnest(p.polroles) AS r WHERE r = 0 OR pg_has_role($4::name, r, 'USAGE')),
 		       EXISTS (SELECT 1 FROM unnest(p.polroles) AS r WHERE r = 0 OR pg_has_role($2::name, r, 'USAGE')),
-		       EXISTS (SELECT 1 FROM unnest(p.polroles) AS r WHERE r = 0 OR pg_has_role($3::name, r, 'USAGE')),
+		       CASE WHEN $3::text = '' THEN false ELSE EXISTS (SELECT 1 FROM unnest(p.polroles) AS r WHERE r = 0 OR pg_has_role($3::name, r, 'USAGE')) END,
 		       COALESCE(pg_get_expr(p.polqual, p.polrelid), ''),
 		       COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '')
 		FROM pg_policy p
@@ -548,7 +581,7 @@ func (s *snapshot) loadPolicies(ctx context.Context, tx pgx.Tx, oids []uint32) e
 			err := rows.Scan(&r.oid, &r.p.name, &r.p.permissive, &r.p.cmd, &r.p.roles,
 				&r.p.reachesLogin, &r.p.reachesTenant, &r.p.reachesCentral, &r.p.using, &r.p.withCheck)
 			return r, err
-		}, oids, s.cfg.TenantRole, s.cfg.CentralRole)
+		}, oids, s.cfg.TenantRole, s.cfg.CentralRole, s.roles.login.name)
 	if err != nil {
 		return err
 	}
@@ -800,8 +833,9 @@ type roleHolds struct {
 // member without it is not.
 const roleColumns = `pg_get_userbyid(c.relowner), quote_ident(pg_get_userbyid(c.relowner)),
 		       has_table_privilege($2::name, c.oid, 'TRUNCATE'), pg_has_role($2::name, c.relowner, 'USAGE'),
-		       has_table_privilege($3::name, c.oid, 'TRUNCATE'), pg_has_role($3::name, c.relowner, 'USAGE'),
-		       has_table_privilege(session_user, c.oid, 'TRUNCATE'), pg_has_role(session_user, c.relowner, 'USAGE')`
+		       CASE WHEN $3::text = '' THEN false ELSE has_table_privilege($3::name, c.oid, 'TRUNCATE') END,
+		       CASE WHEN $3::text = '' THEN false ELSE pg_has_role($3::name, c.relowner, 'USAGE') END,
+		       has_table_privilege($5::name, c.oid, 'TRUNCATE'), pg_has_role($5::name, c.relowner, 'USAGE')`
 
 // scanner is what pgx.Row and pgx.Rows have in common.
 type scanner interface {
