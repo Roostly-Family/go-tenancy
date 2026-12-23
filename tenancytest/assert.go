@@ -117,7 +117,7 @@ func isolationProblems(ctx context.Context, h *DB, table string, owner, intruder
 	// still returns to the pool.
 	defer outer.Rollback(context.WithoutCancel(ctx))
 
-	p := &prover{t: t, outer: outer, owner: owner, intruder: intruder, row: row}
+	p := &prover{h: h, t: t, outer: outer, owner: owner, intruder: intruder, row: row}
 	if err := p.seed(ctx); err != nil {
 		return unprovable(table, "%v", err)
 	}
@@ -289,6 +289,7 @@ type held struct {
 // they all run in, the owner's row, and what the two tenants held when
 // the proofs began.
 type prover struct {
+	h        *DB
 	t        *proofTable
 	outer    pgx.Tx
 	owner    tenancy.TenantID
@@ -300,8 +301,12 @@ type prover struct {
 
 // savepointDB returns a tenancy.DB whose transactions are savepoints of
 // tx: the harness's rollback mode, on a transaction the caller owns.
-func savepointDB(tx pgx.Tx) *tenancy.DB {
-	return tenancy.New(savepointPool{outer: tx}, tenancy.Config{})
+func (p *prover) savepointDB(tx pgx.Tx) *tenancy.DB {
+	setting := p.h.Config.Setting
+	if setting == "" {
+		setting = tenancy.DefaultSetting
+	}
+	return tenancy.New(savepointPool{outer: tx, setting: setting}, p.h.Config, p.h.rollbackOptions()...)
 }
 
 // errOwnerBlind is the seed's RETURNING answering with no row.
@@ -315,7 +320,7 @@ var errOwnerBlind = errors.New("no row came back")
 func (p *prover) seed(ctx context.Context) error {
 	columns, placeholders, args := p.t.rowInsert(string(p.owner), p.row)
 	sql := "INSERT INTO " + p.t.ident + " (" + p.t.list(columns) + ") VALUES (" + strings.Join(placeholders, ", ") + ") RETURNING " + p.t.list(p.t.pk)
-	err := savepointDB(p.outer).Tx(tenancy.WithTenant(ctx, p.owner), func(tx tenancy.Tx) error {
+	err := p.savepointDB(p.outer).Tx(tenancy.WithTenant(ctx, p.owner), func(tx tenancy.Tx) error {
 		rows, err := tx.Query(ctx, sql, args...)
 		if err != nil {
 			return err
@@ -349,7 +354,7 @@ func (p *prover) held(ctx context.Context, tx pgx.Tx) (held, error) {
 		" (SELECT count(*) FROM " + p.t.ident + " WHERE " + p.t.where(2) + " AND " + column + " = " + p.t.tenantParam(1) + ")" +
 		" FROM " + p.t.ident
 	var h held
-	err := savepointDB(tx).Central(ctx, func(central pgx.Tx) error {
+	err := p.savepointDB(tx).Central(ctx, func(central pgx.Tx) error {
 		return central.QueryRow(ctx, sql, append([]any{string(p.owner)}, p.key...)...).Scan(&h.rows, &h.mine)
 	})
 	if err != nil {
@@ -478,7 +483,7 @@ func (p *prover) prove(ctx context.Context, pr proof) error {
 	defer sp.Rollback(context.WithoutCancel(ctx))
 
 	o := outcome{}
-	o.err = savepointDB(sp).Tx(tenancy.WithTenant(ctx, p.intruder), func(tx tenancy.Tx) error {
+	o.err = p.savepointDB(sp).Tx(tenancy.WithTenant(ctx, p.intruder), func(tx tenancy.Tx) error {
 		var err error
 		o.tag, err = pr.attack(ctx, tx)
 		return err

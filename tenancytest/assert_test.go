@@ -308,7 +308,7 @@ func TestAssertIsolatedProvesACompositeKeyAndAUuidTenant(t *testing.T) {
 			USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
 			WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)`,
 		`CREATE POLICY central_access ON labels TO tenant_admin USING (true)`,
-		`CREATE POLICY bare_login_deny ON labels AS RESTRICTIVE TO app_user USING (false)`,
+		`CREATE POLICY bare_login_deny ON labels AS RESTRICTIVE TO tenancytest_login USING (false)`,
 	})
 
 	const (
