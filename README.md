@@ -435,8 +435,8 @@ func newHarness(t *testing.T) *tenancytest.DB {
 
 ```go
 tenancytest.AssertIsolated(t, h, "invoices", "acme", "globex", map[string]any{
-    "customer_id": 7,
-    "number":      "INV-001",
+	"customer_id": 7,
+	"number":      "INV-001",
 })
 ```
 

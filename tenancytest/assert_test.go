@@ -364,8 +364,8 @@ const tenantMatches = "tenant_id = NULLIF(current_setting('app.tenant_id', true)
 // protects items for the tenant role.
 func isolationPolicy(t *testing.T) string {
 	t.Helper()
-	for _, stmt := range itemsMigration {
-		if strings.HasPrefix(stmt, "CREATE POLICY tenant_isolation ON items") {
+	for _, stmt := range itemsMigration() {
+		if strings.HasPrefix(stmt, "CREATE POLICY tenant_isolation ON ") {
 			return stmt
 		}
 	}
