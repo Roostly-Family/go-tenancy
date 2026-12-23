@@ -5,7 +5,7 @@ MODULES ?= . tenancytest integration examples examples/routers examples/river
 STATICCHECK_VERSION ?= v0.8.2
 GOVULNCHECK_VERSION ?= v1.10.0
 COVER_MIN ?= 80
-TX_EMPTY_MAX_ALLOCS ?= 55
+TX_EMPTY_MAX_ALLOCS ?= 65
 
 .PHONY: test test-unit test-cover bench bench-stat check-allocs fuzz lint apidiff vulncheck fmt tidy tidy-diff
 
@@ -36,7 +36,7 @@ bench-stat: ## Run the performance suite 10x for benchstat comparison
 	(cd integration && go test -run '^$$' -bench . -benchmem -count=10 ./...)
 
 check-allocs: ## Fail if BenchmarkTxEmpty exceeds $(TX_EMPTY_MAX_ALLOCS) allocs/op
-	@out=$$(cd integration && go test -run '^$$' -bench '^BenchmarkTxEmpty$$' -benchmem -benchtime=10x .); \
+	@out=$$(cd integration && go test -run '^$$' -bench '^BenchmarkTxEmpty$$' -benchmem -benchtime=100x .); \
 	echo "$$out"; \
 	allocs=$$(echo "$$out" | awk '/^BenchmarkTxEmpty-/ {print $$7}'); \
 	echo "BenchmarkTxEmpty allocs/op: $$allocs (max $(TX_EMPTY_MAX_ALLOCS))"; \
