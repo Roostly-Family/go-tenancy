@@ -28,19 +28,10 @@ import (
 )
 
 // baseStatements are the schema before anything protects a table: the
-// roles and the grants of the README's "Database setup", then each table
-// with its constraints, the view, the partitions and the materialized
-// view. Every statement can be run again.
-var baseStatements = []string{
-	`GRANT USAGE ON SCHEMA public TO tenant_app, tenant_admin`,
-	// TRUNCATE and REFERENCES are left out on purpose. Neither is subject
-	// to row-level security, so no grant here may add them.
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tenant_app`,
-	`GRANT SELECT ON ALL TABLES IN SCHEMA public TO tenant_admin`,
-	`ALTER DEFAULT PRIVILEGES IN SCHEMA public
-		GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app`,
-	`ALTER DEFAULT PRIVILEGES IN SCHEMA public
-		GRANT SELECT ON TABLES TO tenant_admin`,
+// reference grants from tenancy.ReferenceGrantsSQL, then each table with
+// its constraints, the view, the partitions and the materialized view.
+// Every statement can be run again.
+var baseStatements = append(tenancy.ReferenceGrantsSQL(tenancy.Config{}, "public"),
 
 	// A unique constraint includes tenant_id. The one on (tenant_id, id)
 	// is what a foreign key can point at; the one on (tenant_id, email) is
@@ -108,7 +99,7 @@ var baseStatements = []string{
 	`CREATE MATERIALIZED VIEW IF NOT EXISTS invoice_totals AS
 		SELECT tenant_id, count(*) AS invoices FROM invoices GROUP BY tenant_id`,
 	`REVOKE SELECT ON invoice_totals FROM tenant_app`,
-}
+)
 
 // The tables that hold tenant rows and take the policies, and the
 // partitions of the partitioned one among them, which take the flags of

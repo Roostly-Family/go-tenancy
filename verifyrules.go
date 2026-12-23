@@ -791,7 +791,7 @@ func sharedTables(rels []*relation, shared []string) (map[uint32]bool, []sharedE
 	exempt := make(map[uint32]bool)
 	var entries []sharedEntry
 	for _, entry := range shared {
-		schema, plain := splitName(entry)
+		schema, plain := splitTableName(entry)
 
 		var matched []uint32
 		schemas := map[string]bool{}
@@ -820,16 +820,6 @@ func sharedTables(rels []*relation, shared []string) (map[uint32]bool, []sharedE
 		entries = append(entries, e)
 	}
 	return exempt, entries
-}
-
-// splitName splits a table argument at its last dot into the schema it
-// names and the plain table name; a plain name has an empty schema.
-func splitName(name string) (schema, plain string) {
-	schema, plain = "", name
-	if dot := strings.LastIndex(name, "."); dot >= 0 {
-		schema, plain = name[:dot], name[dot+1:]
-	}
-	return schema, plain
 }
 
 // --- The server floor. ---

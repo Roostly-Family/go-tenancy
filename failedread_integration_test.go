@@ -7,10 +7,9 @@ import (
 	"github.com/Roostly-Family/go-tenancy"
 )
 
-// This test is one of the two ways a run lost its findings (roadmap
-// 0.2.15), reproduced before it is fixed: a read the central role cannot
-// make. The other, a login that cannot switch into the central role, is
-// with the other findings on the roles.
+// This test reproduces one of the two ways a run could lose its findings:
+// a read the central role cannot make. The other, a login that cannot
+// switch into the central role, is with the other findings on the roles.
 
 // TestVerifyKeepsEveryFindingWhenACountFails: the central role may hold
 // no SELECT on a table. The row count then failed inside the central

@@ -91,7 +91,7 @@ func (c Config) validate(centralPool bool) error {
 		problems = append(problems, fmt.Errorf("tenancy: config: central role %q is set with WithCentralPool, whose transactions switch into no role: leave CentralRole empty", c.CentralRole))
 	}
 	c = c.withDefaults()
-	if !strings.Contains(strings.Trim(c.Setting, "."), ".") {
+	if !isCustomParam(c.Setting) {
 		// Every server parameter the scope could overwrite — role above
 		// all — is a name without a dot, so this rejects those as well.
 		problems = append(problems, fmt.Errorf("tenancy: config: setting %q needs a prefix and a dot, such as %q: PostgreSQL accepts no other custom parameter, and a name without one is a server parameter such as role", c.Setting, DefaultSetting))

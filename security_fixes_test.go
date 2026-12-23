@@ -34,6 +34,9 @@ func TestHasTxControl(t *testing.T) {
 		"  -- leading comment\nCOMMIT",
 		"/* outer /* nested */ comment */ ROLLBACK",
 		"/* comment */ BEGIN",
+		"SELECT 1; COMMIT",
+		"SELECT 1; /* mid */ ROLLBACK; SELECT 2",
+		"SELECT 'ok'; -- comment\nBEGIN",
 	}
 	for _, sql := range reject {
 		if !hasTxControl(sql) {
@@ -47,6 +50,9 @@ func TestHasTxControl(t *testing.T) {
 		"INSERT INTO t (a) VALUES (1)",
 		"/* unclosed comment",
 		"-- only a comment",
+		"INSERT INTO t (note) VALUES ('a; COMMIT; b')",
+		"SELECT $$x; ROLLBACK; y$$",
+		"SELECT $tag$x; BEGIN; y$tag$",
 	}
 	for _, sql := range allow {
 		if hasTxControl(sql) {

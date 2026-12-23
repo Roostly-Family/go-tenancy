@@ -135,11 +135,17 @@ func (db *DB) settingsFor(ctx context.Context) ([]Setting, error) {
 	settings := db.opts.settings(ctx)
 	for _, s := range settings {
 		switch {
-		case !strings.Contains(strings.Trim(s.Name, "."), "."):
+		case !isCustomParam(s.Name):
 			return nil, fmt.Errorf("tenancy: setting %q needs a prefix and a dot, such as %q", s.Name, "app.user_id")
 		case strings.EqualFold(s.Name, db.cfg.Setting):
 			return nil, fmt.Errorf("tenancy: setting %q is the tenant's, which the package sets", s.Name)
 		}
 	}
 	return settings, nil
+}
+
+// isCustomParam reports whether name has the prefix.name shape PostgreSQL
+// requires for custom runtime parameters.
+func isCustomParam(name string) bool {
+	return strings.Contains(strings.Trim(name, "."), ".")
 }

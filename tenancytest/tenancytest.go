@@ -272,10 +272,12 @@ func ensureTemplate(ctx context.Context, serverDSN string, cfg tenancy.Config, o
 		return name, err
 	}
 	err := buildTemplate(ctx, serverDSN, name, cfg, opts, tpl)
-	if templates.built == nil {
-		templates.built = make(map[string]error)
+	if err == nil {
+		if templates.built == nil {
+			templates.built = make(map[string]error)
+		}
+		templates.built[name] = nil
 	}
-	templates.built[name] = err
 	return name, err
 }
 
@@ -633,7 +635,9 @@ func serverFor(cfg tenancy.Config) (string, error) {
 	err, done := servers.provisioned[cfg]
 	if !done {
 		err = provisionRoles(context.Background(), servers.dsn, cfg)
-		servers.provisioned[cfg] = err
+		if err == nil {
+			servers.provisioned[cfg] = nil
+		}
 	}
 	return servers.dsn, err
 }
@@ -743,6 +747,9 @@ func rewriteDSN(dsn string, mutate func(*url.URL)) string {
 	for k, v := range cfg.RuntimeParams {
 		q.Set(k, v)
 	}
+	for k, v := range extractLibpqTLSParams(dsn) {
+		q.Set(k, v)
+	}
 	if cfg.TLSConfig == nil && q.Get("sslmode") == "" {
 		q.Set("sslmode", "disable")
 	}
@@ -760,6 +767,66 @@ func rewriteDSN(dsn string, mutate func(*url.URL)) string {
 	}
 	mutate(u)
 	return u.String()
+}
+
+// extractLibpqTLSParams reads TLS options from a libpq keyword/value DSN so
+// rewriteDSN does not silently drop sslmode or certificate paths.
+func extractLibpqTLSParams(dsn string) map[string]string {
+	out := make(map[string]string)
+	for i := 0; i < len(dsn); {
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t' || dsn[i] == '\n' || dsn[i] == '\r') {
+			i++
+		}
+		if i >= len(dsn) {
+			break
+		}
+		keyStart := i
+		for i < len(dsn) && dsn[i] != '=' && dsn[i] != ' ' && dsn[i] != '\t' && dsn[i] != '\n' && dsn[i] != '\r' {
+			i++
+		}
+		key := dsn[keyStart:i]
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t') {
+			i++
+		}
+		if i >= len(dsn) || dsn[i] != '=' {
+			break
+		}
+		i++
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t') {
+			i++
+		}
+		var val string
+		if i < len(dsn) && dsn[i] == '\'' {
+			i++
+			var b strings.Builder
+			for i < len(dsn) {
+				if dsn[i] == '\\' && i+1 < len(dsn) {
+					i++
+					b.WriteByte(dsn[i])
+					i++
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++
+					break
+				}
+				b.WriteByte(dsn[i])
+				i++
+			}
+			val = b.String()
+		} else {
+			valStart := i
+			for i < len(dsn) && dsn[i] != ' ' && dsn[i] != '\t' && dsn[i] != '\n' && dsn[i] != '\r' {
+				i++
+			}
+			val = dsn[valStart:i]
+		}
+		switch key {
+		case "sslmode", "sslrootcert", "sslcert", "sslkey", "sslpassword", "sslnegotiation":
+			out[key] = val
+		}
+	}
+	return out
 }
 
 // rollbackOptions are the options DB was built with.

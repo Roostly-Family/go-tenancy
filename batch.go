@@ -111,22 +111,130 @@ func (db *DB) sendScoped(ctx context.Context, scope Scope, readOnly bool, b *pgx
 	return &scopedBatchResults{BatchResults: br, done: done}
 }
 
-// hasTxControl reports whether sql starts with a PostgreSQL transaction-
-// control statement after skipping leading whitespace and SQL comments.
+// hasTxControl reports whether any top-level statement in sql starts with a
+// PostgreSQL transaction-control keyword, skipping whitespace, comments,
+// quoted strings/identifiers, and dollar-quoted bodies.
 func hasTxControl(sql string) bool {
-	s := stripLeadingComments(sql)
-	if s == "" {
-		return false
+	s := sql
+	for {
+		s = stripLeadingComments(s)
+		if s == "" {
+			return false
+		}
+		if startsWithTxControl(s) {
+			return true
+		}
+		next := skipToNextStatement(s)
+		if next == "" {
+			return false
+		}
+		s = next
 	}
+}
+
+func startsWithTxControl(s string) bool {
 	end := 0
-	for end < len(s) && s[end] >= 'a' && s[end] <= 'z' || (end < len(s) && s[end] >= 'A' && s[end] <= 'Z') {
+	for end < len(s) && ((s[end] >= 'a' && s[end] <= 'z') || (s[end] >= 'A' && s[end] <= 'Z')) {
 		end++
+	}
+	if end == 0 {
+		return false
 	}
 	switch strings.ToLower(s[:end]) {
 	case "begin", "start", "commit", "end", "rollback", "abort", "prepare":
 		return end == len(s) || s[end] == ';' || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r' || s[end] == '\f' || s[end] == '\v' || s[end] == '/' || s[end] == '-'
 	}
 	return false
+}
+
+// skipToNextStatement advances past the next top-level semicolon, ignoring
+// semicolons inside comments, single/double quotes, and dollar-quoted text.
+func skipToNextStatement(s string) string {
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case ';':
+			return s[i+1:]
+		case '\'':
+			i = skipQuoted(s, i, '\'')
+		case '"':
+			i = skipQuoted(s, i, '"')
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				if nl := strings.IndexByte(s[i+2:], '\n'); nl >= 0 {
+					i = i + 2 + nl + 1
+					continue
+				}
+				return ""
+			}
+			i++
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				depth := 1
+				i += 2
+				for i < len(s) && depth > 0 {
+					switch {
+					case i+1 < len(s) && s[i] == '/' && s[i+1] == '*':
+						depth++
+						i += 2
+					case i+1 < len(s) && s[i] == '*' && s[i+1] == '/':
+						depth--
+						i += 2
+					default:
+						i++
+					}
+				}
+				continue
+			}
+			i++
+		case '$':
+			if tag := dollarQuoteTag(s[i:]); tag != "" {
+				if closeIdx := strings.Index(s[i+len(tag):], tag); closeIdx >= 0 {
+					i = i + len(tag) + closeIdx + len(tag)
+					continue
+				}
+				return ""
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return ""
+}
+
+func skipQuoted(s string, start int, quote byte) int {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] == quote {
+			if i+1 < len(s) && s[i+1] == quote {
+				i++
+				continue
+			}
+			return i + 1
+		}
+	}
+	return len(s)
+}
+
+func dollarQuoteTag(s string) string {
+	if len(s) < 2 || s[0] != '$' {
+		return ""
+	}
+	if s[1] == '$' {
+		return "$$"
+	}
+	if (s[1] < 'a' || s[1] > 'z') && (s[1] < 'A' || s[1] > 'Z') && s[1] != '_' {
+		return ""
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if c == '$' {
+			return s[:i+1]
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return ""
+		}
+	}
+	return ""
 }
 
 func stripLeadingComments(s string) string {
