@@ -18,6 +18,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/Roostly-Family/go-tenancy"
+	"github.com/Roostly-Family/go-tenancy/tenancytest"
 )
 
 // pgbouncerImage is pinned to a build of PgBouncer 1.26: 1.21 introduced
@@ -57,7 +58,7 @@ func TestTenantIsolationBehindPgBouncer(t *testing.T) {
 	// stub for auth_type=trust, which ignores passwords on the client side.
 	iniPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
 	ini := fmt.Sprintf(`[databases]
-%[1]s = host=host.docker.internal port=%[2]s user=tenancytest_login password=tenancytest_login
+%[1]s = host=host.docker.internal port=%[2]s user=%[3]s password=%[4]s
 
 [pgbouncer]
 listen_addr = 0.0.0.0
@@ -70,12 +71,12 @@ default_pool_size = 10
 ; PgBouncer 1.21+ tracks prepared statements in transaction mode; pgx's
 ; extended protocol needs it.
 max_prepared_statements = 200
-`, dbName, u.Port())
+`, dbName, u.Port(), tenancytest.Login, tenancytest.LoginPassword)
 	if err := os.WriteFile(iniPath, []byte(ini), 0o644); err != nil {
 		t.Fatalf("write pgbouncer.ini: %v", err)
 	}
 	userlistPath := filepath.Join(t.TempDir(), "userlist.txt")
-	if err := os.WriteFile(userlistPath, []byte(`"tenancytest_login" "tenancytest_login"`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(userlistPath, []byte(fmt.Sprintf("%q %q\n", tenancytest.Login, tenancytest.LoginPassword)), 0o644); err != nil {
 		t.Fatalf("write userlist.txt: %v", err)
 	}
 
@@ -114,7 +115,8 @@ max_prepared_statements = 200
 	if err != nil {
 		t.Fatalf("mapped port: %v", err)
 	}
-	pbDSN := fmt.Sprintf("postgres://tenancytest_login:tenancytest_login@localhost:%s/%s?sslmode=disable", mapped.Port(), dbName)
+	pbDSN := fmt.Sprintf("postgres://%s:%s@localhost:%s/%s?sslmode=disable",
+		url.QueryEscape(tenancytest.Login), url.QueryEscape(tenancytest.LoginPassword), mapped.Port(), dbName)
 
 	pool := connectWithRetry(t, pbDSN, 15*time.Second)
 	bdb := tenancy.New(pool, tenancy.Config{})
@@ -154,6 +156,40 @@ max_prepared_statements = 200
 	// Bare queries through the pooler stay refused.
 	var bare int
 	requirePermissionDenied(t, pool.QueryRow(context.Background(), `SELECT count(*) FROM widgets`).Scan(&bare), "bare pool query through pgbouncer")
+
+	// Batch and Scope run through the pooler with the same isolation.
+	t.Run("Batch and Scope", func(t *testing.T) {
+		gctx := context.Background()
+		var batchSeen int64
+		batch := &pgx.Batch{}
+		batch.Queue(`SELECT count(*) FROM widgets`).QueryRow(func(row pgx.Row) error { return row.Scan(&batchSeen) })
+		if err := bdb.ReadOnlyBatch(tenancy.WithTenant(gctx, a), batch).Close(); err != nil {
+			t.Fatalf("ReadOnlyBatch through pgbouncer: %v", err)
+		}
+		if batchSeen != 2 {
+			t.Fatalf("Batch saw %d rows for tenant %q through pgbouncer, want 2", batchSeen, a)
+		}
+
+		rawTx, err := pool.Begin(gctx)
+		if err != nil {
+			t.Fatalf("begin raw tx through pgbouncer: %v", err)
+		}
+		defer rawTx.Rollback(gctx)
+		scoped, err := bdb.Scope(tenancy.WithTenant(gctx, b), rawTx)
+		if err != nil {
+			t.Fatalf("Scope through pgbouncer: %v", err)
+		}
+		var scopeSeen int64
+		if err := scoped.QueryRow(gctx, `SELECT count(*) FROM widgets`).Scan(&scopeSeen); err != nil {
+			t.Fatalf("Scope query through pgbouncer: %v", err)
+		}
+		if scopeSeen != 1 {
+			t.Fatalf("Scope saw %d rows for tenant %q through pgbouncer, want 1", scopeSeen, b)
+		}
+		if err := scoped.Commit(gctx); err != nil {
+			t.Fatalf("Scope commit through pgbouncer: %v", err)
+		}
+	})
 
 	// The leak detector under concurrent load on shared connections.
 	const goroutinesPerTenant = 6

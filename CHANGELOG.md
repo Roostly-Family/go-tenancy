@@ -3,6 +3,32 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.6.1
+
+### Fixed
+
+- **`hasTxControl` (`DB.Batch` / `ReadOnlyBatch` / `CentralBatch` /
+  `CentralReadOnlyBatch`)** scans past top-level semicolons (respecting
+  comments, single/double quotes, and dollar-quoted strings), catching
+  multi-statement strings such as `SELECT 1; COMMIT` even under simple
+  protocol.
+- **`tenancytest.rewriteDSN`** preserves libpq TLS parameters (`sslmode`,
+  `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`, `sslnegotiation`)
+  instead of dropping them.
+- **`tenancytest`** no longer permanently caches transient setup errors in
+  `templates.built` or `servers.provisioned`.
+- **Single-source SQL & helpers:** `examples/schema`, `helpers_test.go`,
+  and `corners_test.go` now reuse `ReferenceGrantsSQL` / `ProtectTableSQL`
+  (fixing a missing `WITH CHECK (false)` on `bare_login_deny` in
+  `corners_test.go`); unified `isCustomParam` (`db.go`, `options.go`) and
+  `splitTableName` (`reference.go`, `verifyrules.go`).
+- **PgBouncer coverage:** `TestTenantIsolationBehindPgBouncer` uses
+  `tenancytest.Login` / `LoginPassword` and also verifies `ReadOnlyBatch`
+  and `DB.Scope` through PgBouncer transaction pooling.
+- **Docs:** added runnable `Example*` functions for pkg.go.dev
+  (`WithTenant`, `Config.Validate`, `Subdomain`, `Middleware`) and removed
+  stale internal roadmap comments.
+
 ## v0.6.0
 
 ### Added

@@ -30,7 +30,7 @@ func TestUpsertCannotTouchInvisibleRows(t *testing.T) {
 
 		execSchema(t,
 			[]string{`DROP TABLE IF EXISTS upsert_widgets`},
-			[]string{
+			append([]string{
 				`CREATE TABLE upsert_widgets (
 					id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 					tenant_id text NOT NULL,
@@ -38,16 +38,9 @@ func TestUpsertCannotTouchInvisibleRows(t *testing.T) {
 				)`,
 				// A globally unique sku: a conflict between tenants is possible.
 				`CREATE UNIQUE INDEX upsert_widgets_sku_uniq ON upsert_widgets (sku)`,
-				`ALTER TABLE upsert_widgets ENABLE ROW LEVEL SECURITY`,
-				`ALTER TABLE upsert_widgets FORCE ROW LEVEL SECURITY`,
 				`GRANT SELECT, INSERT, UPDATE, DELETE ON upsert_widgets TO tenant_app`,
 				`GRANT SELECT ON upsert_widgets TO tenant_admin`,
-				`CREATE POLICY tenant_isolation ON upsert_widgets TO tenant_app
-					USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-					WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
-				`CREATE POLICY central_access ON upsert_widgets TO tenant_admin USING (true)`,
-				`CREATE POLICY bare_login_deny ON upsert_widgets AS RESTRICTIVE TO tenancytest_login USING (false)`,
-			})
+			}, tenancy.ProtectTableSQL(tenancy.Config{}, loginRole, "upsert_widgets")...))
 
 		a, b := uniqueTenant(t, "a"), uniqueTenant(t, "b")
 

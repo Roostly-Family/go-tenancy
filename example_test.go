@@ -8,9 +8,11 @@ package tenancy_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -273,3 +275,40 @@ func migrate(testing.TB, *pgxpool.Pool)                                       {}
 func applyMigrations(context.Context, *pgxpool.Pool) error                    { return nil }
 
 const migrationsHash = ""
+
+func ExampleWithTenant() {
+	ctx := tenancy.WithTenant(context.Background(), "acme")
+	id, err := tenancy.FromContext(ctx)
+	fmt.Println(id, err)
+	// Output: acme <nil>
+}
+
+func ExampleConfig_Validate() {
+	fmt.Println(tenancy.Config{}.Validate())
+	fmt.Println(tenancy.Config{Setting: "role"}.Validate() != nil)
+	// Output:
+	// <nil>
+	// true
+}
+
+func ExampleSubdomain() {
+	r := httptest.NewRequest(http.MethodGet, "https://acme.example.com/invoices", nil)
+	id, err := tenancy.Subdomain("example.com").ResolveTenant(r)
+	fmt.Println(id, err)
+	// Output: acme <nil>
+}
+
+func ExampleMiddleware() {
+	handler := tenancy.Middleware(tenancy.Header("X-Tenant-ID"))(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, _ := tenancy.FromContext(r.Context())
+			fmt.Fprint(w, id)
+		}),
+	)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Tenant-ID", "acme")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	fmt.Println(rec.Code, rec.Body.String(), rec.Header().Get("Vary"))
+	// Output: 200 acme X-Tenant-ID
+}

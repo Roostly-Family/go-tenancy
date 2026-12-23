@@ -144,13 +144,23 @@ func ProtectPartitionSQL(table string) []string {
 // quoteIdent quotes one identifier.
 func quoteIdent(name string) string { return pgx.Identifier{name}.Sanitize() }
 
+// splitTableName splits a plain or schema-qualified table name at its first
+// dot. A plain name has an empty schema.
+func splitTableName(table string) (schema, plain string) {
+	if s, p, ok := strings.Cut(table, "."); ok {
+		return s, p
+	}
+	return "", table
+}
+
 // quoteTable quotes a plain or schema-qualified table name, split at its
 // first dot.
 func quoteTable(table string) string {
-	if schema, name, ok := strings.Cut(table, "."); ok {
+	schema, name := splitTableName(table)
+	if schema != "" {
 		return pgx.Identifier{schema, name}.Sanitize()
 	}
-	return quoteIdent(table)
+	return quoteIdent(name)
 }
 
 // quoteLiteral quotes a string literal for standard_conforming_strings,

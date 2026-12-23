@@ -203,10 +203,9 @@ func createPartitionedTable(t *testing.T, schema, table string, partitions map[s
 // table's policies. With security_invoker it is evaluated as its reader
 // instead, and the policies apply.
 //
-// It also answers what the roadmap carried as unconfirmed: do the
-// reference grants reach views? Both halves do. A view that existed when
-// GRANT ... ON ALL TABLES IN SCHEMA ran is covered by it, and one created
-// afterwards is covered by the default privileges.
+// Both halves of the reference grants reach views: a view that existed
+// when GRANT ... ON ALL TABLES IN SCHEMA ran is covered by it, and one
+// created afterwards is covered by the default privileges.
 func TestVerifyAllRequiresSecurityInvokerOnViews(t *testing.T) {
 	requireDB(t)
 	requireServer(t, 150000, "security_invoker views")
@@ -374,9 +373,9 @@ func TestVerifyAllRejectsMaterializedViewsTheTenantRoleReads(t *testing.T) {
 	}
 }
 
-// TestVerifyAllHasNoProtectedMaterializedView is the case the roadmap
-// carried as untested: a materialized view that carries its own tenant_id
-// and policies. On PostgreSQL 17 there is no such thing. The server
+// TestVerifyAllHasNoProtectedMaterializedView tests a materialized view
+// that carries its own tenant_id and policies. On PostgreSQL 17 there is
+// no such thing. The server
 // refuses both ENABLE ROW LEVEL SECURITY and CREATE POLICY on a
 // materialized view (SQLSTATE 42809), so one that keeps a tenant_id
 // column still returns every tenant's rows to every tenant. That is why
@@ -619,9 +618,9 @@ func TestVerifyAllWalksEveryLevelOfPartitioning(t *testing.T) {
 	}
 }
 
-// TestVerifyAllPartitionsWithoutDirectGrants answers what the roadmap
-// carried as untested: does leaving the direct grants off a partition
-// close the exposure? On PostgreSQL 17 it closes the one path. Named
+// TestVerifyAllPartitionsWithoutDirectGrants checks whether leaving the
+// direct grants off a partition closes the exposure. On PostgreSQL 17 it
+// closes the one path. Named
 // directly, the partition answers "permission denied" to the tenant role,
 // and the parent still serves the tenant its rows.
 //

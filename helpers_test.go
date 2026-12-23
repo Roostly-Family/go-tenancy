@@ -82,14 +82,7 @@ func newSchema(t *testing.T, name string) {
 // and tenant_admin from birth, exactly as in the reference deployment.
 func referenceGrants(t *testing.T, name string) {
 	t.Helper()
-	id := pgx.Identifier{name}.Sanitize()
-	execSchema(t, nil, []string{
-		`GRANT USAGE ON SCHEMA ` + id + ` TO tenant_app, tenant_admin`,
-		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_app`,
-		`GRANT SELECT ON ALL TABLES IN SCHEMA ` + id + ` TO tenant_admin`,
-		`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app`,
-		`ALTER DEFAULT PRIVILEGES IN SCHEMA ` + id + ` GRANT SELECT ON TABLES TO tenant_admin`,
-	})
+	execSchema(t, nil, tenancy.ReferenceGrantsSQL(tenancy.Config{}, name))
 }
 
 // scratchSchema creates a schema under the reference grants: newSchema,
