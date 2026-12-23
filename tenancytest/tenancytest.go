@@ -43,8 +43,10 @@ import (
 // restrictive policy for the bare login, as tenancy.ProtectTableSQL does
 // when it is given it.
 const (
-	Login         = "tenancytest_login"
-	LoginPassword = "tenancytest_login"
+	Login                = "tenancytest_login"
+	LoginPassword        = "tenancytest_login"
+	CentralLogin         = "tenancytest_central"
+	CentralLoginPassword = "tenancytest_central"
 )
 
 // DB is a test harness: the tenancy.DB plus the pools an application's
@@ -64,9 +66,13 @@ type DB struct {
 	// migrations — tables, RLS policies, grants — through it.
 	Super *pgxpool.Pool
 
-	// SuperDSN and LoginDSN are the connection strings behind Super and
-	// Pool, for a test that needs a connection of its own.
-	SuperDSN, LoginDSN string
+	// CentralPool connects as CentralLogin when the harness was created
+	// with NewWithCentralPool; nil otherwise.
+	CentralPool *pgxpool.Pool
+
+	// SuperDSN, LoginDSN, and CentralDSN are the connection strings behind
+	// Super, Pool, and CentralPool.
+	SuperDSN, LoginDSN, CentralDSN string
 
 	options *[]tenancy.Option // what DB was built with, for Rollback; a pointer keeps DB comparable
 }
@@ -104,6 +110,136 @@ func NewWithConfig(tb testing.TB, cfg tenancy.Config, opts ...tenancy.Option) *D
 	}
 	tb.Cleanup(closeDB)
 	return d
+}
+
+// NewWithCentralPool starts (or reuses) a PostgreSQL server, provisions
+// the tenant role, Login (with no central-role grant), and CentralLogin
+// (LOGIN BYPASSRLS), creates a fresh database, and returns a DB whose
+// embedded *tenancy.DB uses tenancy.WithCentralPool(d.CentralPool).
+//
+// Leave cfg.CentralRole empty: NewWithCentralPool fails the test if it is
+// set, matching tenancy.New.
+func NewWithCentralPool(tb testing.TB, cfg tenancy.Config, opts ...tenancy.Option) *DB {
+	tb.Helper()
+	if cfg.CentralRole != "" {
+		tb.Fatalf("tenancytest: NewWithCentralPool requires cfg.CentralRole to be empty, got %q", cfg.CentralRole)
+	}
+	server := ensureCentralPoolServer(tb, cfg)
+	ctx := context.Background()
+	d, closeDB, err := openCentralPoolDB(ctx, server, cfg, opts)
+	if err != nil {
+		tb.Fatalf("tenancytest: %v", err)
+	}
+	tb.Cleanup(closeDB)
+	return d
+}
+
+// ensureCentralPoolServer ensures a server is up and has separate-central
+// roles provisioned for cfg.
+func ensureCentralPoolServer(tb testing.TB, cfg tenancy.Config) string {
+	tb.Helper()
+	if testing.Short() {
+		tb.Skip("skipping database test under -short")
+	}
+	servers.once.Do(func() {
+		servers.dsn, _, servers.err = resolveServer(context.Background(), os.Getenv("TEST_DATABASE_URL"))
+	})
+	if servers.err != nil {
+		tb.Fatalf("tenancytest: test server not ready (%v); set TEST_DATABASE_URL or start Docker", servers.err)
+	}
+	resolved := withTenantDefaults(cfg)
+	servers.mu.Lock()
+	defer servers.mu.Unlock()
+	if servers.provisioned == nil {
+		servers.provisioned = make(map[tenancy.Config]error)
+	}
+	if _, done := servers.provisioned[resolved]; !done {
+		err := cataloglock.Lock(context.Background(), servers.dsn, func() error {
+			conn, err := pgx.Connect(context.Background(), withDatabase(servers.dsn, "postgres"))
+			if err != nil {
+				return fmt.Errorf("connect maintenance database: %w", err)
+			}
+			defer conn.Close(context.Background())
+			stmts := append(tenancy.ReferenceRolesSeparateCentralSQL(resolved, Login, CentralLogin),
+				`ALTER ROLE `+pgx.Identifier{Login}.Sanitize()+` PASSWORD '`+LoginPassword+`'`,
+				`ALTER ROLE `+pgx.Identifier{CentralLogin}.Sanitize()+` PASSWORD '`+CentralLoginPassword+`'`)
+			for _, stmt := range stmts {
+				if _, err := conn.Exec(context.Background(), stmt); err != nil {
+					return fmt.Errorf("provision central-pool roles %.60q...: %w", stmt, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			tb.Fatalf("tenancytest: %v", err)
+		}
+		servers.provisioned[resolved] = nil
+	}
+	return servers.dsn
+}
+
+func withTenantDefaults(cfg tenancy.Config) tenancy.Config {
+	if cfg.TenantRole == "" {
+		cfg.TenantRole = tenancy.DefaultTenantRole
+	}
+	if cfg.Setting == "" {
+		cfg.Setting = tenancy.DefaultSetting
+	}
+	return cfg
+}
+
+func openCentralPoolDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option) (*DB, func(), error) {
+	dbName := "t_" + randomSuffix()
+	if err := createDatabase(ctx, serverDSN, dbName, ""); err != nil {
+		return nil, nil, err
+	}
+	resolved := withTenantDefaults(cfg)
+	superDSN := withDatabase(serverDSN, dbName)
+	loginDSN := withCredentials(superDSN, Login, LoginPassword)
+	centralDSN := withCredentials(superDSN, CentralLogin, CentralLoginPassword)
+
+	super, err := pgxpool.New(ctx, superDSN)
+	if err != nil {
+		dropDatabase(serverDSN, dbName)
+		return nil, nil, fmt.Errorf("connect superuser pool: %w", err)
+	}
+	if _, err := super.Exec(ctx, "GRANT USAGE ON SCHEMA public TO "+
+		pgx.Identifier{resolved.TenantRole}.Sanitize()+", "+pgx.Identifier{CentralLogin}.Sanitize()); err != nil {
+		super.Close()
+		dropDatabase(serverDSN, dbName)
+		return nil, nil, fmt.Errorf("grant schema usage: %w", err)
+	}
+	app, err := pgxpool.New(ctx, loginDSN)
+	if err != nil {
+		super.Close()
+		dropDatabase(serverDSN, dbName)
+		return nil, nil, fmt.Errorf("connect application pool: %w", err)
+	}
+	central, err := pgxpool.New(ctx, centralDSN)
+	if err != nil {
+		app.Close()
+		super.Close()
+		dropDatabase(serverDSN, dbName)
+		return nil, nil, fmt.Errorf("connect central pool: %w", err)
+	}
+	allOpts := append(slices.Clone(opts), tenancy.WithCentralPool(central))
+	d := &DB{
+		DB:          tenancy.New(app, resolved, allOpts...),
+		Config:      resolved,
+		options:     &allOpts,
+		Pool:        app,
+		Super:       super,
+		CentralPool: central,
+		SuperDSN:    superDSN,
+		LoginDSN:    loginDSN,
+		CentralDSN:  centralDSN,
+	}
+	return d, func() {
+		central.Close()
+		app.Close()
+		super.Close()
+		dropDatabase(serverDSN, dbName)
+	}, nil
 }
 
 // Open is NewWithConfig for a harness that outlives one test, such as one
@@ -415,11 +551,13 @@ func (d *DB) CentralString(tb testing.TB, sql string, args ...any) string {
 // All transactions share one connection, so tests that need concurrent
 // transactions (leak detectors, pool behavior) must use the harness's
 // real pool instead. Transaction options are ignored in rollback mode.
-// tenancytest does not support tenancy.WithCentralPool yet (its defaults
-// populate Config.CentralRole, which tenancy.New rejects with
-// WithCentralPool).
+// Rollback fails the test on a DB created with NewWithCentralPool, since
+// its central pool runs outside the savepoint transaction.
 func (d *DB) Rollback(tb testing.TB) *tenancy.DB {
 	tb.Helper()
+	if d.CentralPool != nil {
+		tb.Fatalf("tenancytest: Rollback is not supported on a DB created with NewWithCentralPool")
+	}
 
 	outer, err := d.Pool.Begin(context.Background())
 	if err != nil {

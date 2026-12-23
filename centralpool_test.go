@@ -147,19 +147,34 @@ func TestCentralPoolPairing(t *testing.T) {
 	}
 }
 
-// TestCentralPoolVerifyRefuses: Verify does not judge a DB with a central
-// pool yet, and says so before it reads anything.
-func TestCentralPoolVerifyRefuses(t *testing.T) {
-	tenantPool, centralPool := &fakePool{tx: &fakeTx{}}, &fakePool{tx: &fakeTx{}}
-	db := New(tenantPool, Config{}, WithCentralPool(centralPool))
-	report, err := db.VerifyAllWithReport(context.Background(), VerifyOptions{})
-	if report != nil || !errors.Is(err, errVerifyCentralPool) {
-		t.Fatalf("VerifyAllWithReport = %v, %v; want no report and errVerifyCentralPool", report, err)
+// TestCentralPoolVerifyChecksCentralLoginReachability verifies that in
+// WithCentralPool mode, Verify flags a tenant login or tenant role granted
+// membership in the central pool login, and skips central-role checks.
+func TestCentralPoolVerifyChecksCentralLoginReachability(t *testing.T) {
+	base := func(loginReaches, tenantReaches bool) *snapshot {
+		return &snapshot{
+			cfg:         Config{TenantRole: DefaultTenantRole, Setting: DefaultSetting},
+			centralPool: true,
+			roles: roleSnapshot{
+				server:       170002,
+				login:        roleName{name: "app_user", quoted: "app_user"},
+				current:      roleName{name: "app_user", quoted: "app_user"},
+				centralLogin: roleName{name: "central_user", quoted: "central_user"},
+				switched: [2]switchedRole{
+					{actingRole: actingRole{name: DefaultTenantRole, position: RoleTenant}, quoted: DefaultTenantRole, member: true, canSet: true},
+				},
+				loginReachesCentral:       loginReaches,
+				tenantReachesCentralLogin: tenantReaches,
+			},
+		}
 	}
-	if err := db.Verify(context.Background(), "widgets"); !errors.Is(err, errVerifyCentralPool) {
-		t.Fatalf("Verify = %v, want errVerifyCentralPool", err)
+	if ev := evaluate(base(false, false), VerifyOptions{}); len(ev.problems) != 0 {
+		t.Fatalf("clean central pool snapshot failed: %v", ev.problems)
 	}
-	if len(tenantPool.batches)+len(centralPool.batches) != 0 {
-		t.Fatal("Verify reached a pool")
+	if ev := evaluate(base(true, false), VerifyOptions{}); len(ev.problems) != 1 || !strings.Contains(ev.problems[0].Error(), `tenant login "app_user" is a member of the central pool login "central_user"`) {
+		t.Fatalf("expected login-reaches-central failure, got %v", ev.problems)
+	}
+	if ev := evaluate(base(false, true), VerifyOptions{}); len(ev.problems) != 1 || !strings.Contains(ev.problems[0].Error(), `tenant role "tenant_app" is a member of the central pool login "central_user"`) {
+		t.Fatalf("expected tenant-role-reaches-central failure, got %v", ev.problems)
 	}
 }

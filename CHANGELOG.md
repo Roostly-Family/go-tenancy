@@ -3,6 +3,24 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.7.0
+
+### Added
+
+- **Full `WithCentralPool` support:**
+  - `ReferenceRolesSeparateCentralSQL(cfg, login, centralLogin)` creates
+    the tenant role (`NOLOGIN`), tenant `login` (`LOGIN NOINHERIT`, granted
+    only the tenant role), and `centralLogin` (`LOGIN BYPASSRLS`).
+  - `Verify` and `VerifyAll` now verify `WithCentralPool` DBs: role checks
+    run on the tenant pool, central-login reachability and catalog reads
+    run on the central pool (failing if either the tenant login or tenant
+    role is a member of the central pool login), and tenant policies are
+    checked without requiring a central role policy.
+  - `tenancytest.NewWithCentralPool`, `tenancytest.CentralLogin`,
+    `tenancytest.CentralLoginPassword`, `DB.CentralPool`, and
+    `DB.CentralDSN` provide a real-Postgres harness for separate central
+    pools (`DB.Rollback` fails loudly on such harnesses).
+
 ## v0.6.1
 
 ### Fixed

@@ -3,6 +3,7 @@ package tenancy_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -131,4 +132,71 @@ func TestTenantLoginCannotReachTheCentralLogin(t *testing.T) {
 	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
 		t.Fatalf("the tenant login switching into %s: %v, want 42501", centralLogin, err)
 	}
+}
+
+func TestCentralPoolVerifyAllPassesAndCatchesReachableCentralLogin(t *testing.T) {
+	requireDB(t)
+	ctx := t.Context()
+	const schema = "verify_centralpool"
+	const cLogin = "verify_cp_central"
+	const tLogin = "verify_cp_login"
+	const tRole = "verify_cp_tenant"
+	cfg := tenancy.Config{TenantRole: tRole, Setting: "app.tenant_id"}
+
+	execSchema(t,
+		[]string{
+			`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`,
+			`DROP ROLE IF EXISTS ` + cLogin,
+			`DROP ROLE IF EXISTS ` + tLogin,
+			`DROP ROLE IF EXISTS ` + tRole,
+		},
+		append(tenancy.ReferenceRolesSeparateCentralSQL(cfg, tLogin, cLogin),
+			`ALTER ROLE `+tLogin+` PASSWORD '`+tLogin+`'`,
+			`ALTER ROLE `+cLogin+` PASSWORD '`+cLogin+`'`,
+			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
+			`CREATE SCHEMA `+schema,
+			`GRANT USAGE ON SCHEMA `+schema+` TO `+tRole+`, `+cLogin,
+			`CREATE TABLE `+schema+`.items (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant_id text NOT NULL, name text NOT NULL)`,
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON `+schema+`.items TO `+tRole,
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON `+schema+`.items TO `+cLogin,
+			`ALTER TABLE `+schema+`.items ENABLE ROW LEVEL SECURITY`,
+			`ALTER TABLE `+schema+`.items FORCE ROW LEVEL SECURITY`,
+			`CREATE POLICY tenant_iso ON `+schema+`.items TO `+tRole+` USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')) WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`,
+			`CREATE POLICY bare_deny ON `+schema+`.items AS RESTRICTIVE TO `+tLogin+` USING (false) WITH CHECK (false)`,
+		))
+
+	tPool, err := pgxpool.New(ctx, withCredentials(superDSN, tLogin, tLogin))
+	if err != nil {
+		t.Fatalf("connect tenant pool: %v", err)
+	}
+	t.Cleanup(tPool.Close)
+	cPool, err := pgxpool.New(ctx, withCredentials(superDSN, cLogin, cLogin))
+	if err != nil {
+		t.Fatalf("connect central pool: %v", err)
+	}
+	t.Cleanup(cPool.Close)
+
+	cdb := tenancy.New(tPool, cfg, tenancy.WithCentralPool(cPool))
+	// Seed rows so the end-to-end probes execute too.
+	if err := cdb.Central(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO `+schema+`.items (tenant_id, name) VALUES ('t1', 'one'), ('t2', 'two')`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed central pool rows: %v", err)
+	}
+
+	if err := cdb.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}}); err != nil {
+		t.Fatalf("VerifyAll on clean WithCentralPool schema failed:\n%v", err)
+	}
+
+	// Granting central login to tenant login must fail VerifyAll.
+	execSchema(t, nil, []string{`GRANT ` + cLogin + ` TO ` + tLogin})
+	err = cdb.VerifyAll(ctx, tenancy.VerifyOptions{Schemas: []string{schema}})
+	if err == nil {
+		t.Fatal("VerifyAll passed when tenant login could reach central login")
+	}
+	if !strings.Contains(err.Error(), `tenant login "`+tLogin+`" is a member of the central pool login "`+cLogin+`"`) {
+		t.Fatalf("unexpected VerifyAll error:\n%v", err)
+	}
+	execSchema(t, nil, []string{`REVOKE ` + cLogin + ` FROM ` + tLogin})
 }
