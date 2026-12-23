@@ -52,6 +52,10 @@ const (
 	CheckViewInvoker  Check = "view_invoker"  // a view the tenant role reads over tenant tables runs as its reader
 	CheckMatviewGrant Check = "matview_grant" // neither the tenant role nor the login holds SELECT on it
 
+	// A large object, which belongs to no schema: the check runs wherever
+	// VerifyAll reads the catalog.
+	CheckLargeObjectPrivilege Check = "large_object_privilege" // the role reaches none: owns it, holds its owner's privileges, or is granted it
+
 	// The run itself.
 	CheckCatalogRead Check = "catalog_read" // reported only as an error, when the catalog could not be read
 )
@@ -106,9 +110,9 @@ type Finding struct {
 	Check Check `json:"check"`
 
 	// Object is what the check examined: a table, a partition, a view, a
-	// materialized view, a schema or a shared entry, as the call named it
-	// or the catalog lists it. Empty for a finding about a role or the
-	// server.
+	// materialized view, a schema, a shared entry, or a large object's oid,
+	// as the call named it or the catalog lists it. Empty for a finding
+	// about a role or the server.
 	Object string `json:"object,omitempty"`
 
 	// Role is the role the finding is about, and empty when no one of the

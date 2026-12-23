@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -136,33 +137,109 @@ func (e *evaluation) evaluateSchemas() {
 	for _, name := range c.schemas {
 		e.verdict(CheckSchemaExists, name, "", when(!found[name], "schema %q does not exist", name))
 	}
-	if len(c.existing) == 0 {
-		return
-	}
-	for _, entry := range c.entries {
-		e.verdict(CheckSharedEntry, entry.name, "", entry.problem)
-	}
+	if len(c.existing) > 0 {
+		for _, entry := range c.entries {
+			e.verdict(CheckSharedEntry, entry.name, "", entry.problem)
+		}
 
-	for _, r := range c.rels {
-		switch {
-		case !r.isTable():
-			// A view or a materialized view is judged by the view rules,
-			// but the roles must hold nothing on it.
-			e.privileges(r)
-		case c.exempt[c.rootOf(r).oid]:
-			// A shared table — and each of its partitions, since REVOKE on
-			// a parent does not cascade — is exempt from tenant checks only:
-			// the roles must still hold nothing on it, and a tenant
-			// transaction must not write it.
-			for _, rule := range sharedRules {
-				rule(e, r)
+		for _, r := range c.rels {
+			switch {
+			case !r.isTable():
+				// A view or a materialized view is judged by the view rules,
+				// but the roles must hold nothing on it.
+				e.privileges(r)
+			case c.exempt[c.rootOf(r).oid]:
+				// A shared table — and each of its partitions, since REVOKE on
+				// a parent does not cascade — is exempt from tenant checks only:
+				// the roles must still hold nothing on it, and a tenant
+				// transaction must not write it.
+				for _, rule := range sharedRules {
+					rule(e, r)
+				}
+			case e.s.isTenantRoot(r):
+				e.table(r)
 			}
-		case e.s.isTenantRoot(r):
-			e.table(r)
+		}
+		e.views()
+		e.materializedViews()
+	}
+	ruleLargeObjects(e)
+}
+
+// ruleLargeObjects requires that the tenant role and the login role reach
+// no large object in the database. Large objects belong to no schema, so
+// the rule runs whether or not a verified schema exists.
+func ruleLargeObjects(e *evaluation) {
+	tenantRole := e.s.cfg.TenantRole
+	loginRole := e.s.roles.login.name
+	roles := []actingRole{{tenantRole, RoleTenant}, {loginRole, RoleLogin}}
+
+	// A role that reaches no object passes, so a check that ran is
+	// recorded whatever it found.
+	reached := make(map[string]bool, 2)
+	for _, o := range e.s.catalog.largeObjects {
+		oid := strconv.FormatUint(uint64(o.oid), 10)
+		for _, r := range []struct {
+			actingRole
+			owns    bool
+			grantee roleName
+		}{
+			{actingRole{tenantRole, RoleTenant}, o.tenantOwns, o.tenantGrantee},
+			{actingRole{loginRole, RoleLogin}, o.loginOwns, o.loginGrantee},
+		} {
+			// One name for both roles is judged once.
+			if r.position == RoleLogin && r.name == tenantRole {
+				continue
+			}
+			// A right the login and the tenant role both reach by is the
+			// tenant role's finding: the same statement ends both. It is
+			// no pass for the login either, and what a role reaches is
+			// kept across objects so a later object never undoes an
+			// earlier one.
+			if r.owns || r.grantee.name != "" {
+				reached[r.name] = true
+			}
+			if r.owns && !(r.position == RoleLogin && o.tenantOwns) {
+				e.fail(CheckLargeObjectPrivilege, oid, r.position, largeObjectOwnership(r.name, oid, o.owner, largeObjectReaches(r.position)))
+			}
+			if r.grantee.name != "" && !(r.position == RoleLogin && r.grantee.name == o.tenantGrantee.name) {
+				e.fail(CheckLargeObjectPrivilege, oid, r.position, largeObjectGrant(oid, fmt.Sprintf("role %q", r.grantee.name), r.grantee.quoted, largeObjectReaches(r.position)))
+			}
+		}
+		if o.public {
+			e.fail(CheckLargeObjectPrivilege, oid, "", largeObjectGrant(oid, "PUBLIC", "PUBLIC", largeObjectReaches("")))
+			for _, role := range roles {
+				reached[role.name] = true
+			}
 		}
 	}
-	e.views()
-	e.materializedViews()
+	for _, role := range roles {
+		if !reached[role.name] {
+			e.pass(CheckLargeObjectPrivilege, "", role.position)
+		}
+	}
+}
+
+func largeObjectReaches(role Role) string {
+	switch role {
+	case RoleTenant:
+		return "every tenant's transaction reads and rewrites it, whoever wrote it"
+	case RoleLogin:
+		return "any connection outside db.Tx reads and rewrites it"
+	default:
+		return "every tenant's transaction and any connection outside db.Tx read and rewrite it"
+	}
+}
+
+func largeObjectOwnership(role, oid string, owner roleName, reaches string) error {
+	if role == owner.name {
+		return problem("role %q owns large object %s: no row-level security policy filters a large object, so %s (ALTER LARGE OBJECT %s OWNER TO a role that runs no request code)", role, oid, reaches, oid)
+	}
+	return problem("role %q holds the privileges of the owner of large object %s, %q: no row-level security policy filters a large object, so %s (ALTER LARGE OBJECT %s OWNER TO a role that runs no request code)", role, oid, owner.name, reaches, oid)
+}
+
+func largeObjectGrant(oid, to, quoted, reaches string) error {
+	return problem("large object %s is granted to %s: no row-level security policy filters a large object, so %s (REVOKE SELECT, UPDATE ON LARGE OBJECT %s FROM %s)", oid, to, reaches, oid, quoted)
 }
 
 // table judges one tenant table: that it is a table, then every rule for

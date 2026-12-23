@@ -117,6 +117,24 @@ type catalogSnapshot struct {
 	// held are the tenant tables that hold rows, in the order they were
 	// checked: the probes measure them.
 	held []*relation
+
+	// largeObjects are the large objects the tenant role, the login role,
+	// or PUBLIC can reach (VerifyAll).
+	largeObjects []largeObjectReach
+}
+
+// largeObjectReach is what the catalog says of one large object that a
+// role reaches: its oid, its owner as the catalog names it, whether the
+// tenant role and the login role own it or hold the privileges of its
+// owner, and the grantee whose grant reaches each — empty when none does.
+type largeObjectReach struct {
+	oid           uint32
+	owner         roleName
+	tenantOwns    bool
+	loginOwns     bool
+	tenantGrantee roleName
+	loginGrantee  roleName
+	public        bool // granted to PUBLIC
 }
 
 // namedTable is one table Verify was named.
@@ -320,34 +338,94 @@ func (s *snapshot) loadSchemas(ctx context.Context, tx pgx.Tx, schemas, shared [
 		return err
 	}
 	c.existing = existing
-	if len(existing) == 0 {
-		return nil
-	}
-	if err := s.loadRelations(ctx, tx, existing, nil); err != nil {
-		return err
-	}
-
-	c.exempt, c.entries = sharedTables(c.rels, shared)
-
-	// The tenant tables are the ones the rules hold to every check, and
-	// the ones whose rows are measured.
-	var tenant []*relation
-	for _, r := range c.rels {
-		if s.isTenantRoot(r) {
-			tenant = append(tenant, r)
-		}
-	}
-	if err := s.measureRows(ctx, tx, tenant); err != nil {
-		return err
-	}
-
-	// A view the tenant role can read and that runs as its owner needs
-	// the walk through what it is built on.
-	if slices.ContainsFunc(c.rels, func(r *relation) bool { return r.kind == kindView && (r.readable || r.loginReadable) && !r.invoker }) {
-		if c.reaches, err = viewReaches(ctx, tx, existing); err != nil {
+	if len(existing) > 0 {
+		if err := s.loadRelations(ctx, tx, existing, nil); err != nil {
 			return err
 		}
+
+		c.exempt, c.entries = sharedTables(c.rels, shared)
+
+		// The tenant tables are the ones the rules hold to every check, and
+		// the ones whose rows are measured.
+		var tenant []*relation
+		for _, r := range c.rels {
+			if s.isTenantRoot(r) {
+				tenant = append(tenant, r)
+			}
+		}
+		if err := s.measureRows(ctx, tx, tenant); err != nil {
+			return err
+		}
+
+		// A view the tenant role can read and that runs as its owner needs
+		// the walk through what it is built on.
+		if slices.ContainsFunc(c.rels, func(r *relation) bool { return r.kind == kindView && (r.readable || r.loginReadable) && !r.invoker }) {
+			if c.reaches, err = viewReaches(ctx, tx, existing); err != nil {
+				return err
+			}
+		}
 	}
+	return s.loadLargeObjects(ctx, tx)
+}
+
+// largeObjectQuery asks the catalog for every large object a role reaches,
+// with how each of them does. A role owns an object when it is the owner
+// or holds the owner's privileges, which pg_has_role(role, owner, 'USAGE')
+// decides: that is the ownership check itself, so a member without INHERIT
+// holds none. A grant reaches a role when it is made to the role, to a
+// role the role holds, or to PUBLIC; of several, the one to the role
+// itself is named, then the lowest grantee. An object with no ACL is the
+// owner's alone. Only objects a role reaches are returned, by oid.
+const largeObjectQuery = `
+	SELECT oid, owner, tenant_owns, login_owns,
+	       COALESCE(tenant_grantee, ''), COALESCE(tenant_grantee_sql, ''),
+	       COALESCE(login_grantee, ''), COALESCE(login_grantee_sql, ''),
+	       public
+	FROM (
+		SELECT m.oid,
+		       pg_get_userbyid(m.lomowner) AS owner,
+		       pg_has_role($1::name, m.lomowner, 'USAGE') AS tenant_owns,
+		       pg_has_role(session_user, m.lomowner, 'USAGE') AS login_owns,
+		       tg.name AS tenant_grantee, tg.quoted AS tenant_grantee_sql,
+		       lg.name AS login_grantee, lg.quoted AS login_grantee_sql,
+		       EXISTS (SELECT 1 FROM aclexplode(m.lomacl) a WHERE a.grantee = 0) AS public
+		FROM pg_largeobject_metadata m
+		LEFT JOIN LATERAL (
+			SELECT pg_get_userbyid(a.grantee) AS name, quote_ident(pg_get_userbyid(a.grantee)) AS quoted
+			FROM aclexplode(m.lomacl) a
+			WHERE a.grantee <> 0
+			  AND (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $1::name)
+			       OR pg_has_role($1::name, a.grantee, 'USAGE'))
+			ORDER BY (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $1::name)) DESC, a.grantee
+			LIMIT 1
+		) tg ON true
+		LEFT JOIN LATERAL (
+			SELECT pg_get_userbyid(a.grantee) AS name, quote_ident(pg_get_userbyid(a.grantee)) AS quoted
+			FROM aclexplode(m.lomacl) a
+			WHERE a.grantee <> 0
+			  AND (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = session_user)
+			       OR pg_has_role(session_user, a.grantee, 'USAGE'))
+			ORDER BY (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = session_user)) DESC, a.grantee
+			LIMIT 1
+		) lg ON true
+	) reach
+	WHERE tenant_owns OR login_owns OR tenant_grantee IS NOT NULL OR login_grantee IS NOT NULL OR public
+	ORDER BY oid`
+
+// loadLargeObjects reads every large object the tenant role, the login
+// role, or PUBLIC can reach.
+func (s *snapshot) loadLargeObjects(ctx context.Context, tx pgx.Tx) error {
+	reachable, err := queryAll(ctx, tx, largeObjectQuery, func(rows pgx.Rows) (largeObjectReach, error) {
+		var o largeObjectReach
+		err := rows.Scan(&o.oid, &o.owner.name, &o.tenantOwns, &o.loginOwns,
+			&o.tenantGrantee.name, &o.tenantGrantee.quoted,
+			&o.loginGrantee.name, &o.loginGrantee.quoted, &o.public)
+		return o, err
+	}, s.cfg.TenantRole)
+	if err != nil {
+		return err
+	}
+	s.catalog.largeObjects = reachable
 	return nil
 }
 
