@@ -207,8 +207,9 @@ type VerifyOptions struct {
 // write there inside one tenant.
 //
 // Like Verify, VerifyAll reads the tenant column VerifyOptions names and
-// only reads. It does not examine foreign tables, or anything outside
-// Schemas.
+// only reads. It does not examine foreign tables, or tables and views
+// outside Schemas; large_object_privilege checks PostgreSQL large objects
+// database-wide, since large objects belong to no schema.
 //
 // For the same checks as a report a pipeline can archive, see
 // VerifyAllWithReport.
@@ -231,6 +232,9 @@ func (db *DB) VerifyAll(ctx context.Context, opts VerifyOptions) error {
 func (db *DB) VerifyAllWithReport(ctx context.Context, opts VerifyOptions) (*Report, error) {
 	if db.opts.centralPoolSet {
 		return nil, errVerifyCentralPool
+	}
+	if len(opts.Tables) > 0 && (len(opts.Schemas) > 0 || len(opts.Shared) > 0) {
+		return nil, errors.New("tenancy: verify: VerifyOptions.Tables cannot be combined with Schemas or Shared")
 	}
 	run := verifyRun{started: time.Now(), opts: opts}
 	if len(opts.Tables) > 0 {

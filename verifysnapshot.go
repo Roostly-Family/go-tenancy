@@ -313,6 +313,11 @@ func (s *snapshot) loadTables(ctx context.Context, tx pgx.Tx, tables []string) e
 			continue
 		}
 		rel := c.byOID[n.rel.oid]
+		if rel == nil {
+			// Dropped between to_regclass and loadRelations.
+			c.named[i].rel = nil
+			continue
+		}
 		// The finding names the table as the call did; two names for one
 		// table each get their own entry.
 		named := *rel
@@ -657,6 +662,9 @@ func (db *DB) probeTable(ctx context.Context, t *relation, column string) *probe
 	switch {
 	case errors.Is(err, pgx.ErrNoRows) && typ == "":
 		p.noColumn = true
+		return p
+	case errors.Is(err, pgx.ErrNoRows):
+		p.tenantErr = fmt.Errorf("table has rows but every %s is NULL", column)
 		return p
 	case errors.As(err, &pgErr) && pgErr.Code == "42703":
 		p.noColumn = true

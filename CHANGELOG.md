@@ -3,6 +3,68 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.6.0
+
+### Added
+
+- **`DB.Scope(ctx, tx)`** applies the tenant scope to a transaction the
+  caller began and returns a `tenancy.Tx` (`Commit` and `Rollback` forward
+  to `tx`). Refuses a `Tx` or hook/central transaction, and refuses a `DB`
+  with `AfterBegin` or `BeforeCommit` hooks (`Hooks.Done` does not run).
+- **`tenancytest.AssertIsolated(tb, h, table, owner, intruder, row, opts...)`**
+  proves write-side isolation on a real server: cross-tenant `INSERT`,
+  `UPDATE` by primary key, `UPDATE` moving the intruder's own row to the
+  owner (without `WHERE`/`RETURNING`), `DELETE`, `INSERT ... ON CONFLICT DO
+  UPDATE`, and `COPY FROM`. Supports `tenancytest.WithTenantColumn` for
+  non-default tenant columns.
+- **`VerifyOptions` / `CheckLargeObjectPrivilege`** (`large_object_privilege`):
+  `VerifyAll` checks database-wide that neither the tenant role, login
+  role, nor `PUBLIC` owns or holds grants on PostgreSQL large objects.
+  Findings are grouped per role/owner/grantee with up to 5 sample OIDs.
+- **`Middleware` `Vary` headers, `Varyer` interface, and `QueryParam`
+  resolver.** Resolvers reading headers or cookies declare them via
+  `Varyer`, and `Middleware` merges them into `Vary` — including on
+  default `404` and `500` responses so shared caches cannot poison valid
+  tenants.
+
+### Behaviour changes
+
+- **`CheckLargeObjectPrivilege` fails by default in `VerifyAll`.** Services
+  using PostgreSQL large objects owned by or granted to the tenant/login
+  role will fail startup verification until objects are reassigned/revoked
+  or `VerifyOptions.Skip` / `Severity` is configured for
+  `tenancy.CheckLargeObjectPrivilege`.
+- **Default `404` and `500` responses from `Middleware` now include `Vary`**
+  for `Varyer` resolvers (previously only custom `NotFound`/`OnError` did).
+- **`VerifyAllWithReport` returns an error** when `VerifyOptions.Tables` is
+  combined with `Schemas` or `Shared`.
+
+### Fixed
+
+- **`views()` in `VerifyAll`** attributes login-only readable views to
+  `RoleLogin` (with accurate PG < 15 `REVOKE` advice) instead of
+  `RoleTenant`.
+- **Custom `Rule.Run` warnings (`OutcomeWarn`)** no longer fail `Verify`
+  while `Report.OK()` is true.
+- **`runRules`** checks `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT`
+  errors (stopping before cascading `25P02`) and ignores `emit` calls after
+  `Rule.Run` returns.
+- **`varyWriter.WriteHeader`** keeps `Vary` merging open across 1xx
+  informational responses (except `101`), and `addVary` skips blank names.
+- **`probeTable`** reports a clear error when a table has rows but every
+  tenant column value is `NULL`.
+- **`Verify` snapshot loading** guards against tables dropped between
+  `to_regclass` and `loadRelations`.
+- **`Verify` SQL fix hints** quote `role.quoted` in `rulePolicyPerRole` and
+  `materializedViews`; `ruleLargeObjects` deduplicates `OutcomePass` when
+  tenant and login roles match.
+- **`tenancytest.TenantExec`** wraps `*pgconn.PgError` with `%w` so
+  `errors.As` works.
+- **Docs & CI**: restored maintainer approval gates and added an
+  invariant/code map to `AGENTS.md`; `scripts/apidiff.sh` requires a newer
+  `CHANGELOG.md` heading when the API changes; `ci.yml` cancels only PR
+  runs; `release.yml` checks tag ancestry on `origin/main`.
+
 ## v0.5.1
 
 ### Security
@@ -162,7 +224,7 @@ API; each break is listed under its release, with what to change.
 - Indirect dependencies `github.com/klauspost/compress` (to v1.20.2) and
   `go.opentelemetry.io/otel` (to v1.47.0) move past GO-2026-6865 and
   GO-2026-6974, which govulncheck found reachable through the examples.
-  CI now runs govulncheck, and Dependabot proposes updates weekly.
+  CI now runs govulncheck, and Renovate proposes updates weekly.
 
 ### Fixed
 

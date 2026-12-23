@@ -93,8 +93,10 @@ func Validating(inner Resolver, fn func(ctx context.Context, id TenantID) error)
 	resolve := ResolverFunc(func(r *http.Request) (TenantID, error) {
 		id, err := inner.ResolveTenant(r)
 		if err != nil || id == "" {
-			// Decline or propagate: either way the next resolver (or the
-			// uniform 404) takes over, and fn has nothing to check.
+			// A nil err declines so the next resolver (or the uniform 404)
+			// runs; a non-nil err stops middleware (404 for ErrTenantDenied
+			// or ErrNoTenant, 500 otherwise). Either way fn has nothing to
+			// check.
 			return "", err
 		}
 		if err := fn(r.Context(), id); err != nil {

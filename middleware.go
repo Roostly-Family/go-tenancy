@@ -56,9 +56,9 @@ func Middleware(resolvers ...Resolver) func(http.Handler) http.Handler {
 // When a resolver reads the tenant from a request header — Header, Cookie,
 // or a custom one implementing Varyer — the response carries a Vary header
 // naming what was read, so a shared cache keeps one entry per value rather
-// than serving tenant A's response to tenant B. Custom NotFound and OnError
-// handlers receive the same Vary wrapper; the default 404 and 500 stay
-// unchanged.
+// than serving tenant A's response to tenant B. That applies to NotFound
+// and OnError responses as well, including the defaults, so a shared cache
+// cannot serve one client's 404 or 500 to a valid tenant.
 //
 // It panics when given no resolver: middleware that can resolve nothing
 // would answer every request with a 404.
@@ -85,33 +85,22 @@ func MiddlewareWithOptions(opts MiddlewareOptions, resolvers ...Resolver) func(h
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			vw := varying(w, vary)
 			for _, res := range resolvers {
 				id, err := res.ResolveTenant(r)
 				switch {
 				case errors.Is(err, ErrTenantDenied), errors.Is(err, ErrNoTenant):
-					if opts.NotFound != nil {
-						notFound.ServeHTTP(varying(w, vary), r)
-					} else {
-						notFound.ServeHTTP(w, r)
-					}
+					notFound.ServeHTTP(vw, r)
 					return
 				case err != nil:
-					if opts.OnError != nil {
-						onError(varying(w, vary), r, err)
-					} else {
-						onError(w, r, err)
-					}
+					onError(vw, r, err)
 					return
 				case id != "":
-					next.ServeHTTP(varying(w, vary), r.WithContext(WithTenant(r.Context(), id)))
+					next.ServeHTTP(vw, r.WithContext(WithTenant(r.Context(), id)))
 					return
 				}
 			}
-			if opts.NotFound != nil {
-				notFound.ServeHTTP(varying(w, vary), r)
-			} else {
-				notFound.ServeHTTP(w, r)
-			}
+			notFound.ServeHTTP(vw, r)
 		})
 	}
 }
@@ -161,7 +150,9 @@ type varyWriter struct {
 
 func (w *varyWriter) WriteHeader(code int) {
 	w.vary()
-	w.sent = true
+	// 1xx informational responses other than 101 Switching Protocols do not
+	// commit final headers, so keep merging Vary until the final status.
+	w.sent = code >= 200 || code == http.StatusSwitchingProtocols
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -234,9 +225,16 @@ func addVary(h http.Header, names []string) {
 		return
 	}
 	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
 		if !slices.ContainsFunc(fields, func(field string) bool { return strings.EqualFold(field, name) }) {
 			fields = append(fields, name)
 		}
+	}
+	if len(fields) == 0 {
+		return
 	}
 	h.Set("Vary", strings.Join(fields, ", "))
 }

@@ -166,13 +166,44 @@ func (e *evaluation) evaluateSchemas() {
 	ruleLargeObjects(e)
 }
 
+// maxLargeObjectSamples caps the OIDs listed in a grouped
+// large_object_privilege finding so a database with thousands of objects
+// produces a readable error instead of one line per object.
+const maxLargeObjectSamples = 5
+
 // ruleLargeObjects requires that the tenant role and the login role reach
 // no large object in the database. Large objects belong to no schema, so
 // the rule runs whether or not a verified schema exists.
 func ruleLargeObjects(e *evaluation) {
 	tenantRole := e.s.cfg.TenantRole
 	loginRole := e.s.roles.login.name
-	roles := []actingRole{{tenantRole, RoleTenant}, {loginRole, RoleLogin}}
+	roles := []actingRole{{tenantRole, RoleTenant}}
+	if loginRole != tenantRole {
+		roles = append(roles, actingRole{loginRole, RoleLogin})
+	}
+
+	type loBucketKey struct {
+		kind     string // "own", "grant", "public"
+		position Role
+		role     string
+		target   string // owner name or grantee name
+		quoted   string
+	}
+	type loBucket struct {
+		key  loBucketKey
+		oids []string
+	}
+	var order []loBucketKey
+	buckets := make(map[loBucketKey]*loBucket)
+	add := func(k loBucketKey, oid string) {
+		b, ok := buckets[k]
+		if !ok {
+			b = &loBucket{key: k}
+			buckets[k] = b
+			order = append(order, k)
+		}
+		b.oids = append(b.oids, oid)
+	}
 
 	// A role that reaches no object passes, so a check that ran is
 	// recorded whatever it found.
@@ -200,17 +231,46 @@ func ruleLargeObjects(e *evaluation) {
 				reached[r.name] = true
 			}
 			if r.owns && !(r.position == RoleLogin && o.tenantOwns) {
-				e.fail(CheckLargeObjectPrivilege, oid, r.position, largeObjectOwnership(r.name, oid, o.owner, largeObjectReaches(r.position)))
+				add(loBucketKey{kind: "own", position: r.position, role: r.name, target: o.owner.name, quoted: o.owner.quoted}, oid)
 			}
 			if r.grantee.name != "" && !(r.position == RoleLogin && r.grantee.name == o.tenantGrantee.name) {
-				e.fail(CheckLargeObjectPrivilege, oid, r.position, largeObjectGrant(oid, fmt.Sprintf("role %q", r.grantee.name), r.grantee.quoted, largeObjectReaches(r.position)))
+				add(loBucketKey{kind: "grant", position: r.position, role: r.name, target: r.grantee.name, quoted: r.grantee.quoted}, oid)
 			}
 		}
 		if o.public {
-			e.fail(CheckLargeObjectPrivilege, oid, "", largeObjectGrant(oid, "PUBLIC", "PUBLIC", largeObjectReaches("")))
+			add(loBucketKey{kind: "public", target: "PUBLIC", quoted: "PUBLIC"}, oid)
 			for _, role := range roles {
 				reached[role.name] = true
 			}
+		}
+	}
+	for _, k := range order {
+		b := buckets[k]
+		if len(b.oids) == 1 {
+			oid := b.oids[0]
+			switch k.kind {
+			case "own":
+				e.fail(CheckLargeObjectPrivilege, oid, k.position, largeObjectOwnership(k.role, oid, roleName{name: k.target, quoted: k.quoted}, largeObjectReaches(k.position)))
+			case "grant":
+				e.fail(CheckLargeObjectPrivilege, oid, k.position, largeObjectGrant(oid, fmt.Sprintf("role %q", k.target), k.quoted, largeObjectReaches(k.position)))
+			case "public":
+				e.fail(CheckLargeObjectPrivilege, oid, "", largeObjectGrant(oid, "PUBLIC", "PUBLIC", largeObjectReaches("")))
+			}
+			continue
+		}
+		sample := formatSampleOIDs(b.oids)
+		obj := fmt.Sprintf("%d large objects", len(b.oids))
+		switch k.kind {
+		case "own":
+			if k.role == k.target {
+				e.fail(CheckLargeObjectPrivilege, obj, k.position, problem("role %q owns %d large objects (%s): no row-level security policy filters a large object, so %s (ALTER LARGE OBJECT <oid> OWNER TO a role that runs no request code)", k.role, len(b.oids), sample, largeObjectReaches(k.position)))
+			} else {
+				e.fail(CheckLargeObjectPrivilege, obj, k.position, problem("role %q holds the privileges of the owner of %d large objects, %q (%s): no row-level security policy filters a large object, so %s (ALTER LARGE OBJECT <oid> OWNER TO a role that runs no request code)", k.role, len(b.oids), k.target, sample, largeObjectReaches(k.position)))
+			}
+		case "grant":
+			e.fail(CheckLargeObjectPrivilege, obj, k.position, problem("%d large objects (%s) are granted to role %q: no row-level security policy filters a large object, so %s (REVOKE SELECT, UPDATE ON LARGE OBJECT <oid> FROM %s)", len(b.oids), sample, k.target, largeObjectReaches(k.position), k.quoted))
+		case "public":
+			e.fail(CheckLargeObjectPrivilege, obj, "", problem("%d large objects (%s) are granted to PUBLIC: no row-level security policy filters a large object, so %s (REVOKE SELECT, UPDATE ON LARGE OBJECT <oid> FROM PUBLIC)", len(b.oids), sample, largeObjectReaches("")))
 		}
 	}
 	for _, role := range roles {
@@ -218,6 +278,13 @@ func ruleLargeObjects(e *evaluation) {
 			e.pass(CheckLargeObjectPrivilege, "", role.position)
 		}
 	}
+}
+
+func formatSampleOIDs(oids []string) string {
+	if len(oids) <= maxLargeObjectSamples {
+		return "oids " + strings.Join(oids, ", ")
+	}
+	return fmt.Sprintf("e.g. oids %s, ...", strings.Join(oids[:maxLargeObjectSamples], ", "))
 }
 
 func largeObjectReaches(role Role) string {
@@ -400,7 +467,7 @@ func rulePartitionRLSForced(e *evaluation, t, p *relation) {
 // privileges it holds: without one the role sees nothing. A policy bound
 // to PUBLIC is not counted; rulePolicyPublic reports it.
 func rulePolicyPerRole(e *evaluation, t *relation) {
-	for _, role := range e.s.switchedInto() {
+	for _, role := range e.s.roles.switched {
 		n := countPolicies(t, func(p policy) bool {
 			reaches := p.reachesTenant
 			if role.position == RoleCentral {
@@ -408,7 +475,11 @@ func rulePolicyPerRole(e *evaluation, t *relation) {
 			}
 			return p.permissive && reaches && !slices.Contains(p.roles, "public")
 		})
-		e.verdict(CheckPolicy, t.display, role.position, when(n == 0, "table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.display, role.name, role.name))
+		quoted := role.quoted
+		if quoted == "" {
+			quoted = role.name
+		}
+		e.verdict(CheckPolicy, t.display, role.position, when(n == 0, "table %q has no policy for role %q, so the role sees nothing (CREATE POLICY ... TO %s)", t.display, role.name, quoted))
 	}
 }
 
@@ -605,21 +676,38 @@ func (e *evaluation) views() {
 			continue
 		}
 		if r.invoker {
-			e.pass(CheckViewInvoker, r.display, RoleTenant)
+			if r.readable {
+				e.pass(CheckViewInvoker, r.display, RoleTenant)
+			}
+			if r.loginReadable && !r.readable {
+				e.pass(CheckViewInvoker, r.display, RoleLogin)
+			}
 			continue
 		}
 		suspect = append(suspect, r)
 	}
 	for _, view := range suspect {
-		// security_invoker arrived in PostgreSQL 15; before it the only
-		// fix is that the tenant role cannot read the view.
-		fix := fmt.Sprintf("ALTER VIEW %s SET (security_invoker = true)", view.display)
-		if e.s.roles.server < 150000 {
-			fix = fmt.Sprintf("REVOKE SELECT ON %s FROM %s", view.display, e.s.roles.switched[0].quoted)
+		readsTenant := slices.ContainsFunc(c.reaches[view.oid], func(dep uint32) bool { return tenant[dep] })
+		if view.readable {
+			// security_invoker arrived in PostgreSQL 15; before it the only
+			// fix is that the tenant role cannot read the view.
+			fix := fmt.Sprintf("ALTER VIEW %s SET (security_invoker = true)", view.display)
+			if e.s.roles.server < 150000 {
+				fix = fmt.Sprintf("REVOKE SELECT ON %s FROM %s", view.display, e.s.roles.switched[0].quoted)
+			}
+			e.verdict(CheckViewInvoker, view.display, RoleTenant, when(readsTenant,
+				"view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (%s)",
+				view.display, fix))
 		}
-		e.verdict(CheckViewInvoker, view.display, RoleTenant, when(slices.ContainsFunc(c.reaches[view.oid], func(dep uint32) bool { return tenant[dep] }),
-			"view %q is readable by the tenant role but runs under its owner's rights, above the row-level security of the tenant tables it reads (%s)",
-			view.display, fix))
+		if view.loginReadable && !view.readable {
+			fix := fmt.Sprintf("ALTER VIEW %s SET (security_invoker = true)", view.display)
+			if e.s.roles.server < 150000 {
+				fix = fmt.Sprintf("make the login NOINHERIT, or REVOKE SELECT ON %s FROM %s and the roles it inherits", view.display, e.s.roles.login.quoted)
+			}
+			e.verdict(CheckViewInvoker, view.display, RoleLogin, when(readsTenant,
+				"view %q is readable by the login role %q outside any tenant transaction and runs under its owner's rights, above the row-level security of the tenant tables it reads (%s)",
+				view.display, e.s.roles.login.name, fix))
+		}
 	}
 }
 
@@ -636,7 +724,7 @@ func (e *evaluation) materializedViews() {
 		}
 		e.verdict(CheckMatviewGrant, r.display, RoleTenant, when(r.readable,
 			"materialized view %q is readable by the tenant role; it stores a snapshot taken under its owner's rights, which no policy filters (REVOKE SELECT ON %s FROM %s)",
-			r.display, r.display, e.s.cfg.TenantRole))
+			r.display, r.display, e.s.roles.switched[0].quoted))
 		// The login reads it outside any transaction the package began,
 		// as itself or through what it inherits.
 		login := e.s.roles.login
@@ -841,7 +929,7 @@ func (f *findings) record(check Check, object string, role Role, outcome Outcome
 	if slices.Contains(f.skip, check) {
 		return
 	}
-	if outcome == OutcomeFail && f.severity[check] == SeverityWarning {
+	if outcome == OutcomeWarn || (outcome == OutcomeFail && f.severity[check] == SeverityWarning) {
 		f.list = append(f.list, Finding{Check: check, Object: object, Role: role, Outcome: OutcomeWarn, Message: problem.Error()})
 		return
 	}

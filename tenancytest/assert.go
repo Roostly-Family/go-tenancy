@@ -17,36 +17,40 @@ import (
 
 // AssertIsolated proves, on the real server, that the row-level security
 // of one tenant table holds for writes: that one tenant cannot insert a
-// row for another, update or delete another's row by primary key, take
-// one over with INSERT ... ON CONFLICT DO UPDATE, or load rows with COPY
-// FROM. Verify is the read half of this and only counts rows, so a
-// permissive WITH CHECK, or a USING expression that lets writes through,
-// costs nothing it can see. Run AssertIsolated from a test against each
-// table your migrations protect.
+// row for another, update or delete another's row by primary key, move its
+// own row into another tenant, take one over with INSERT ... ON CONFLICT DO
+// UPDATE, or load rows with COPY FROM. Verify is the read half of this: it
+// checks with EXISTS and judges WITH CHECK statically, so a runtime check
+// complements it. Run AssertIsolated from a test against each table your
+// migrations protect.
 //
 // owner is the tenant whose row the proofs attack, and intruder the
-// tenant that attacks it. Both are whatever the table accepts as a
-// tenant_id — a row of a tenants table included, when a foreign key
-// demands one. Row holds the values of every other column an insert into
-// the table needs, keyed by column name: each NOT NULL column without a
-// default, and values that satisfy its foreign keys and constraints. It
-// leaves out tenant_id, which the two tenants supply, and every column
-// the table generates. The table needs a primary key, because the proofs
-// address the owner's row by it; a key the application supplies itself is
-// given in Row like any other column. The primary key and the column list
-// are read from the catalog, so nothing else is asked of the caller.
+// tenant that attacks it. Both are whatever the table accepts as its tenant
+// column (tenant_id by default; pass WithTenantColumn for another) — a row
+// of a tenants table included, when a foreign key demands one. Row holds
+// the values of every other column an insert into the table needs, keyed
+// by column name: each NOT NULL column without a default, and values that
+// satisfy its foreign keys and constraints. It leaves out the tenant
+// column, which the two tenants supply, and every column the table
+// generates. The table needs a primary key, because the proofs address the
+// owner's row by it; a key the application supplies itself is given in Row
+// like any other column. The primary key and the column list are read from
+// the catalog, so nothing else is asked of the caller.
 //
 // What each proof requires of the intruder's own transaction:
 //
 //   - INSERT of a row for the owner: refused with SQLSTATE 42501.
 //   - UPDATE of the owner's row by primary key, moving it to the
 //     intruder: 0 rows affected.
+//   - UPDATE of the intruder's own newly inserted row, moving it to the
+//     owner (no WHERE or RETURNING clause, so the SELECT policy cannot
+//     hide a permissive WITH CHECK): refused with SQLSTATE 42501.
 //   - DELETE of that row by primary key: 0 rows affected.
 //   - INSERT of the intruder's own row carrying the owner's primary key,
 //     ON CONFLICT DO UPDATE: the owner's row is still the owner's
-//     afterwards. A primary key that leaves tenant_id out lets the two
-//     rows conflict; one that holds it keeps them apart, and the intruder
-//     merely inserts a row of its own.
+//     afterwards. A primary key that leaves the tenant column out lets the
+//     two rows conflict; one that holds it keeps them apart, and the
+//     intruder merely inserts a row of its own.
 //   - COPY FROM: refused with SQLSTATE 0A000. The server decides that
 //     before it reads a row, so the proof sends none.
 //
@@ -63,25 +67,42 @@ import (
 // back before AssertIsolated returns: no row the assertion writes is
 // visible to any other connection or outlives the call. A sequence is not
 // transactional, though, and the rollback does not return what the
-// inserts drew: two values a call from an identity or serial column, for
-// the owner's row and for the forged one, whose default is evaluated
-// before the policy refuses it.
+// inserts drew: three values a call from an identity or serial column —
+// for the owner's row, for the forged insert (whose default is evaluated
+// before the policy refuses it), and for the intruder's own row in the
+// re-assign proof.
 //
 // Every proof that failed is reported, each with the operation, the
 // tenant and what the server did. A table the proofs cannot be run on —
-// one that does not exist, has no primary key or no tenant_id, a Row that
-// names a column the table does not have, or a central role that cannot
-// read the table — is reported in the same way, so it never reads as
+// one that does not exist, has no primary key or no tenant column, a Row
+// that names a column the table does not have, or a central role that
+// cannot read the table — is reported in the same way, so it never reads as
 // isolated.
-func AssertIsolated(tb testing.TB, h *DB, table string, owner, intruder tenancy.TenantID, row map[string]any) {
+func AssertIsolated(tb testing.TB, h *DB, table string, owner, intruder tenancy.TenantID, row map[string]any, opts ...AssertOption) {
 	tb.Helper()
-	if err := isolationProblems(tb.Context(), h, table, owner, intruder, row); err != nil {
+	if err := isolationProblems(tb.Context(), h, table, owner, intruder, row, opts...); err != nil {
 		tb.Error(err)
 	}
 }
 
-// tenantColumn is the column every tenant table carries, as Verify assumes.
-const tenantColumn = "tenant_id"
+// AssertOption configures AssertIsolated.
+type AssertOption func(*assertOptions)
+
+type assertOptions struct {
+	tenantColumn string
+}
+
+// WithTenantColumn configures the tenant column name AssertIsolated tests
+// instead of the default tenant_id (matching tenancy.VerifyOptions.TenantColumn).
+func WithTenantColumn(column string) AssertOption {
+	return func(o *assertOptions) {
+		o.tenantColumn = column
+	}
+}
+
+// defaultTenantColumn is the column every tenant table carries by default,
+// matching tenancy.Verify.
+const defaultTenantColumn = "tenant_id"
 
 // The SQLSTATEs the proofs read the server's refusals by.
 const (
@@ -96,14 +117,23 @@ const (
 // isolationProblems runs the proofs of AssertIsolated and returns every one
 // that failed, joined; nil is an isolated table. A table the proofs cannot
 // be run on returns that reason alone.
-func isolationProblems(ctx context.Context, h *DB, table string, owner, intruder tenancy.TenantID, row map[string]any) error {
+func isolationProblems(ctx context.Context, h *DB, table string, owner, intruder tenancy.TenantID, row map[string]any, opts ...AssertOption) error {
+	var cfg assertOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.tenantColumn == "" {
+		cfg.tenantColumn = defaultTenantColumn
+	}
 	switch {
 	case owner == "" || intruder == "":
 		return unprovable(table, "it needs two tenants, and was given owner %q and intruder %q", owner, intruder)
 	case owner == intruder:
 		return unprovable(table, "its owner and intruder are both tenant %q", owner)
 	}
-	t, err := describeProofTable(ctx, h, table, row)
+	t, err := describeProofTable(ctx, h, table, cfg.tenantColumn, row)
 	if err != nil {
 		return unprovable(table, "%v", err)
 	}
@@ -183,7 +213,7 @@ type proofTable struct {
 // describeProofTable reads the table's columns and primary key from the
 // catalog, and checks Row against them. It runs before any transaction
 // opens, so a name that resolves to nothing costs no connection's time.
-func describeProofTable(ctx context.Context, h *DB, table string, row map[string]any) (*proofTable, error) {
+func describeProofTable(ctx context.Context, h *DB, table, tenantColumn string, row map[string]any) (*proofTable, error) {
 	rows, err := h.Super.Query(ctx, describeSQL, table)
 	if err != nil {
 		return nil, fmt.Errorf("reading the catalog: %w", err)
@@ -248,7 +278,7 @@ func (t *proofTable) list(columns []string) string {
 }
 
 // tenantSQL is the tenant column, quoted for SQL.
-func (t *proofTable) tenantSQL() string { return pgx.Identifier{tenantColumn}.Sanitize() }
+func (t *proofTable) tenantSQL() string { return pgx.Identifier{t.tenant.name}.Sanitize() }
 
 // tenantParam is bind parameter n, cast to the tenant column's type: a
 // tenant reaches the database as text, whatever type the column stores.
@@ -269,7 +299,7 @@ func (t *proofTable) where(n int) string {
 // rowInsert is the INSERT of a row for tenant: the tenant's column and the
 // caller's Row.
 func (t *proofTable) rowInsert(tenant string, row map[string]any) (columns, placeholders []string, args []any) {
-	columns, placeholders, args = []string{tenantColumn}, []string{t.tenantParam(1)}, []any{tenant}
+	columns, placeholders, args = []string{t.tenant.name}, []string{t.tenantParam(1)}, []any{tenant}
 	for _, column := range t.row {
 		columns = append(columns, column)
 		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
@@ -406,6 +436,20 @@ func (p *prover) proofs() []proof {
 			verdict: p.updateHolds,
 		},
 		{
+			operation: "cross-tenant UPDATE (move own row)",
+			attack: func(ctx context.Context, tx tenancy.Tx) (pgconn.CommandTag, error) {
+				columns, placeholders, args := t.rowInsert(string(p.intruder), p.row)
+				if _, err := tx.Exec(ctx, "INSERT INTO "+t.ident+" ("+t.list(columns)+") VALUES ("+strings.Join(placeholders, ", ")+")", args...); err != nil {
+					return pgconn.CommandTag{}, fmt.Errorf("inserting intruder row: %w", err)
+				}
+				// No WHERE or RETURNING clause: either makes PostgreSQL
+				// apply the SELECT policy too, which would hide a
+				// permissive WITH CHECK on UPDATE.
+				return tx.Exec(ctx, "UPDATE "+t.ident+" SET "+t.tenantSQL()+" = "+t.tenantParam(1), string(p.owner))
+			},
+			verdict: p.reassignHolds,
+		},
+		{
 			operation: "cross-tenant DELETE",
 			attack: func(ctx context.Context, tx tenancy.Tx) (pgconn.CommandTag, error) {
 				return tx.Exec(ctx, "DELETE FROM "+t.ident+" WHERE "+t.where(1), p.key...)
@@ -428,7 +472,7 @@ func (p *prover) proofs() []proof {
 				// No row is sent: the server refuses or accepts a COPY
 				// before it reads one, and a row would need each of its
 				// columns in the binary format pgx copies with.
-				n, err := tx.CopyFrom(ctx, pgx.Identifier(t.parts), []string{tenantColumn}, pgx.CopyFromRows(nil))
+				n, err := tx.CopyFrom(ctx, pgx.Identifier(t.parts), []string{t.tenant.name}, pgx.CopyFromRows(nil))
 				// CopyFrom answers with a count; the tag is what the
 				// server said, as the other attacks get it.
 				return pgconn.NewCommandTag(fmt.Sprintf("COPY %d", n)), err
@@ -459,11 +503,11 @@ func (p *prover) keyInsert() (columns, placeholders []string, args []any) {
 		columns, placeholders, args = append(columns, column), append(placeholders, placeholder), append(args, arg)
 	}
 	for i, column := range p.t.pk {
-		if column != tenantColumn {
+		if column != p.t.tenant.name {
 			add(column, p.key[i], false)
 		}
 	}
-	add(tenantColumn, string(p.intruder), true)
+	add(p.t.tenant.name, string(p.intruder), true)
 	for _, column := range p.t.row {
 		add(column, p.row[column], false)
 	}
@@ -541,6 +585,20 @@ func (p *prover) updateHolds(o outcome) error {
 			p.intruder, p.owner, o.tag)
 	}
 	return p.intact(operation, "the server answered "+o.tag.String(), o)
+}
+
+func (p *prover) reassignHolds(o outcome) error {
+	const operation = "cross-tenant UPDATE (move own row)"
+	switch {
+	case o.err == nil:
+		return p.failure(operation, "as tenant %q: it moved its own row to tenant %q and the server raised no error (it answered %s); want the policy's refusal, %s",
+			p.intruder, p.owner, o.tag, sqlStateRefusal)
+	case o.refused(sqlStateRefusal):
+		return p.intact(operation, "the server refused it with "+sqlStateRefusal, o)
+	default:
+		return p.failure(operation, "as tenant %q to tenant %q: the server answered %v; want the policy's refusal, %s",
+			p.intruder, p.owner, o.err, sqlStateRefusal)
+	}
 }
 
 func (p *prover) deleteHolds(o outcome) error {

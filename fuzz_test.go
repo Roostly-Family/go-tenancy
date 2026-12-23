@@ -17,8 +17,8 @@ import (
 )
 
 // The fuzz target's own copy of the reference schema, in its own schema
-// so that resetTables — which empties public at every process start —
-// cannot touch it while `go test -fuzz` worker processes are iterating.
+// so that other tests working in public cannot touch it while
+// `go test -fuzz` worker processes are iterating.
 func fuzzSchemaStatements() []string {
 	return append([]string{
 		`CREATE SCHEMA IF NOT EXISTS fuzz`,
@@ -89,6 +89,15 @@ func FuzzTenantIDIsInert(f *testing.F) {
 			if err := db.ReadOnlyBatch(tenancy.WithTenant(ctx, tenant), &pgx.Batch{}).Close(); err == nil {
 				t.Fatalf("a read-only batch accepted the unrepresentable tenant ID %q", id)
 			}
+			rawTx, err := appPool.Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin raw tx for Scope with unrepresentable tenant ID %q: %v", id, err)
+			}
+			_, scopeErr := db.Scope(tenancy.WithTenant(ctx, tenant), rawTx)
+			_ = rawTx.Rollback(ctx)
+			if scopeErr == nil {
+				t.Fatalf("Scope accepted the unrepresentable tenant ID %q", id)
+			}
 			if after := fuzzTaggedCount(ctx, t, tag); after != before {
 				t.Fatalf("unrepresentable tenant ID %q left %d row(s) behind", id, after-before)
 			}
@@ -121,6 +130,23 @@ func FuzzTenantIDIsInert(f *testing.F) {
 		}
 		if seen != 1 {
 			t.Fatalf("tenant %q sees %d rows in a read-only batch, want exactly its own 1", id, seen)
+		}
+		// Scope has its own execution path: the same ID through it sees
+		// the same one row.
+		rawTx, err := appPool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin raw tx for Scope with tenant %q: %v", id, err)
+		}
+		scoped, err := db.Scope(tenancy.WithTenant(ctx, tenant), rawTx)
+		if err == nil {
+			err = scoped.QueryRow(ctx, `SELECT count(*) FROM fuzz.widgets`).Scan(&seen)
+		}
+		_ = rawTx.Rollback(ctx)
+		if err != nil {
+			t.Fatalf("Scope for tenant %q: %v", id, err)
+		}
+		if seen != 1 {
+			t.Fatalf("tenant %q sees %d rows via Scope, want exactly its own 1", id, seen)
 		}
 		if got := fuzzCount(ctx, t, fuzzVictim); got != 1 {
 			t.Fatalf("victim sees %d rows, want 1: tenant %q leaked into its view", got, id)

@@ -22,6 +22,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Refusing to release $TAG: commit $GITHUB_SHA is not on origin/main" >&2
+            exit 1
+          fi
           awk -v h="## $TAG" '
             index($0, h) == 1 && (length($0) == length(h) || substr($0, length(h) + 1, 1) ~ /[[:space:]]/) { on = 1; next }
             on && /^## v/ { exit }
