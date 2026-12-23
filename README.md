@@ -21,6 +21,9 @@ One database, one schema, a `tenant_id` column on every tenant table. The packag
 go get github.com/Roostly-Family/go-tenancy
 ```
 
+See [VERSIONING.md](VERSIONING.md) for module stability, frozen interfaces, and
+the `pgx` compatibility policy.
+
 ## How it works
 
 ```
@@ -537,9 +540,70 @@ v0.2.0 breaks the API where v0.1 let a mistake through. [`CHANGELOG.md`](./CHANG
 
 ## A complete example
 
-[`examples/tasklist`](./examples/tasklist) is a full multi-tenant service in one directory: the reference schema as a migration, a **fake-SSO login handshake** (OIDC-shaped authorize/token exchange with a signed id token, minting a signed session cookie), the tenant picker for users in multiple tenants, membership-checked middleware, a repository whose methods *require* `tenancy.Tx`, central administration for operators only, and a `ForEachTenant` job — all tested end-to-end through `tenancytest`: the SSO handshake and its issuer, audience and nonce checks, tenant-switch isolation, cross-tenant 404s, forged-session and forged-tenant cookies, live membership changes, the empty-picker edge, and a migration that runs again. Start a Postgres and `go run` it; the header comment has the curl walkthrough.
+[`examples/tasklist`](./examples/tasklist) is a full multi-tenant service in one directory: the reference schema as a migration, a **fake-SSO login handshake** (OIDC-shaped authorize/token exchange with a signed id token, minting a signed session cookie), the tenant picker for users in multiple tenants, membership-checked middleware, a repository whose methods *require* `tenancy.Tx`, central administration for operators only, a `tenants.status` lifecycle check (`active`/`suspended`), and a `ForEachTenant` job guarded by `WithTenantGuard`.
 
-[`examples/schema`](./examples/schema) is the other example: the five schema rules under [Security notes](#the-schema) as one migration, with a test per rule and no service code. Start a Postgres and `go run` it to see the schema in place.
+[`examples/schema`](./examples/schema) demonstrates the five schema rules under [Security notes](#the-schema) as one migration. [`examples/routers`](./examples/routers) tests `gin.WrapH`, `echo.WrapMiddleware`, and Fiber's `adaptor.HTTPMiddleware`. [`examples/river`](./examples/river) tests transactional River enqueue inside `db.Tx` (before and after granting `river_job`).
+
+## Guides & Reference Tables
+
+### Tool fit
+
+| Tool | Works inside `tenancy.Tx`? | Notes |
+| --- | --- | --- |
+| `sqlc` (`sql_package: pgx/v5`) | Yes | Generated `DBTX` accepts `tenancy.Tx` directly. |
+| `squirrel` | Yes | Set `PlaceholderFormat(sq.Dollar)`. |
+| `goqu` | Yes (with care) | Use `Prepared(true)` and verify generated `$1` placeholders. |
+| `database/sql` ORMs (`gorm`, `ent`, `sqlx`) | No direct sharing | Cannot share a `pgx.Tx`; use a `pgx.Tx` adapter into `DB.Scope` if you own the `*sql.Tx`. |
+| `pgx` floor | `v5.12.0+` functional / `v5.13.0` required | `pgx.Batch.BeginTx` arrived in `v5.12.0`. |
+
+### Routers
+
+- **Standard `net/http` `ServeMux` / `chi`:** mount `PathParam` inside the route handler (`mux.Handle("GET /t/{tenant}/...", mw(h))` or `r.With(mw)`), never before routing (`r.Use`), where `Request.PathValue` is still empty.
+- **Gin:** `r.GET("/tasks", gin.WrapH(mw(handler)))` (compiled in [`examples/routers`](./examples/routers)).
+- **Echo:** `e.Use(echo.WrapMiddleware(mw))` (compiled in [`examples/routers`](./examples/routers)).
+- **Fiber:** `app.Get("/tasks", adaptor.HTTPHandler(mw(handler)))` (compiled in [`examples/routers`](./examples/routers); `adaptor.HTTPMiddleware` does not propagate the updated `http.Request` context back into `fiber.Ctx`).
+
+### Background work & River
+
+- Treat the tenant ID as explicit job data; restore it with `tenancy.WithTenant` before calling `db.Tx`.
+- Use `context.WithoutCancel(r.Context())` for async work that outlives an HTTP request.
+- Never share a `tenancy.Tx` across goroutines.
+- With **River** (`examples/river`), enqueueing inside `db.Tx` fails with SQLSTATE `42501` until `river_job` and `river_job_id_seq` are granted to the tenant role; workers should restore the tenant via a middleware reading job args.
+
+### Observability (`tenancyslog`)
+
+Use [`tenancyslog`](./tenancyslog) to wrap a `slog.Handler` and attach a bounded, sanitized `tenant` attribute only when `tenancy.FromContext` succeeds (default max 64 bytes, control runes replaced with `?`). Copy the tenant ID to **trace span attributes** after resolution; **never** attach unbounded tenant IDs to metric labels or pprof labels.
+
+### Staff access & tenant lifecycle
+
+- **Staff act inside one tenant, never through `Central`.** Attach `tenancy.WithActor(ctx, staffID)` alongside `tenancy.WithTenant(ctx, target)` and run through `db.Tx`; log `(actor, s.Tenant)` in `Hooks.Done`. Reserve `Central` (and `WithCentralGate`) for genuinely cross-tenant lookups and operator jobs.
+- **Lifecycle states:** track tenant status (e.g. `active`, `suspended`, `deleting`, `deleted`) in your central `tenants` table. Suspension is not deletion: deny suspended tenants in `Validating` (HTTP returns the uniform `404`) and in `WithTenantGuard` (jobs and `ForEachTenant` reject before touching the pool — see `examples/tasklist/status_test.go`).
+
+### Operations
+
+- **Backups:** `pg_dump`'s default sets `row_security = off` and fails loudly rather than silently dropping rows. Keep `row_security = off` on full-database export roles.
+- **Single-tenant export:** run under a tenant-scoped read-only `db.TxWithOptions` (or a dedicated role with `--enable-row-security --column-inserts` and an owner-run restore). Proven by `TestTenantScopedExportAndCascadeDelete`.
+- **Tenant deletion:** delete in batches inside the tenant's own `db.Tx` (never through a read-only `Central` path). Composite `(tenant_id, id)` foreign keys keep `ON DELETE CASCADE` inside the tenant.
+- **Timeouts:** configure `idle_in_transaction_session_timeout` and `statement_timeout` on runtime roles so stalled callers never hold pooled connections.
+
+### PgBouncer `max_prepared_statements`
+
+With PgBouncer `1.26.1-p0` in transaction pooling mode and `pgx v5.13.0`:
+- `max_prepared_statements = 200` passes the full pooler isolation suite (`Tx`, `ReadOnlyBatch`, `Scope`, concurrent reuse) in `integration/pgbouncer_test.go`.
+- `max_prepared_statements = 0` is exercised by `TestPgBouncerWithoutPreparedStatements`: use `pgx.QueryExecModeExec` (or `QueryExecModeSimpleProtocol`) when prepared statements are disabled.
+
+### Evidence for audits (root-cause table)
+
+| Failure mode | What `go-tenancy` enforces | Proof / Check | What your app still owns |
+| --- | --- | --- | --- |
+| Missing `WHERE tenant_id` | PostgreSQL RLS under `tenant_app` + `FORCE` | `integration/integration_test.go`, `AssertIsolated` | Enable `ProtectTableSQL` on every tenant table |
+| Pooled connection state leak | Transaction-local `set_config(..., true)` in `BEGIN` batch | `TestTenantIsolationBehindPgBouncer`, `FuzzTenantIDIsInert` | Never run session-level `SET` in callbacks |
+| Bare pool query bypass | `NOINHERIT` login + `bare_login_deny` restrictive policy | `failclosed_integration_test.go`, `VerifyAll` | Keep runtime login non-superuser and non-`BYPASSRLS` |
+| Unverified client header/cookie | `Middleware` sets `Vary` (including default 404/500) | `middleware_test.go` | Wrap `Header`/`Cookie`/`QueryParam`/`Subdomain` in `Validating` |
+| Overbroad staff/support access | `WithActor` + `WithCentralGate` + `WithTenantGuard` | `guards_test.go`, `TestStaffActsInsideOneTenantWithAudit` | Enforce RBAC/audit storage and avoid `Central` on support routes |
+| Cross-tenant FK / cascade | Composite `(tenant_id, id)` FK convention | `TestTenantScopedExportAndCascadeDelete` | Include `tenant_id` in every tenant FK and unique index |
+| Unindexed RLS predicate | `tenant_id = NULLIF(current_setting(...), '')` | `TestTenantQueryUsesIndexCond` (`EXPLAIN`) | Maintain `(tenant_id, id)` indexes on tenant tables |
+| Large-object leakage | `VerifyAll` `large_object_privilege` check (database-wide) | `verifylargeobjects_integration_test.go` | Store tenant files in tenant tables/object storage, not `pg_largeobject` |
 
 ## Design notes
 

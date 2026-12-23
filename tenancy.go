@@ -66,3 +66,25 @@ func FromContext(ctx context.Context) (TenantID, error) {
 	}
 	return id, nil
 }
+
+type actorKey struct{}
+
+// WithActor returns a copy of ctx carrying actor (for example a staff user
+// ID, service account, or job name) so central gates and audit hooks can
+// attribute cross-tenant or staff-initiated operations.
+func WithActor(ctx context.Context, actor string) context.Context {
+	return context.WithValue(ctx, actorKey{}, actor)
+}
+
+// ActorFromContext returns the actor carried by ctx, and false when none
+// (or an empty string) was set.
+func ActorFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	actor, ok := ctx.Value(actorKey{}).(string)
+	if !ok || actor == "" {
+		return "", false
+	}
+	return actor, true
+}

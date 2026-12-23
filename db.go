@@ -31,6 +31,10 @@ const (
 // query as for a batch of two. This needs pgx v5.12.0 or newer. The
 // third, from Batch and CentralBatch, begins none: the scope statement
 // (when there is one) and the caller's queries, run as one pipeline.
+//
+// Pool is a frozen one-method interface: no method will be added after
+// v1.0.0. Future capabilities arrive only through separate optional
+// interfaces detected by type assertion.
 type Pool interface {
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
@@ -175,6 +179,9 @@ func (db *DB) TxWithOptions(ctx context.Context, opts pgx.TxOptions, fn func(Tx)
 	if err != nil {
 		return err
 	}
+	if err := db.checkTenantGuard(ctx, tenant); err != nil {
+		return err
+	}
 	return db.begin(ctx, opts, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, fn)
 }
 
@@ -196,6 +203,9 @@ func (db *DB) Central(ctx context.Context, fn func(pgx.Tx) error) error {
 // options: pgx.TxOptions{AccessMode: pgx.ReadOnly} for a report that must
 // not write.
 func (db *DB) CentralWithOptions(ctx context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
+	if err := db.checkCentralGate(ctx); err != nil {
+		return err
+	}
 	return db.beginCentral(ctx, opts, Scope{Role: db.cfg.CentralRole, Central: true}, fn)
 }
 

@@ -32,6 +32,9 @@ func (db *DB) Batch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	if err != nil {
 		return failedBatch(b, err)
 	}
+	if err := db.checkTenantGuard(ctx, tenant); err != nil {
+		return failedBatch(b, err)
+	}
 	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, false, b)
 }
 
@@ -44,6 +47,9 @@ func (db *DB) ReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults 
 	if err != nil {
 		return failedBatch(b, err)
 	}
+	if err := db.checkTenantGuard(ctx, tenant); err != nil {
+		return failedBatch(b, err)
+	}
 	return db.sendScoped(ctx, Scope{Tenant: tenant, Role: db.cfg.TenantRole}, true, b)
 }
 
@@ -52,11 +58,17 @@ func (db *DB) ReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults 
 // WithCentralPool, that pool's login), then b's queries, in one implicit
 // transaction. Everything Central says about the rows it sees applies.
 func (db *DB) CentralBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if err := db.checkCentralGate(ctx); err != nil {
+		return failedBatch(b, err)
+	}
 	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, false, b)
 }
 
 // CentralReadOnlyBatch is ReadOnlyBatch for the central scope.
 func (db *DB) CentralReadOnlyBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if err := db.checkCentralGate(ctx); err != nil {
+		return failedBatch(b, err)
+	}
 	return db.sendScoped(ctx, Scope{Role: db.cfg.CentralRole, Central: true}, true, b)
 }
 

@@ -1,3 +1,4 @@
+//lint:file-ignore U1000 README snippets are compiled and matched verbatim, not called.
 package tenancy_test
 
 import (

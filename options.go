@@ -18,6 +18,8 @@ type Option func(*options)
 // options is what the Options set.
 type options struct {
 	settings        func(context.Context) []Setting
+	tenantGuard     func(context.Context, TenantID) error
+	centralGate     func(context.Context) error
 	hooks           Hooks
 	rollbackTimeout time.Duration
 	centralPool     Pool
@@ -80,7 +82,8 @@ type Hooks struct {
 
 	// Done runs when the transaction has ended, with the error the call
 	// returns: nil after a commit. It runs for a transaction that could
-	// not begin as well.
+	// not begin as well. If the callback panics, Done receives a non-nil
+	// internal error before the panic continues unwinding.
 	Done func(ctx context.Context, s Scope, err error)
 }
 
@@ -88,6 +91,23 @@ type Hooks struct {
 // central, and the ones Verify begins.
 func WithHooks(h Hooks) Option {
 	return func(o *options) { o.hooks = h }
+}
+
+// WithTenantGuard runs fn after FromContext succeeds and before any pool
+// connection is touched — covering Tx, TxWithOptions, Batch, ReadOnlyBatch,
+// Scope, and ForEachTenant. Return a non-nil error to reject suspended or
+// offboarded tenants before a transaction begins.
+func WithTenantGuard(fn func(ctx context.Context, id TenantID) error) Option {
+	return func(o *options) { o.tenantGuard = fn }
+}
+
+// WithCentralGate runs fn before any central operation touches a pool
+// connection — covering Central, CentralWithOptions, CentralBatch, and
+// CentralReadOnlyBatch. It is never invoked for tenant transactions.
+// Combine with WithActor / ActorFromContext to attribute and gate staff or
+// system access.
+func WithCentralGate(fn func(ctx context.Context) error) Option {
+	return func(o *options) { o.centralGate = fn }
 }
 
 // WithCentralPool runs Central and CentralWithOptions on p instead of the
@@ -113,7 +133,8 @@ func WithCentralPool(p Pool) Option {
 // WithRollbackTimeout bounds the rollback of a transaction that did not
 // commit. The rollback runs even when the caller's context has ended, so
 // the connection returns to the pool clean; d keeps an unreachable server
-// from holding the caller. Default: five seconds.
+// from holding the caller. Default: five seconds. Non-positive values
+// keep the default.
 func WithRollbackTimeout(d time.Duration) Option {
 	return func(o *options) {
 		if d > 0 {
@@ -149,4 +170,18 @@ func (db *DB) settingsFor(ctx context.Context) ([]Setting, error) {
 // requires for custom runtime parameters.
 func isCustomParam(name string) bool {
 	return strings.Contains(strings.Trim(name, "."), ".")
+}
+
+func (db *DB) checkTenantGuard(ctx context.Context, id TenantID) error {
+	if db.opts.tenantGuard == nil {
+		return nil
+	}
+	return db.opts.tenantGuard(ctx, id)
+}
+
+func (db *DB) checkCentralGate(ctx context.Context) error {
+	if db.opts.centralGate == nil {
+		return nil
+	}
+	return db.opts.centralGate(ctx)
 }

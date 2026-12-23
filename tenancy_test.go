@@ -30,6 +30,7 @@ func TestFromContextNoTenant(t *testing.T) {
 func TestFromContextNilContext(t *testing.T) {
 	// Nil contexts reach FromContext through sloppy call sites; the
 	// contract is an error, not a panic.
+	//lint:ignore SA1012 intentionally tests nil Context handling
 	_, err := FromContext(nil)
 	if !errors.Is(err, ErrNoTenant) {
 		t.Fatalf("got %v, want ErrNoTenant", err)

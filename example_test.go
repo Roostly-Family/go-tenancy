@@ -1,3 +1,4 @@
+//lint:file-ignore U1000 README snippets are compiled and matched verbatim, not called.
 package tenancy_test
 
 // The README's Go snippets, compiled. Each function's body, one tab
@@ -271,4 +272,65 @@ func ExampleMiddleware() {
 	handler.ServeHTTP(rec, req)
 	fmt.Println(rec.Code, rec.Body.String(), rec.Header().Get("Vary"))
 	// Output: 200 acme X-Tenant-ID
+}
+
+func ExampleHeader() {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Tenant-ID", "acme")
+	id, err := tenancy.Header("X-Tenant-ID").ResolveTenant(r)
+	fmt.Println(id, err)
+	// Output: acme <nil>
+}
+
+func ExampleCookie() {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.AddCookie(&http.Cookie{Name: "tenant", Value: "acme"})
+	id, err := tenancy.Cookie("tenant").ResolveTenant(r)
+	fmt.Println(id, err)
+	// Output: acme <nil>
+}
+
+func ExampleQueryParam() {
+	r := httptest.NewRequest(http.MethodGet, "/?tenant=acme", nil)
+	id, err := tenancy.QueryParam("tenant").ResolveTenant(r)
+	fmt.Println(id, err)
+	// Output: acme <nil>
+}
+
+func ExamplePathParam() {
+	r := httptest.NewRequest(http.MethodGet, "/t/acme/tasks", nil)
+	r.SetPathValue("tenant", "acme")
+	id, err := tenancy.PathParam("tenant").ResolveTenant(r)
+	fmt.Println(id, err)
+	// Output: acme <nil>
+}
+
+func ExampleValidating() {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Tenant-ID", "globex")
+	res := tenancy.Validating(tenancy.Header("X-Tenant-ID"), func(_ context.Context, id tenancy.TenantID) error {
+		if id != "acme" {
+			return tenancy.ErrTenantDenied
+		}
+		return nil
+	})
+	_, err := res.ResolveTenant(r)
+	fmt.Println(err == tenancy.ErrTenantDenied)
+	// Output: true
+}
+
+func ExampleWithActor() {
+	ctx := tenancy.WithActor(context.Background(), "staff-42")
+	actor, ok := tenancy.ActorFromContext(ctx)
+	fmt.Println(actor, ok)
+	// Output: staff-42 true
+}
+
+func ExampleReport_OK() {
+	var nilReport *tenancy.Report
+	fmt.Println(nilReport.OK())
+	fmt.Println((&tenancy.Report{}).OK())
+	// Output:
+	// false
+	// true
 }
