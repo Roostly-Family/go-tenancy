@@ -70,3 +70,15 @@ to pick the server).
 - **Approval gates:** a maintainer decides when to cut/tag a release, accept
   an incompatible API change, or delete/weaken a test. Never push a release
   tag on your own.
+
+## Reviews
+
+Shared review prompts live in the tracker Library (`list_library` /
+`read_library`). Run the reviews that apply before finishing a change, using
+these `go-tenancy`-specific checks on top of the shared entry:
+
+| Review | Library entry | Applies to | `go-tenancy` focus |
+| --- | --- | --- | --- |
+| code | `code-review` | every non-doc change | `db.scopeStatement` single-owner invariant, `managedTx` non-escape, `make apidiff` compatibility, `report_golden_test.go`, verified README snippets |
+| security | `security-review` | Go code, SQL, scripts, CI, dependencies | bind-parameter-only scoping, no raw tenant ID interpolation, fail-closed checks, no leaked credentials |
+| tenancy | `tenancy-review` | `db.go`, `tx.go`, `batch.go`, `tenancy.go`, `verify*.go`, `reference.go`, `tenancytest/**`, SQL/RLS tests | real PostgreSQL isolation proofs, `FuzzTenantIDIsInert` coverage, guard seen to fail once, both pass/fail halves for `verify*` checks |
