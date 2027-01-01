@@ -260,12 +260,16 @@ func TestNewFromTemplateCopiesWhatBuildLeft(t *testing.T) {
 func TestNewFromTemplateCopyStrategies(t *testing.T) {
 	ctx := context.Background()
 	h := tenancytest.New(t)
-	h.ExecSuper(t, `CREATE EXTENSION pg_walinspect`)
 	byDefault := "CREATE_WAL_LOG"
+	var version int
 	var fsync bool
-	if err := h.Super.QueryRow(ctx, `SELECT current_setting('fsync')::bool`).Scan(&fsync); err != nil {
+	if err := h.Super.QueryRow(ctx, `SELECT current_setting('server_version_num')::int, current_setting('fsync')::bool`).Scan(&version, &fsync); err != nil {
 		t.Fatal(err)
 	}
+	if version < 150000 {
+		t.Skip("CREATE DATABASE has no STRATEGY before PostgreSQL 15")
+	}
+	h.ExecSuper(t, `CREATE EXTENSION pg_walinspect`)
 	if !fsync {
 		byDefault = "CREATE_FILE_COPY"
 	}

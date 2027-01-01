@@ -2,6 +2,9 @@ package tenancytest
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,6 +30,23 @@ func TestCreateDatabaseSQL(t *testing.T) {
 	}
 }
 
+// fatalTB keeps what NewFromTemplate fails with. Reaching the server
+// instead skips or fails with another message.
+type fatalTB struct {
+	testing.TB
+	err error
+}
+
+func (tb *fatalTB) Fatalf(format string, args ...any) {
+	tb.err = fmt.Errorf(format, args...)
+	runtime.Goexit()
+}
+
+func (tb *fatalTB) Skip(args ...any) {
+	tb.err = errors.New(fmt.Sprint(args...))
+	runtime.Goexit()
+}
+
 func TestUnknownCopyStrategyIsRefused(t *testing.T) {
 	const noServer = "postgres://nobody@127.0.0.1:1/postgres"
 	for _, s := range []CopyStrategy{"FILE_COPY; SELECT 1", "file_copy", " WAL_LOG", "FILE_COPY OWNER postgres", "\x00"} {
@@ -45,12 +65,14 @@ func TestUnknownCopyStrategyIsRefused(t *testing.T) {
 		}
 		_, _, err := openDB(context.Background(), noServer, tenancy.Config{}, nil, "tpl", s)
 		refused("openDB", err)
-		_, err = ensureTemplate(context.Background(), noServer, tenancy.Config{}, nil, Template{
-			Name:     t.Name(),
-			Build:    func(context.Context, *DB) error { return nil },
-			Strategy: s,
-		})
-		refused("ensureTemplate", err)
+		tb := &fatalTB{TB: t}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			NewFromTemplate(tb, Template{Name: t.Name(), Strategy: s}, tenancy.Config{})
+		}()
+		<-done
+		refused("NewFromTemplate", tb.err)
 	}
 }
 

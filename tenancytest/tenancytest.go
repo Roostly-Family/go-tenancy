@@ -436,6 +436,9 @@ type Template struct {
 // copied.
 func NewFromTemplate(tb testing.TB, tpl Template, cfg tenancy.Config, opts ...tenancy.Option) *DB {
 	tb.Helper()
+	if err := tpl.Strategy.validate(); err != nil {
+		tb.Fatalf("tenancytest: template %q: %v", tpl.Name, err)
+	}
 	server := ensureServer(tb, cfg)
 	ctx := context.Background()
 	template, err := ensureTemplate(ctx, server, cfg, opts, tpl)
@@ -463,9 +466,6 @@ var templates struct {
 func ensureTemplate(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option, tpl Template) (string, error) {
 	if tpl.Name == "" || tpl.Build == nil {
 		return "", errors.New("needs a Name and a Build")
-	}
-	if err := tpl.Strategy.validate(); err != nil {
-		return "", err
 	}
 	resolved := cfg
 	if err := withDefaults(&resolved); err != nil {
