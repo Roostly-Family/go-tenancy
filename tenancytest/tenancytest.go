@@ -104,7 +104,7 @@ func New(tb testing.TB) *DB {
 func NewWithConfig(tb testing.TB, cfg tenancy.Config, opts ...tenancy.Option) *DB {
 	tb.Helper()
 	server := ensureServer(tb, cfg)
-	d, closeDB, err := openDB(context.Background(), server, cfg, opts, "")
+	d, closeDB, err := openDB(context.Background(), server, cfg, opts, "", CopyStrategyDefault)
 	if err != nil {
 		tb.Fatalf("tenancytest: %v", err)
 	}
@@ -190,7 +190,7 @@ func withTenantDefaults(cfg tenancy.Config) tenancy.Config {
 
 func openCentralPoolDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option) (*DB, func(), error) {
 	dbName := "t_" + randomSuffix()
-	if err := createDatabase(ctx, serverDSN, dbName, ""); err != nil {
+	if err := createDatabase(ctx, serverDSN, dbName, "", CopyStrategyDefault); err != nil {
 		return nil, nil, err
 	}
 	resolved := withTenantDefaults(cfg)
@@ -250,7 +250,7 @@ func Open(ctx context.Context, cfg tenancy.Config, opts ...tenancy.Option) (*DB,
 	if err != nil {
 		return nil, nil, fmt.Errorf("tenancytest: test server not ready (%w); set TEST_DATABASE_URL or start Docker", err)
 	}
-	d, closeDB, err := openDB(ctx, server, cfg, opts, "")
+	d, closeDB, err := openDB(ctx, server, cfg, opts, "", CopyStrategyDefault)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tenancytest: %w", err)
 	}
@@ -258,11 +258,11 @@ func Open(ctx context.Context, cfg tenancy.Config, opts ...tenancy.Option) (*DB,
 }
 
 // openDB creates a fresh database on the server, as a copy of the
-// template database when one is named, and connects to it twice: as the
+// template database made with strategy when one is named, and connects to it twice: as the
 // superuser, and as the Login role.
-func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option, template string) (*DB, func(), error) {
+func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []tenancy.Option, template string, strategy CopyStrategy) (*DB, func(), error) {
 	dbName := fmt.Sprintf("tenancytest_%s", randomSuffix())
-	if err := createDatabase(ctx, serverDSN, dbName, template); err != nil {
+	if err := createDatabase(ctx, serverDSN, dbName, template, strategy); err != nil {
 		return nil, nil, err
 	}
 	drop := func() { dropDatabase(serverDSN, dbName) }
@@ -276,20 +276,58 @@ func openDB(ctx context.Context, serverDSN string, cfg tenancy.Config, opts []te
 	return d, func() { closePools(); drop() }, nil
 }
 
-func createDatabase(ctx context.Context, serverDSN, name, template string) error {
+func createDatabase(ctx context.Context, serverDSN, name, template string, strategy CopyStrategy) error {
+	if err := strategy.validate(); err != nil {
+		return err
+	}
 	maint, err := pgx.Connect(ctx, withDatabase(serverDSN, "postgres"))
 	if err != nil {
 		return fmt.Errorf("connect maintenance database: %w", err)
 	}
 	defer maint.Close(context.WithoutCancel(ctx))
-	stmt := "CREATE DATABASE " + pgx.Identifier{name}.Sanitize()
-	if template != "" {
-		stmt += " TEMPLATE " + pgx.Identifier{template}.Sanitize()
+	if template != "" && strategy == CopyStrategyDefault {
+		var version int
+		var fsync bool
+		if err := maint.QueryRow(ctx, "SELECT current_setting('server_version_num')::int, current_setting('fsync')::bool").Scan(&version, &fsync); err != nil {
+			return fmt.Errorf("choose the copy strategy: %w", err)
+		}
+		strategy = defaultCopyStrategy(version, fsync)
+	}
+	stmt, err := createDatabaseSQL(name, template, strategy)
+	if err != nil {
+		return err
 	}
 	if _, err := maint.Exec(ctx, stmt); err != nil {
 		return fmt.Errorf("create database: %w", err)
 	}
 	return nil
+}
+
+// createDatabaseSQL is the statement that creates a database, as a copy
+// of template when one is named. An empty strategy leaves the choice to
+// PostgreSQL.
+func createDatabaseSQL(name, template string, strategy CopyStrategy) (string, error) {
+	if err := strategy.validate(); err != nil {
+		return "", err
+	}
+	stmt := "CREATE DATABASE " + pgx.Identifier{name}.Sanitize()
+	if template == "" {
+		return stmt, nil
+	}
+	stmt += " TEMPLATE " + pgx.Identifier{template}.Sanitize()
+	if strategy != CopyStrategyDefault {
+		stmt += " STRATEGY " + string(strategy)
+	}
+	return stmt, nil
+}
+
+// defaultCopyStrategy is what CopyStrategyDefault means on a server. The
+// checkpoints FILE_COPY forces are cheap only with fsync off.
+func defaultCopyStrategy(serverVersion int, fsync bool) CopyStrategy {
+	if serverVersion >= 150000 && !fsync {
+		return CopyStrategyFileCopy
+	}
+	return CopyStrategyDefault
 }
 
 func dropDatabase(serverDSN, name string) {
@@ -343,6 +381,33 @@ func connect(ctx context.Context, serverDSN, dbName string, cfg tenancy.Config, 
 	return d, func() { app.Close(); super.Close() }, nil
 }
 
+// CopyStrategy is how PostgreSQL copies a template database: the STRATEGY
+// of CREATE DATABASE, which needs PostgreSQL 15 or newer.
+type CopyStrategy string
+
+const (
+	// CopyStrategyDefault is FILE_COPY on PostgreSQL 15 or newer with
+	// fsync off, as on the container the harness starts, and
+	// PostgreSQL's own default anywhere else.
+	CopyStrategyDefault CopyStrategy = ""
+
+	// CopyStrategyWALLog writes the copy through the WAL, with no
+	// checkpoint.
+	CopyStrategyWALLog CopyStrategy = "WAL_LOG"
+
+	// CopyStrategyFileCopy copies the files and forces checkpoints: the
+	// faster one with fsync off, and far slower with fsync on.
+	CopyStrategyFileCopy CopyStrategy = "FILE_COPY"
+)
+
+func (s CopyStrategy) validate() error {
+	switch s {
+	case CopyStrategyDefault, CopyStrategyWALLog, CopyStrategyFileCopy:
+		return nil
+	}
+	return fmt.Errorf("unknown copy strategy %q", string(s))
+}
+
 // Template is a database the harness builds once on a server and copies
 // for every NewFromTemplate, which costs far less than building a large
 // schema again for each test.
@@ -358,6 +423,10 @@ type Template struct {
 	// through d.Super. It runs once per server, in whichever process
 	// asks first, and its connections are closed before the first copy.
 	Build func(ctx context.Context, d *DB) error
+
+	// Strategy is how each copy is made. It does not change what Build
+	// builds, so templates that differ only in it share one database.
+	Strategy CopyStrategy
 }
 
 // NewFromTemplate is NewWithConfig for a database that starts as a copy
@@ -367,13 +436,16 @@ type Template struct {
 // copied.
 func NewFromTemplate(tb testing.TB, tpl Template, cfg tenancy.Config, opts ...tenancy.Option) *DB {
 	tb.Helper()
+	if err := tpl.Strategy.validate(); err != nil {
+		tb.Fatalf("tenancytest: template %q: %v", tpl.Name, err)
+	}
 	server := ensureServer(tb, cfg)
 	ctx := context.Background()
 	template, err := ensureTemplate(ctx, server, cfg, opts, tpl)
 	if err != nil {
 		tb.Fatalf("tenancytest: template %q: %v", tpl.Name, err)
 	}
-	d, closeDB, err := openDB(ctx, server, cfg, opts, template)
+	d, closeDB, err := openDB(ctx, server, cfg, opts, template, tpl.Strategy)
 	if err != nil {
 		tb.Fatalf("tenancytest: %v", err)
 	}
@@ -441,7 +513,7 @@ func buildTemplate(ctx context.Context, serverDSN, name string, cfg tenancy.Conf
 		return fmt.Errorf("look for the template: %w", err)
 	}
 
-	if err := createDatabase(ctx, serverDSN, name, ""); err != nil {
+	if err := createDatabase(ctx, serverDSN, name, "", CopyStrategyDefault); err != nil {
 		return err
 	}
 	d, closePools, err := connect(ctx, serverDSN, name, cfg, opts, true)
