@@ -17,6 +17,12 @@ API; each break is listed under its release, with what to change.
   PostgreSQL 15 and newer with `fsync` off, as on the container the harness
   starts, where it measured faster. Other servers keep PostgreSQL's default.
 
+### Fixed
+
+- **`tenancytest/go.mod` requires root `v0.9.0`** (`TEN-32`): it required
+  `v0.7.0`, whose root module still held `tenancytest`, so importing the
+  package could fail with an ambiguous import.
+
 ## v0.9.0
 
 ### Added
