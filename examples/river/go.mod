@@ -3,7 +3,7 @@ module github.com/Roostly-Family/go-tenancy/examples/river
 go 1.26.0
 
 require (
-	github.com/Roostly-Family/go-tenancy v0.8.0
+	github.com/Roostly-Family/go-tenancy v0.9.0
 	github.com/Roostly-Family/go-tenancy/tenancytest v0.8.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/riverqueue/river v0.31.0
