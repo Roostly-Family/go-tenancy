@@ -255,6 +255,94 @@ func TestNewFromTemplateCopiesWhatBuildLeft(t *testing.T) {
 	}
 }
 
+// TestNewFromTemplateCopyStrategies reads from the WAL which way each copy
+// was made, then proves the copy isolated.
+func TestNewFromTemplateCopyStrategies(t *testing.T) {
+	ctx := context.Background()
+	h := tenancytest.New(t)
+	h.ExecSuper(t, `CREATE EXTENSION pg_walinspect`)
+	byDefault := "CREATE_WAL_LOG"
+	var fsync bool
+	if err := h.Super.QueryRow(ctx, `SELECT current_setting('fsync')::bool`).Scan(&fsync); err != nil {
+		t.Fatal(err)
+	}
+	if !fsync {
+		byDefault = "CREATE_FILE_COPY"
+	}
+
+	builds := 0
+	for _, tc := range []struct {
+		name     string
+		strategy tenancytest.CopyStrategy
+		record   string
+	}{
+		{"default", tenancytest.CopyStrategyDefault, byDefault},
+		{"wal_log", tenancytest.CopyStrategyWALLog, "CREATE_WAL_LOG"},
+		{"file_copy", tenancytest.CopyStrategyFileCopy, "CREATE_FILE_COPY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tpl := tenancytest.Template{
+				Name:     "TestNewFromTemplateCopyStrategies",
+				Strategy: tc.strategy,
+				Build: func(ctx context.Context, d *tenancytest.DB) error {
+					builds++
+					for _, stmt := range append(itemsMigration(),
+						`INSERT INTO items (tenant_id, name) VALUES ('acme', 'seeded'), ('globex', 'theirs')`) {
+						if _, err := d.Super.Exec(ctx, stmt); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			}
+			other := tenancytest.NewFromTemplate(t, tpl, tenancy.Config{})
+
+			// A new segment, so the checkpoints of the copy do not
+			// recycle the one the read starts in.
+			h.ExecSuper(t, `SELECT pg_switch_wal()`)
+			var start string
+			if err := h.Super.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text`).Scan(&start); err != nil {
+				t.Fatal(err)
+			}
+			c := tenancytest.NewFromTemplate(t, tpl, tenancy.Config{})
+			var oid string
+			if err := c.Super.QueryRow(ctx, `SELECT oid::text FROM pg_database WHERE datname = current_database()`).Scan(&oid); err != nil {
+				t.Fatal(err)
+			}
+			var record string
+			if err := h.Super.QueryRow(ctx, `SELECT COALESCE(string_agg(DISTINCT record_type, ','), '')
+				FROM pg_get_wal_records_info($1::text::pg_lsn, pg_current_wal_flush_lsn())
+				WHERE resource_manager = 'Database' AND record_type LIKE 'CREATE%' AND description ~ ('/' || $2::text || '$')`,
+				start, oid).Scan(&record); err != nil {
+				t.Fatal(err)
+			}
+			if record != tc.record {
+				t.Errorf("the copy was made by %q, want %q", record, tc.record)
+			}
+
+			if err := c.Verify(ctx, "items"); err != nil {
+				t.Errorf("Verify on the copy: %v", err)
+			}
+			tenancytest.AssertIsolated(t, c, "items", "acme", "globex", map[string]any{"name": "forged"})
+			if got := c.TenantString(t, "acme", `SELECT string_agg(name, ',') FROM items`); got != "seeded" {
+				t.Errorf("acme sees %q in the copy, want only its seeded row", got)
+			}
+			if got := c.CentralString(t, `SELECT count(*)::text FROM items`); got != "2" {
+				t.Errorf("the central role sees %s rows in the copy, want both tenants'", got)
+			}
+			if err := c.TenantExec(t, "acme", `INSERT INTO items (tenant_id, name) VALUES ('acme', 'only here')`); err != nil {
+				t.Fatal(err)
+			}
+			if got := other.TenantString(t, "acme", `SELECT string_agg(name, ',') FROM items`); got != "seeded" {
+				t.Errorf("another copy has %q after a write in this one, want only the seeded row", got)
+			}
+		})
+	}
+	if builds > 1 {
+		t.Errorf("Build ran %d times, want one template for every strategy", builds)
+	}
+}
+
 func TestNewFromTemplateBuildsEachNameOnce(t *testing.T) {
 	build := func(table string) tenancytest.Template {
 		return tenancytest.Template{Name: t.Name() + table, Build: func(ctx context.Context, d *tenancytest.DB) error {

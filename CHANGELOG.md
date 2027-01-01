@@ -3,6 +3,20 @@
 Every release, newest first. Before v1.0.0 a minor release may break the
 API; each break is listed under its release, with what to change.
 
+## v0.10.0
+
+### Added
+
+- **`tenancytest.CopyStrategy` and `tenancytest.Template.Strategy`**
+  (`TEN-31`): how PostgreSQL 15 and newer copies the template,
+  `CopyStrategyFileCopy` or `CopyStrategyWALLog`.
+
+### Behaviour changes
+
+- **`tenancytest.NewFromTemplate` copies with `FILE_COPY` by default** on
+  PostgreSQL 15 and newer with `fsync` off, as on the container the harness
+  starts, where it measured faster. Other servers keep PostgreSQL's default.
+
 ## v0.9.0
 
 ### Added

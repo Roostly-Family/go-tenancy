@@ -457,6 +457,8 @@ func newHarness(t *testing.T) *tenancytest.DB {
 
 `Build` runs in whichever process asks first, under a lock, so test binaries that share a server through `TEST_DATABASE_URL` build the template once between them. The template stays on the server under its `Name`. A copy has every table, row, policy and grant `Build` left, and nothing PostgreSQL keeps outside a database, such as roles.
 
+`Template.Strategy` picks how PostgreSQL 15 and newer makes the copy. By default the harness uses `FILE_COPY` when the server runs with `fsync` off, as the container it starts does, and PostgreSQL's own default (`WAL_LOG`) otherwise. On `postgres:19-alpine` with a 25 MB template, the median `CREATE DATABASE` took 12 ms with `FILE_COPY` against 16 ms with `WAL_LOG` (62 against 125 ms with 8 clients); with `fsync` on, the checkpoints `FILE_COPY` forces made it about 1,090 ms against 35 ms. Set `tenancytest.CopyStrategyFileCopy` or `tenancytest.CopyStrategyWALLog` to choose yourself.
+
 `Verify` is the read half of the isolation proof (it checks with `EXISTS` and judges `WITH CHECK` statically). `AssertIsolated` is the write half, for a table of your own: one tenant cannot insert a row for another, update or delete another's row, move its own row into another tenant (an `UPDATE` with no `WHERE` or `RETURNING`), take one over with an upsert, or load rows with `COPY FROM`. Name the table, the tenant whose row is attacked, the tenant that attacks it, and the values of every other column an insert needs; the primary key and the column list come from the catalog. Pass `tenancytest.WithTenantColumn("org_id")` if your tenant column is not `tenant_id`. Everything it writes is rolled back (sequences still advance by three values per call).
 
 ```go
